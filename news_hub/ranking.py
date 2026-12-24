@@ -1,0 +1,301 @@
+"""Offline desktop ranker. No model or GPU dependency in the server process."""
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+CATEGORIES = {
+    "economy": "Экономика и финансы. Центральный банк, инфляция, ключевая ставка, рынки, бюджет и бизнес.",
+    "politics": "Политика и общество. Парламент, правительство, выборы, законы и международные отношения.",
+    "tech": "Технологии и наука. Исследования, нейросети, компьютеры, космос и программирование.",
+    "other": "Повседневная жизнь, культура, спорт, увлечения, развлечения, реклама, личное мнение.",
+}
+VERSIONS = {"qwen": "97b0c614", "large": "5cf2132a", "bge": "5617a9f6"}
+
+
+def load_large(path):
+    """Copy the two verified BF16 shards in bounded chunks, avoiding Windows mmap commit."""
+    import torch
+    from transformers import AutoConfig, AutoModel
+    from transformers.modeling_utils import no_init_weights
+
+    cfg = AutoConfig.from_pretrained(path, local_files_only=True)
+    with torch.device("cuda"), no_init_weights():
+        model = AutoModel.from_config(cfg, dtype=torch.bfloat16)
+    weights = model.state_dict()
+    block = bytearray(16 * 1024**2)
+    for shard in sorted(path.glob("model-*.safetensors")):
+        with shard.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if size > 10000000:
+                raise ValueError("bad header")
+            header = json.loads(f.read(size))
+            header.pop("__metadata__", None)
+            for name, info in header.items():
+                target = weights.pop(name)
+                start, end = info["data_offsets"]
+                if (
+                    info["dtype"] != "BF16"
+                    or list(target.shape) != info["shape"]
+                    or end - start != 2 * target.numel()
+                ):
+                    raise ValueError("unexpected tensor")
+                f.seek(8 + size + start)
+                flat = target.view(-1)
+                for pos in range(0, end - start, len(block)):
+                    span = memoryview(block)[: min(len(block), end - start - pos)]
+                    if f.readinto(span) != len(span):
+                        raise ValueError("short weight")
+                    flat[pos // 2 : pos // 2 + len(span) // 2].copy_(
+                        torch.frombuffer(span, dtype=torch.bfloat16)
+                    )
+    if weights:
+        raise ValueError("missing weights")
+    return model.eval()
+
+
+class Encoder:
+    def __init__(self, root, name="qwen", device="cuda"):
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        path = Path(root) / name
+        if not (path / "revision.txt").read_text().startswith(VERSIONS[name]):
+            raise ValueError("unexpected encoder revision")
+        if device == "cuda":
+            if (
+                not torch.cuda.is_available()
+                or torch.cuda.mem_get_info()[0] < (12 if name == "large" else 5) * 1024**3
+            ):
+                raise RuntimeError("GPU busy")
+            torch.cuda.reset_peak_memory_stats()
+        self.device, self.name = device, name
+        self.version = f"{name}-{VERSIONS[name]}-v1"
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            path, local_files_only=True, padding_side="right" if name == "bge" else "left"
+        )
+        self.model = (
+            load_large(path)
+            if name == "large" and device == "cuda"
+            else AutoModel.from_pretrained(
+                path,
+                local_files_only=True,
+                weights_only=True,
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+            )
+            .eval()
+            .to(device)
+        )
+        self.model.config.use_cache = False
+
+    def encode(self, texts):
+        import torch
+
+        # Bound each microbatch and pool chunks by their token count.
+        tokens = self.tokenizer(texts, add_special_tokens=True, verbose=False)["input_ids"]
+        spans = []
+        for i, ids in enumerate(tokens):
+            for start in range(0, min(len(ids), 8192), 1024):
+                spans.append((i, ids[start : start + 1024]))
+        spans.sort(key=lambda x: len(x[1]))
+        sums = np.zeros((len(texts), self.model.config.hidden_size), np.float32)
+        with torch.inference_mode():
+            while spans:
+                n = max(1, min(32, 4096 // len(spans[-1][1])))
+                batch = spans[-n:]
+                del spans[-n:]
+                inputs = self.tokenizer.pad(
+                    {"input_ids": [ids for _, ids in batch]},
+                    padding=True,
+                    return_tensors="pt",
+                    verbose=False,
+                ).to(self.device)
+                out = self.model(**inputs).last_hidden_state[:, 0 if self.name == "bge" else -1]
+                vectors = torch.nn.functional.normalize(out.float(), dim=-1).cpu().numpy()
+                for (i, ids), vec in zip(batch, vectors, strict=True):
+                    sums[i] += vec * len(ids)
+        return sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-8)
+
+
+class Cache:
+    """Persist vectors only on the desktop. Drop keys absent from the latest manifest."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS vectors(key TEXT PRIMARY KEY, model TEXT, vector BLOB)"
+        )
+
+    def prune(self, keys):
+        self.db.execute("CREATE TEMP TABLE valid(key TEXT PRIMARY KEY)")
+        self.db.executemany("INSERT OR IGNORE INTO valid VALUES(?)", [(k,) for k in keys])
+        self.db.execute("DELETE FROM vectors WHERE key NOT IN (SELECT key FROM valid)")
+        self.db.execute("DROP TABLE valid")
+        self.db.commit()
+
+    def vectors(self, encoder, rows):
+        found = {}
+        missing = {}
+        for row in rows:
+            key = row["key"]
+            hit = self.db.execute(
+                "SELECT vector FROM vectors WHERE key=? AND model=?", (key, encoder.version)
+            ).fetchone()
+            if hit:
+                found[key] = np.frombuffer(hit[0], np.float32)
+            else:
+                missing[key] = row["body"].strip() or "Вложение без подписи"
+        for i in range(0, len(missing), 64):
+            keys = list(missing)[i : i + 64]
+            for key, v in zip(keys, encoder.encode([missing[k] for k in keys]), strict=True):
+                found[key] = v
+                self.db.execute(
+                    "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+                    (key, encoder.version, v.tobytes()),
+                )
+            self.db.commit()
+        return np.stack([found[r["key"]] for r in rows])
+
+
+def form(row):
+    text = row["body"]
+    return [
+        min(1, len(text) / 1600),
+        float("http" in text),
+        float(any(c.isdigit() for c in text)),
+        min(1, text.count("!") / 3),
+        min(1, text.count("\n") / 8),
+        float(row.get("media", False)),
+    ]
+
+
+def features(rows, vectors):
+    return np.column_stack((vectors, np.array([form(r) for r in rows], np.float32) * 0.20))
+
+
+class Profile:
+    def __init__(self, examples, vectors):
+        self.examples = [r for r in examples if r["label"] != "repeat" and r["body"].strip()]
+        self.mode = "cold"
+        self.coefficients = None
+        if not self.examples:
+            return
+        self.v = np.stack(
+            [
+                v
+                for r, v in zip(examples, vectors, strict=True)
+                if r["label"] != "repeat" and r["body"].strip()
+            ]
+        )
+        self.y = np.array([1 if r["label"] == "like" else -1 for r in self.examples], np.float32)
+        self.weight = np.array(
+            [{"style": 0.25, "dislike": 0.6}.get(r["label"], 1) for r in self.examples], np.float32
+        )
+        self.mode = "neighbors"
+        self.authors = Counter(r["author"] for r in self.examples)
+        self.bias = Counter()
+        for r, y, w in zip(self.examples, self.y, self.weight, strict=True):
+            self.bias[r["author"]] += float(y * w)
+        # Class-balanced ridge-regularized logistic head, refit from the current snapshot.
+        if min(sum(self.y > 0), sum(self.y < 0)) >= 4 and len(self.y) >= 12:
+            self.mode = "logistic"
+            x = features(self.examples, self.v)
+            w = np.zeros(x.shape[1], np.float32)
+            weight = self.weight.copy()
+            for sign in (-1, 1):
+                mask = self.y == sign
+                weight[mask] /= 2 * weight[mask].sum()
+            for _ in range(90):
+                w += 2 * (
+                    x.T @ (weight * self.y / (1 + np.exp(np.clip(self.y * (x @ w), -30, 30))))
+                    - 0.025 * w
+                )
+            self.coefficients = w
+
+    def score(self, rows, v):
+        if self.mode == "cold":
+            return np.full(len(rows), 0.5)
+        sim = v @ self.v.T
+
+        def nearest(mask):
+            if not mask.any():
+                return 0
+            top = np.sort(np.maximum(0, sim[:, mask] - 0.40) * self.weight[mask], axis=1)[:, -3:]
+            return top.mean(axis=1)
+
+        value = (nearest(self.y > 0) - nearest(self.y < 0)) * 5
+        if self.coefficients is not None:
+            value = 0.5 * value + features(rows, v) @ self.coefficients
+        value += np.array(
+            [0.32 * self.bias[r["author"]] / (6 + self.authors[r["author"]]) for r in rows]
+        )
+        return 1 / (1 + np.exp(-value))
+
+
+def terms(text):
+    return {w[:6] for w in re.findall(r"[а-яёa-z]{5,}", text.casefold())}
+
+
+class Stories:
+    """Anchor comparison, bounded by time and count. Never merge through a chain."""
+
+    def __init__(self):
+        self.anchors = []
+
+    def add(self, row, v):
+        t = row["published"]
+        words = terms(row["body"])
+        nums = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", row["body"]))
+        if len(words) < 3:
+            return row["key"]
+        self.anchors = [a for a in self.anchors[-2048:] if abs(t - a[0]) <= 36 * 3600]
+        for _, authors, other, numbers, vec, key in reversed(self.anchors):
+            if row["author"] in authors or len(authors) >= 8 or nums != numbers:
+                continue
+            shared = len(words & other)
+            if (
+                shared >= 3
+                and shared / min(len(words), len(other)) >= 0.4
+                and float(vec @ v) >= 0.80
+            ):
+                authors.add(row["author"])
+                return key
+        self.anchors.append((t, {row["author"]}, words, nums, v, row["key"]))
+        return row["key"]
+
+
+class Ranker:
+    def __init__(self, encoder, cache, examples):
+        self.encoder = encoder
+        self.cache = cache
+        self.stories = Stories()
+        self.categories = encoder.encode(list(CATEGORIES.values()))
+        self.profile = Profile(examples, cache.vectors(encoder, examples) if examples else [])
+        digest = hashlib.sha256()
+        for r in sorted(examples, key=lambda r: r["key"]):
+            digest.update((r["key"] + r["label"]).encode())
+        self.model = f"{encoder.version}-{self.profile.mode}-{digest.hexdigest()[:12]}"
+
+    def predict(self, items):
+        v = self.cache.vectors(self.encoder, items)
+        scores = self.profile.score(items, v)
+        sims = v @ self.categories.T
+        for i, r in enumerate(items):
+            neutral = not r["body"].strip()
+            category = (
+                "other"
+                if neutral or sims[i].max() < 0.4
+                else list(CATEGORIES)[int(sims[i].argmax())]
+            )
+            yield {
+                "lease": r["lease"],
+                "score": 0.5 if neutral else float(scores[i]),
+                "category": category,
+                "event": self.stories.add(r, v[i]),
+                "model": self.model,
+            }

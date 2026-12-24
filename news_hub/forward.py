@@ -1,5 +1,6 @@
 """Explicit, single-use native forwards. Never retry an ambiguous dispatch."""
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -29,6 +30,16 @@ class Draft(Target):
     source: int
     mids: list[int] = Field(min_length=1, max_length=100)
     single: bool = False
+
+
+class Original(BaseModel):
+    source: int
+    mids: list[int] = Field(min_length=1, max_length=10)
+
+
+class Story(Target):
+    originals: list[Original] = Field(min_length=1, max_length=8)
+    article: str | None = Field(default=None, min_length=1, max_length=16384)
 
 
 class Confirmation(BaseModel):
@@ -90,8 +101,20 @@ class Forwards:
         self.events = {k: v for k, v in self.events.items() if v[0] > now}
         self.pending = {k: v for k, v in self.pending.items() if v[0] in self.tickets}
 
+    def revoke(self, cid):
+        self.prune()
+        for entry in self.tickets.values():
+            draft = entry["draft"]
+            if (isinstance(draft, Story) and any(o.source == cid for o in draft.originals)) or (
+                isinstance(draft, Draft) and draft.source == cid
+            ):
+                entry["changed"] = True
+
     def update(self, event):
         kind = event["@type"]
+        if kind == "updateChatHasProtectedContent" and event["has_protected_content"]:
+            self.revoke(event["chat_id"])
+            return
         if kind in (
             "updateMessageContent",
             "updateMessageEdited",
@@ -103,10 +126,20 @@ class Forwards:
             for entry in self.tickets.values():
                 d = entry["draft"]
                 if (
-                    isinstance(d, Draft)
-                    and d.source == event["chat_id"]
-                    and ids.intersection(d.mids)
-                ) or (kind == "updateChatMessageSender" and d.target == event["chat_id"]):
+                    (
+                        isinstance(d, Draft)
+                        and d.source == event["chat_id"]
+                        and ids.intersection(d.mids)
+                    )
+                    or (
+                        isinstance(d, Story)
+                        and any(
+                            o.source == event["chat_id"] and ids.intersection(o.mids)
+                            for o in d.originals
+                        )
+                    )
+                    or (kind == "updateChatMessageSender" and d.target == event["chat_id"])
+                ):
                     entry["changed"] = True
             return
         if kind not in ("updateMessageSendSucceeded", "updateMessageSendFailed"):
@@ -246,18 +279,77 @@ class Forwards:
             count=len(msgs),
         )
 
+    async def check_story(self, draft):
+        if len({o.source for o in draft.originals}) != len(draft.originals):
+            reject("Выбери по одному оригиналу каждого автора.")
+        stamps, items, links = [], [], []
+        target = None
+        for origin in draft.originals:
+            if origin.source not in self.r.active or origin.mids != sorted(set(origin.mids)):
+                reject("Обнови состав события.")
+            d = Draft(target=draft.target, topic=draft.topic, **origin.model_dump())
+            stamp, summary = await self.check(d)
+            if len(summary["items"]) != 1:
+                reject("Выбери одну публикацию каждого автора.")
+            dest = {k: v for k, v in summary.items() if k not in ("source", "items", "count")}
+            if target and target != dest:
+                reject("Отправитель изменился.")
+            target = dest
+            stamps.append(stamp.hex())
+            items.append(dict(summary["items"][0], name=summary["source"]))
+            if draft.article is not None:
+                link = await self.r.call(
+                    "getMessageLink",
+                    chat_id=d.source,
+                    message_id=d.mids[-1],
+                    media_timestamp=0,
+                    checklist_task_id=0,
+                    poll_option_id="",
+                    for_album=True,
+                    in_message_thread=False,
+                )
+                url = link["link"]
+                if not url.startswith("https://t.me/") or url.startswith("https://t.me/c/"):
+                    reject("Для статьи нужны публичные ссылки на все источники.")
+                links.append(summary["source"] + " · " + url)
+        text = None
+        count = sum(len(o.mids) for o in draft.originals)
+        if draft.article is not None:
+            if not draft.article.strip():
+                reject("Добавь текст статьи.")
+            dest = await self.destination(draft, [{"content": {"@type": "messageText"}}])
+            if dest != target:
+                reject("Отправитель изменился.")
+            text = draft.article.strip() + "\n\nИсточники\n" + "\n".join(links)
+            limit = int((await self.r.call("getOption", name="message_text_length_max"))["value"])
+            if len(text) > limit:
+                reject("Статья со ссылками слишком длинная. Сократи текст.")
+            count = 1
+        if any(
+            o.source not in self.r.active or self.r.chats.get(o.source, {}).get("protected")
+            for o in draft.originals
+        ):
+            reject("Обнови состав события.")
+        return fingerprint([stamps, text, target]), dict(
+            target, items=items, article=text, count=count
+        )
+
     async def preview(self, draft, who):
         self.prune()
-        if sum(isinstance(t["draft"], Draft) for t in self.tickets.values()) >= 128:
+        if sum(isinstance(t["draft"], (Draft, Story)) for t in self.tickets.values()) >= 128:
             reject("Слишком много предпросмотров. Повтори позже.")
-        draft.mids = sorted(set(draft.mids))
-        stamp, summary = await self.check(draft)
+        if isinstance(draft, Story):
+            stamp, summary = await self.check_story(draft)
+        else:
+            draft.mids = sorted(set(draft.mids))
+            stamp, summary = await self.check(draft)
         key = secrets.token_urlsafe(32)
         self.tickets[key] = {
             "owner": who,
             "expires": time.monotonic() + 120,
             "draft": draft,
             "stamp": stamp,
+            "count": summary["count"],
         }
         return dict(summary, ticket=key)
 
@@ -347,9 +439,12 @@ class Forwards:
         d = entry["draft"]
         if "states" in entry:
             return self.status(key, who)
-        entry["states"] = ["checking"] * len(d.mids)
+        entry["states"] = ["checking"] * entry["count"]
         try:
-            stamp, _ = await self.check(d)
+            if isinstance(d, Story):
+                stamp, summary = await self.check_story(d)
+            else:
+                stamp, _ = await self.check(d)
             if (
                 entry.get("changed")
                 or stamp != entry["stamp"]
@@ -359,12 +454,31 @@ class Forwards:
         except Exception:
             self.tickets.pop(key, None)
             raise
-        return await self.dispatch(key, who, entry)
+        if not isinstance(d, Story):
+            return await self.dispatch(key, who, entry)
+        if d.article is not None:
+            return await self.dispatch(key, who, entry, summary["article"])
+        entry["states"] = ["skipped"] * entry["count"]
+        offset = 0
+        for origin in d.originals:
+            if entry.get("changed") or origin.source not in self.r.active:
+                break
+            child = Draft(target=d.target, topic=d.topic, **origin.model_dump())
+            await self.dispatch(key, who, entry, part=child, offset=offset)
+            for _ in range(20):
+                if "pending" not in entry["states"]:
+                    break
+                await asyncio.sleep(0.15)
+            if any(s != "sent" for s in entry["states"][offset : offset + len(child.mids)]):
+                break
+            offset += len(child.mids)
+        return self.status(key, who)
 
-    async def dispatch(self, key, who, entry, text=None):
-        d = entry["draft"]
-        count = len(entry["states"])
-        entry.update(expires=time.monotonic() + 600, dispatching=True, states=["unknown"] * count)
+    async def dispatch(self, key, who, entry, text=None, part=None, offset=0):
+        d = part or entry["draft"]
+        count = len(part.mids) if part else len(entry["states"])
+        entry.update(expires=time.monotonic() + 600, dispatching=True)
+        entry["states"][offset : offset + count] = ["unknown"] * count
         args = {
             "chat_id": d.target,
             "topic_id": {"@type": "messageTopicForum", "forum_topic_id": d.topic}
@@ -389,7 +503,7 @@ class Forwards:
                         "text": {"@type": "formattedText", "text": text, "entities": []},
                         "link_preview_options": {
                             "@type": "linkPreviewOptions",
-                            "is_disabled": False,
+                            "is_disabled": isinstance(d, Story),
                         },
                         "clear_draft": False,
                     },
@@ -407,11 +521,11 @@ class Forwards:
                 messages = reply["messages"]
         except TelegramError as exc:
             if exc.code in (400, 403, 404, 429):
-                entry["states"] = ["failed"] * count
+                entry["states"][offset : offset + count] = ["failed"] * count
             return self.status(key, who)
         finally:
             entry["dispatching"] = False
-        for index, m in enumerate(messages[:count]):
+        for index, m in enumerate(messages[:count], start=offset):
             state = "failed"
             if m:
                 ref = (d.target, m["id"])
@@ -438,6 +552,10 @@ def routes(app, reader):
 
     @app.post("/api/forward/preview")
     async def preview(request: Request, draft: Draft):
+        return await reader().forwards.preview(draft, owner(request))
+
+    @app.post("/api/story/preview")
+    async def story(request: Request, draft: Story):
         return await reader().forwards.preview(draft, owner(request))
 
     @app.post("/api/forward/confirm")

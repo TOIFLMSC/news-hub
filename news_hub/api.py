@@ -1,6 +1,5 @@
 import asyncio
 import hmac
-import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
@@ -11,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import store
+from . import recommendations, store
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader
 from .telegram import Telegram, TelegramError, parameters
@@ -53,6 +52,7 @@ def create_app(path, revision, telegram=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     access = Access()
     register(app, tg, access)
+    recommendations.register(app, path, tg)
     tokens = {k: os.getenv(f"NEWS_HUB_{k}_TOKEN", "") for k in ("UI", "WORKER")}
     if tokens["UI"] and tokens["UI"] == tokens["WORKER"]:
         raise RuntimeError("separate credentials required")
@@ -185,6 +185,7 @@ def create_app(path, revision, telegram=None):
                 and db.execute("SELECT 1 FROM sources WHERE active AND id=?", (source,)).fetchone()
             ):
                 tg.reader_state.active.add(int(source))
+                tg.reader_state.excluded.discard(int(source))
                 tg.reader_state.due[int(source)] = 0
             return store.status(db)
 
@@ -193,6 +194,7 @@ def create_app(path, revision, telegram=None):
         with store.transaction(path) as db:
             if tg:
                 tg.reader_state.active.discard(int(source))
+                tg.reader_state.excluded.add(int(source))
                 tg.reader_state.checked.discard(int(source))
                 tg.reader_state.due.pop(int(source), None)
             store.exclude(db, source)
@@ -200,14 +202,15 @@ def create_app(path, revision, telegram=None):
 
     @app.post("/worker/claim")
     async def claim():
-        checked = json.dumps([str(c) for c in tg.reader_state.checked]) if tg else None
-        if tg and tg.reader_state.active and not tg.reader_state.checked:
-            raise HTTPException(503)
+        if tg:
+            raise HTTPException(409, "Обнови Worker для расчёта рекомендаций")
         with store.transaction(path) as db:
-            return store.claim(db, verified=checked)
+            return store.claim(db)
 
     @app.post("/worker/results")
     def complete(items: list[Result]):
+        if tg:
+            raise HTTPException(409, "Обнови Worker для расчёта рекомендаций")
         if len(items) > 64:
             raise HTTPException(400, "batch too large")
         with store.transaction(path) as db:

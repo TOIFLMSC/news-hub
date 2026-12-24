@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from news_hub import albums, store
 from news_hub.api import create_app
-from news_hub.forward import Draft, fingerprint
+from news_hub.forward import Draft, Story, fingerprint
 from news_hub.http_reader import Access, register
 from news_hub.reader import Reader, link_media, original, present
 from news_hub.telegram import TelegramError
@@ -406,6 +406,79 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(stamp(0), stamp(8))
+
+    async def test_story_preview_confirm_revalidation_and_partial_failure(self):
+        reader = self.r
+        reader.active = {101, 102}
+        fw = reader.forwards
+        sent = []
+        blocked = False
+        fail = False
+        revoke = False
+
+        async def call(op, **args):
+            if op == "getChat":
+                return chat(args["chat_id"])
+            if op == "getMessage":
+                return msg(args["message_id"], chat=args["chat_id"])
+            if op == "getMessageProperties":
+                return {"can_be_forwarded": not blocked}
+            if op == "getUser":
+                return {"first_name": "Sender"}
+            if op == "getOption":
+                if revoke:
+                    reader.update(
+                        {
+                            "@type": "updateChatHasProtectedContent",
+                            "chat_id": 101,
+                            "has_protected_content": True,
+                        }
+                    )
+                return {"value": 200}
+            if op == "getMessageLink":
+                return {"link": "https://t.me/example" + str(args["chat_id"]) + "/1"}
+            if op == "forwardMessages":
+                if fail:
+                    raise TelegramError(403)
+                sent.append(args["from_chat_id"])
+                return {"messages": [{"id": len(sent)}]}
+            if op == "sendMessage":
+                sent.append(args["input_message_content"]["text"]["text"])
+                return {"id": 11}
+            self.fail(op)
+
+        reader.call = call
+        draft = Story(target=5, originals=[{"source": i, "mids": [1]} for i in (101, 102)])
+        p = await fw.preview(draft, b"a")
+        blocked = True
+        with self.assertRaises(HTTPException):
+            await fw.confirm(p["ticket"], b"a")
+        self.assertFalse(sent)
+        blocked = False
+        p = await fw.preview(draft, b"a")
+        self.assertEqual(p["count"], 2)
+        for _ in range(2):
+            self.assertEqual((await fw.confirm(p["ticket"], b"a"))["states"], ["sent", "sent"])
+        self.assertEqual(sent, [101, 102])
+        fail = True
+        p = await fw.preview(draft, b"a")
+        self.assertEqual((await fw.confirm(p["ticket"], b"a"))["states"], ["failed", "skipped"])
+        draft.article = "Моя заметка"
+        p = await fw.preview(draft, b"a")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual((await fw.confirm(p["ticket"], b"a"))["states"], ["sent"])
+        self.assertEqual(sent[-1], p["article"])
+        self.assertIn("https://t.me/example102/1", sent[-1])
+        p = await fw.preview(draft, b"a")
+        revoke = True
+        with self.assertRaises(HTTPException):
+            await fw.confirm(p["ticket"], b"a")
+        self.assertEqual(len(sent), 3)
+        revoke = False
+        reader.active.add(101)
+        draft.article = "x" * 190
+        with self.assertRaises(HTTPException):
+            await fw.preview(draft, b"a")
 
     async def test_forward_guard(self):
         r = self.r

@@ -8,6 +8,8 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from . import pilot
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scans(source TEXT PRIMARY KEY REFERENCES sources(id),
@@ -82,7 +84,7 @@ def migrate(path):
     with closing(sqlite3.connect(path)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
             raise ValueError("unsupported schema")
-        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + "COMMIT;")
 
 
 @contextmanager
@@ -135,6 +137,15 @@ def read_to(db, source, boundary):
         ON CONFLICT(id) DO UPDATE SET read_until=max(coalesce(read_until,0),excluded.read_until)""",
         (source, boundary),
     )
+    count = db.execute(
+        "SELECT count(*) FROM jobs WHERE source=? AND mid<=? AND score IS NULL", (source, boundary)
+    ).fetchone()[0]
+    if count:
+        db.execute(
+            """INSERT INTO intake(day,read_before) VALUES(date('now'),?)
+          ON CONFLICT(day) DO UPDATE SET read_before=read_before+excluded.read_before""",
+            (count,),
+        )
     db.execute("DELETE FROM jobs WHERE source=? AND mid<=?", (source, boundary))
     compact(db, source)
     if not previous or previous[0] is None:
@@ -151,6 +162,7 @@ def mark(db, source, mid):
 
 def _refresh(db):
     # Keep the last published feed available while the desktop is offline.
+    pilot.invalidate(db)
     db.execute(
         "UPDATE jobs SET pending=1,lease=NULL,expires=NULL WHERE pending=0 OR lease IS NOT NULL"
     )
@@ -202,17 +214,20 @@ def resume(db, source):
     _enqueue(db, source)
 
 
-def claim(db, limit=64, verified=None):
+def claim(db, limit=64, verified=None, *, semantic=False, frozen=False):
     now = int(time.time())
     db.execute("INSERT OR REPLACE INTO worker_state VALUES(1,?)", (now,))
     rows = db.execute(
-        """SELECT p.source,p.mid,p.body FROM jobs j
+        """SELECT p.source,p.mid,p.body,p.revision,p.published,t.media FROM jobs j
         JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
+        LEFT JOIN tags t USING(source,mid)
         WHERE j.pending AND (j.lease IS NULL OR j.expires<=?)
+          AND (NOT ? OR EXISTS(SELECT 1 FROM workset w WHERE w.source=p.source AND w.mid=p.mid))
+          AND NOT EXISTS(SELECT 1 FROM staging z WHERE z.source=p.source AND z.mid=p.mid)
           AND s.active AND NOT p.seen AND p.mid>s.read_until
           AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))
         ORDER BY p.published,p.source,p.mid LIMIT ?""",
-        (now, verified, verified, limit),
+        (now, frozen, verified, verified, limit),
     ).fetchall()
     items = []
     for row in rows:
@@ -222,8 +237,10 @@ def claim(db, limit=64, verified=None):
             (lease, now + 600, row["source"], row["mid"]),
         )
         items.append({"lease": lease, "body": row["body"]})
+        if semantic:
+            items[-1].update(pilot.identity(row))
     examples = []
-    if items:
+    if items and not semantic:
         examples = [
             dict(r)
             for r in db.execute("""SELECT p.body,r.label FROM ratings r

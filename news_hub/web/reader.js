@@ -188,6 +188,8 @@ async function refresh(){
 ui("search").oninput=renderDirectory;
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  flushActivity();
+  lastInput=0;
   replyIntent++;
   cancelHold();endSelection(false);
   closeMenu();
@@ -207,6 +209,8 @@ function reset(){
 async function switchView(feed){
   hideTopics();
   reset();news=feed;chat=null;const id=epoch;
+  ui("feedBar").hidden=!feed;
+  ui("bar").hidden=feed;
   applyWallpaper();
   ui("workspace").classList.toggle("opened",feed);
   ui("workspace").classList.toggle("feed",feed);
@@ -217,15 +221,7 @@ async function switchView(feed){
   await api("/api/open/0",{});
   if(id!==epoch)return;
   if(feed){
-    empty("Собираем непрочитанное…");
-    const [rows,status]=await Promise.all([api("/api/feed"),api("/api/status")]);
-    if(id!==epoch)return;
-    ui("desc").textContent="На разбор · "+status.sources+(status.queued?"  ·  В очереди "+status.queued:"");
-    if(rows.length){
-      posts.replaceChildren(...rows.map(article));
-      posts.append(button("Обновить ленту",()=>switchView(true)));
-      schedule();
-    }else empty(!status.sources?"Оцени пост в Telegram, чтобы подключить первый канал.":status.queued?"Посты ждут обработки на компьютере.":"Свежих рекомендаций пока нет.");
+    await openTimeline(id);
   }else{empty("Выбери чат слева");await refresh()}
 }
 ui("news").onclick=()=>switchView(true).catch(error);
@@ -553,6 +549,15 @@ function mountMedia(host,m,preview=false){
   }
   if(grid.classList.contains("album"))albumLayout(grid,items);
 }
+async function openOriginal(chat,mid){
+  const tab=window.open("about:blank","_blank");
+  if(tab)tab.opener=null;
+  try{
+    const link=await api("/api/original/"+chat+"/"+mid);
+    if(tab)tab.location.replace(link.url);
+    else toast("Браузер заблокировал открытие ссылки");
+  }catch{tab?.close();toast("Оригинал недоступен")}
+}
 function forwardLabel(el,origin){
   if(!origin)return;
   const box=create("div",null,"origin");
@@ -560,15 +565,7 @@ function forwardLabel(el,origin){
   const label=origin.name+(origin.signature?" · "+origin.signature:"");
   let line=create("b");
   if(origin.chat&&origin.mid){
-    line=button("",async()=>{
-      const tab=window.open("about:blank","_blank");
-      if(tab)tab.opener=null;
-      try{
-        const link=await api("/api/original/"+origin.chat+"/"+origin.mid);
-        if(tab)tab.location.replace(link.url);
-        else toast("Браузер заблокировал открытие ссылки");
-      }catch{tab?.close();toast("Оригинал недоступен")}
-    });
+    line=button("",()=>openOriginal(origin.chat,origin.mid));
     line.title="Открыть оригинал в Telegram";
   }
   if(origin.avatar)line.append(portrait(origin));
@@ -661,7 +658,11 @@ function article(m){
   el.dataset.mid=m.mid;el.dataset.first=m.first||m.mid;el.dataset.source=m.source;
   if(m.album&&m.album!=="0")el.dataset.album=m.album;
   const by=create("div",null,"by"),bubble=!news&&!chat?.channel;
-  if(news&&m.name)by.append(portrait({id:m.source,name:m.name,avatar:m.avatar}),create("b",m.name));
+  if(news&&m.name){
+    const source=button(m.name,()=>openOriginal(m.source,m.mid),"originalLink");
+    source.title="Открыть оригинал в Telegram";
+    by.append(portrait({id:m.source,name:m.name,avatar:m.avatar}),source);
+  }
   if(!news&&chat?.channel)by.append(create("b",chatName(chat)));
   if(bubble){
     el.classList.add("bubble",m.out?"outgoing":"incoming");
@@ -811,7 +812,7 @@ function record(){
       if(el.dataset.sponsor)api("/api/visible/"+chat.id+"/"+mid,{}).catch(()=>lastSeen.delete(key));
       else batch.push({key,ids:el.message?.parts?.map(x=>x.mid)||[mid]});
     }
-    if(news&&!marked.has(key)){
+    if(news&&!["review","saved"].includes(feedMode)&&!marked.has(key)){
       marked.add(key);
       api("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>marked.delete(key));
     }
@@ -834,6 +835,10 @@ function schedule(){
   settle=setTimeout(preload,85);
   if(!viewTimer)viewTimer=setTimeout(record,news?1500:60);
   loadTimer=setTimeout(()=>{
+    if(news&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<450){
+      if(feedCursor&&!loading)moreTimeline(epoch).catch(error);
+      return;
+    }
     if(!chat||loading||!canRead())return;
     if(!end&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<240)page("after").catch(error);
     else if(!topEnd&&sc.scrollTop<135)page("before").catch(error);
@@ -1137,7 +1142,7 @@ function knownRecipients(){
   }
   return [...known.values()].sort((a,b)=>Number(!!b.saved)-Number(!!a.saved));
 }
-function forwardFrom(m,single=false,select=false,batch=null){
+function forwardFrom(m,single=false,select=false,batch=null,story=null){
   const related=batch||(single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source));
   const selected=new Set(batch?batch.map(x=>x.mid):[m.mid]);
   const origin=selection;
@@ -1159,10 +1164,10 @@ function forwardFrom(m,single=false,select=false,batch=null){
     pickerBody.append(next);
   }
   async function destinations(query=""){
-    const id=dialog("Переслать",null);
+    const id=dialog("Переслать",story?.edit);
     const input=searchBox("Найти канал, группу или чат");
     if(typeof query==="string")input.value=query;
-    if(!batch&&related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,()=>{
+    if(!story&&!batch&&related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,()=>{
       if(!chat||chat.channel)return selectMore();
       const el=posts.querySelector('[data-mid="'+m.mid+'"]');
       picker.close();if(el)startSelection(el);
@@ -1228,18 +1233,20 @@ function forwardFrom(m,single=false,select=false,batch=null){
     if(single)payload.single=true;
     pickerBody.append(create("p","Проверяем права и оригиналы…","empty"));
     try{
-      const data=await api("/api/forward/preview",payload);
+      const data=story?await api("/api/story/preview",{originals:story.originals,article:story.text,target:c.id,topic:t?.id||0}):await api("/api/forward/preview",payload);
       if(id!==dialogRun)return;
       const target=create("div",null,"choice");
       target.append(portrait(c),create("b",data.target+(data.topic?" → "+data.topic:"")),create("small","Отправитель · "+data.sender));
       const list=create("div",null,"choices preview");
-      list.append(create("small","Из чата · "+data.source));
-      for(const item of data.items){
+      if(data.article)list.append(create("article",data.article,"draftArticle"));
+      else if(!story)list.append(create("small","Из чата · "+data.source));
+      for(const item of data.article?[]:data.items){
         const box=create("article");
+        if(story)box.append(create("b",item.name));
         forwardLabel(box,item.forwarded);mountMedia(box,item,true);captions(box,item);list.append(box);
       }
       const oneAlbum=data.items.length===1&&data.items[0].parts;
-      const send=button(oneAlbum?"Переслать альбом · "+data.count:"Переслать · "+data.items.length,async()=>{
+      const send=button(data.article?"Опубликовать статью":oneAlbum?"Переслать альбом · "+data.count:"Переслать · "+data.items.length,async()=>{
         if(send.disabled)return;
         send.disabled=true;ui("goBack").hidden=true;
         send.textContent="Отправляем…";
@@ -1268,7 +1275,7 @@ function forwardFrom(m,single=false,select=false,batch=null){
         }
         if(id===dialogRun){
           send.textContent="Подтверждено "+n+" из "+data.count;
-          ui("problem").textContent=response.states.map((s,i)=>(i+1)+" — "+(s==="sent"?"отправлено":s==="failed"?"не отправлено":"проверь чат")).join(", ");
+          ui("problem").textContent=response.states.map((s,i)=>(i+1)+" — "+(s==="sent"?"отправлено":s==="failed"||s==="skipped"?"не отправлено":"проверь чат")).join(", ");
         }
       },"primary");
       pickerBody.replaceChildren(target,list,send);
@@ -2224,4 +2231,251 @@ function openMenu(el,m,trigger,event){
   }
 }
 window.addEventListener("resize",closeMenu);
+let feedMode="all",feedCursor=null,pilotStatus=null,activeSeconds=0,lastInput=0;
+const feedKeys=new Set();
+const themeLabels={politics:"Политика",economy:"Экономика",tech:"Технологии",other:"Остальное"};
+function touchActivity(){if(news||chat?.active)lastInput=Date.now()}
+for(const event of ["wheel","touchmove","pointerdown","keydown"])sc.addEventListener(event,touchActivity,{passive:true});
+function flushActivity(){
+  if(!activeSeconds)return;
+  api("/api/pilot/time",{mode:news?feedMode:"telegram",seconds:activeSeconds}).catch(()=>{});
+  activeSeconds=0;
+}
+setInterval(()=>{
+  if((news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+    if(++activeSeconds>=15)flushActivity();
+  }
+},1000);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)flushActivity()});
+ui("modes").onclick=e=>{
+  const b=e.target.closest("button");if(!b)return;
+  flushActivity();feedMode=b.dataset.mode;
+  b.scrollIntoView({inline:"nearest",block:"nearest"});
+  switchView(true).catch(error);
+};
+ui("category").onchange=ui("reloadFeed").onclick=()=>switchView(true).catch(error);
+ui("savedPosts").onclick=()=>{
+  flushActivity();feedMode=feedMode==="saved"?"all":"saved";switchView(true).catch(error);
+};
+function pilotEmpty(title,description,label,action){
+  const box=create("section",null,"feedEmpty");
+  box.append(create("h2",title),create("p",description),button(label,action,"primary"));
+  posts.append(box);
+}
+async function openTimeline(id){
+  feedKeys.clear();feedCursor=null;pilotStatus=null;
+  for(const b of ui("modes").children)b.setAttribute("aria-pressed",String(b.dataset.mode===feedMode));
+  ui("savedPosts").setAttribute("aria-pressed",String(feedMode==="saved"));
+  ui("savedPosts").textContent=feedMode==="saved"?"★":"☆";
+  empty("Собираем непрочитанное…");
+  try{
+    const next=await api("/api/pilot");
+    if(id!==epoch)return;
+    pilotStatus=next;posts.replaceChildren();
+    if(!next.sources){
+      pilotEmpty("Выбери первый канал","В Telegram нажми «Интересно» или «Неинтересно» под публикацией. Канал попадёт в «На разбор», а его непрочитанные посты появятся здесь.","Открыть Telegram",()=>switchView(false));
+      return;
+    }
+    if(feedMode==="saved")posts.append(create("p","Закладки · сохранённые оригиналы","feedHint"));
+    else if(feedMode==="review")posts.append(create("p","Здесь и прочитанные посты без оценки. Прогноз скрыт, прокрутка не отмечает прочитанным.","feedHint"));
+    else if(next.queued)posts.append(create("p","Ждут расчёта на ПК · "+next.queued+"   ·   Доступна вся хронология","feedHint"));
+    await moreTimeline(id);
+  }catch(e){
+    if(id!==epoch)return;
+    posts.replaceChildren();pilotEmpty("Лента недоступна","Не удалось получить публикации. Оценки сохранены.","Повторить",()=>switchView(true));
+    throw e;
+  }
+}
+function originalCard(m){
+  const el=article(m);
+  const save=button("",async()=>{
+    save.disabled=true;
+    try{
+      const result=await api("/api/pilot/bookmark?"+new URLSearchParams({source:m.source,mid:m.mid,save:String(!m.savedPost)}),{});
+      m.savedPost=result.saved;draw();
+      toast(result.saved?"В закладках":"Закладка удалена");
+    }finally{save.disabled=false}
+  },"savePost");
+  function draw(){
+    save.textContent=m.savedPost?"★":"☆";save.setAttribute("aria-pressed",String(!!m.savedPost));
+    save.title=m.savedPost?"Убрать из закладок":"В закладки";save.setAttribute("aria-label",save.title);
+  }
+  draw();el.querySelector(".by").append(save);
+  if(!["review","saved"].includes(feedMode)){
+    const line=create("small",themeLabels[m.category]||"Остальное","rankNote");
+    if(m.score==null)line.textContent="Ожидает расчёта";
+    else if(feedMode==="missed"||feedMode==="selected"){
+      line.textContent+=" · Балл "+m.score.toFixed(2)+" при пороге "+pilotStatus.threshold.toFixed(2);
+      line.title=m.model||"";
+    }
+    el.querySelector("footer").before(line);
+  }
+  return el;
+}
+function prepareStory(group,write){
+  const chosen=new Set(group);
+  const draft=create("textarea");
+  draft.setAttribute("aria-label","Текст статьи");
+  draft.placeholder="Заголовок, подводка и твой текст";
+  function edit(){
+    dialog(write?"Своя статья":"Серия оригиналов");
+    const body=create("div",null,"pilotBody");
+    body.append(create("p",write?"В конце добавятся имена и публичные ссылки. Вложения останутся в оригиналах.":"Публикации уйдут по очереди с указанием авторов. При ошибке серия остановится."));
+    if(write)body.append(draft);
+    const next=button("Выбрать адресата",()=>{
+      const originals=group.filter(m=>chosen.has(m)).map(m=>({source:m.source,mids:(m.parts||[m]).map(x=>x.mid)}));
+      return forwardFrom(group[0],false,false,null,{originals,text:write?draft.value:null,edit});
+    },"primary");
+    function validate(){next.disabled=!chosen.size||(write&&!draft.value.trim())}
+    draft.oninput=validate;
+    for(const m of group){
+      const row=create("label",null,"pickRow"),box=create("input");box.type="checkbox";box.checked=chosen.has(m);
+      box.onchange=()=>{if(box.checked)chosen.add(m);else chosen.delete(m);validate()};
+      row.append(box,create("span",m.name));body.append(row);
+    }
+    validate();pickerBody.append(body,next);
+    if(write)draft.focus();
+  }
+  edit();
+}
+function storyBlock(group){
+  if(group.length===1)return originalCard(group[0]);
+  const section=create("section",null,"story");
+  const lead=group.find(m=>m.body?.trim())||group[0];
+  const first=lead.body?.trim().split(/\n|(?<=[.!?])\s/u)[0]||"Одно событие";
+  const head=create("div",null,"storyHeading");
+  const split=button("Разделить",async()=>{
+    await api("/api/pilot/split?event="+encodeURIComponent(lead.story),{});
+    if(!section.isConnected)return;
+    section.replaceWith(...section.querySelectorAll("article"));
+    toast("Публикации разделены",async()=>{
+      await api("/api/pilot/split?undo=true&event="+encodeURIComponent(lead.story),{});
+      await switchView(true);
+    });
+  });
+  head.append(create("small",group.length+(group.length<5?" источника":" источников")+" · по сообщению «"+lead.name+"»"),split);
+  section.append(head,create("h2",first.length>116?first.slice(0,113)+"…":first));
+  for(const m of group)section.append(originalCard(m));
+  const actions=create("div",null,"storyActions");
+  actions.append(button("Переслать серию",()=>prepareStory(group,false)),button("Своя статья",()=>prepareStory(group,true)));
+  section.append(actions);
+  return section;
+}
+async function moreTimeline(id){
+  if(loading||id!==epoch)return;
+  loading=true;
+  ui("moreFeed")?.remove();
+  try{
+    const params=new URLSearchParams({mode:feedMode,category:ui("category").value,cursor:feedCursor||""});
+    const page=await api("/api/timeline?"+params);
+    if(id!==epoch)return;
+    pilotStatus.threshold=page.threshold;
+    const groups=new Map();
+    for(const m of page.items){
+      const key=m.source+"/"+m.mid;
+      if(feedKeys.has(key))continue;
+      feedKeys.add(key);
+      const story=m.story||key;
+      if(!groups.has(story))groups.set(story,[]);
+      groups.get(story).push(m);
+    }
+    for(const group of groups.values())posts.append(storyBlock(group));
+    feedCursor=page.next;
+    if(feedCursor){
+      const more=button("Показать ещё",()=>moreTimeline(id));
+      more.id="moreFeed";posts.append(more);
+    }else if(!feedKeys.size){
+      const wait=pilotStatus.queued&&["selected","missed"].includes(feedMode);
+      pilotEmpty(wait?"Посты в обработке":"Здесь пока нет новых публикаций",
+        wait?"После расчёта на компьютере обнови ленту. Все непрочитанные доступны в разделе «Все».":"Можно сменить тему или вернуться к списку каналов.",
+        wait?"Все непрочитанные":"Открыть Telegram",()=>wait?ui("modes").firstElementChild.click():switchView(false));
+    }else posts.append(button("Обновить ленту",()=>switchView(true)));
+    schedule();
+  }catch(e){
+    if(id===epoch&&feedKeys.size){
+      const retry=button("Повторить загрузку",()=>moreTimeline(id));retry.id="moreFeed";posts.append(retry);
+    }
+    throw e;
+  }finally{if(id===epoch)loading=false}
+}
+function statRow(host,title,value){
+  const row=create("div",null,"statRow");row.append(create("span",title),create("b",value));host.append(row);
+}
+function duration(seconds){return Math.floor(seconds/60)+" мин "+seconds%60+" с"}
+function dateLabel(value){
+  return value?new Date(value*1000).toLocaleString("ru",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"Ещё не было";
+}
+ui("pilotReport").onclick=async()=>{
+  flushActivity();
+  const id=dialog("Статистика ленты");
+  const box=create("div",null,"pilotBody");pickerBody.append(box);
+  try{
+    const s=await api("/api/pilot");
+    if(id!==dialogRun||!picker.open)return;
+    const online=Date.now()/1000-s.heartbeat<150;
+    const states={running:"Идёт расчёт",deferred:"Ожидает GPU",failed:"Сбой расчёта",ready:"На связи",idle:"На связи",waiting:"Ожидает запуска"};
+    const good=s.ratings.like||0,negative=(s.ratings.topic||0)+(s.ratings.dislike||0)+(s.ratings.style||0);
+    box.append(create("h3","Обучение"));
+    statRow(box,"Каналов на разборе",s.sources);
+    statRow(box,"Интересно / неинтересно",good+" / "+negative);
+    statRow(box,"Уже видел",s.ratings.repeat||0);
+    statRow(box,"Примеров на ПК",s.samples);
+    statRow(box,"Домашний ПК",online?states[s.state]:"Нет связи");
+    statRow(box,"Последний расчёт",dateLabel(s.completed));
+    const run=button(s.requested?"Расчёт запрошен":"Запустить расчёт",async()=>{
+      run.disabled=true;
+      try{
+        await api("/api/pilot/run",{});run.textContent="Расчёт запрошен";
+      }catch(e){run.disabled=false;warn(e)}
+    },"primary");
+    run.disabled=!!s.requested||!s.sources||(online&&s.state==="running");
+    box.append(run,create("h3","Непрочитанные"));
+    statRow(box,"В подборке",s.counts.selected||0);
+    statRow(box,"Отсеяно",s.counts.missed||0);
+    statRow(box,"Ждут пересчёта",s.queued);
+    statRow(box,"Сборных событий",s.groups);
+    statRow(box,"Разделено вручную",s.split);
+    const threshold=create("input");threshold.type="range";threshold.min=5;threshold.max=95;threshold.step=1;
+    threshold.value=Math.round(s.threshold*100);threshold.setAttribute("aria-label","Порог интереса");
+    const save=button("Применить",async()=>{
+      await api("/api/pilot/threshold?value="+Number(threshold.value)/100,{});
+      picker.close();await switchView(true);
+    });
+    const line=create("div",null,"cutoff"),label=create("span");
+    threshold.oninput=()=>{label.textContent="Порог "+(threshold.value/100).toFixed(2);save.disabled=Number(threshold.value)/100===s.threshold};
+    threshold.oninput();line.append(label,threshold,save);box.append(line);
+    box.append(create("h3","Сверка по дням · UTC"),create("small","Первый прогноз до оценки. Полнота и точность доступны после проверки всех публикаций за день."));
+    if(!s.days.length)box.append(create("p","Пока нет проверенных прогнозов."));
+    for(const d of s.days){
+      const day=create("details");
+      day.append(create("summary",d.day+" · проверено "+d.reviewed+" из "+d.total));
+      statRow(day,"Прошло порог",d.selected);
+      statRow(day,"Полезных найдено",d.hits);
+      statRow(day,"Известных пропусков",d.misses);
+      const ratio=n=>n&&d.reviewed===d.total?Math.round(100*d.hits/n)+"%":"—";
+      statRow(day,"Полнота",ratio(d.hits+d.misses));
+      statRow(day,"Точность",ratio(d.checked_selected));
+      box.append(day);
+    }
+    if(s.time.length){
+      box.append(create("h3","Активное чтение"),create("small","До 30 секунд после действия в активном окне. В Telegram учитываются только каналы на разборе."));
+      const names={all:"Все",selected:"Подборка",missed:"Отсеянные",review:"Сверка",telegram:"Telegram",saved:"Закладки"};
+      for(const row of s.time)statRow(box,row.day+" · "+names[row.mode],duration(row.seconds));
+    }
+    const details=create("details");details.append(create("summary","Модель и нагрузка"));
+    statRow(details,"Версия",s.model||"Ещё нет профиля");
+    statRow(details,"Время",s.elapsed!=null?s.elapsed+" с":"—");
+    statRow(details,"Пик VRAM",s.peak?s.peak+" МиБ":"—");
+    statRow(details,"Связь с ПК",dateLabel(s.heartbeat));
+    for(const r of s.runs||[]){
+      statRow(details,dateLabel(r.completed),r.selected+" из "+r.total+" · "+r.elapsed+" с");
+    }
+    box.append(details);
+    if(s.intake?.length){
+      const intake=create("details");intake.append(create("summary","Собрано / прочитано в Telegram до расчёта"));
+      for(const row of s.intake)statRow(intake,row.day,row.received+" / "+row.read_before);
+      box.append(intake);
+    }
+  }catch(e){if(id===dialogRun)warn(e)}
+};
 boot().catch(error);

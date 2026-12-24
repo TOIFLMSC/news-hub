@@ -67,6 +67,51 @@ class ApiTest(unittest.TestCase):
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
 
+    def test_semantic_worker_endpoints(self):
+        self.request("/api/pilot", self.worker, 401)
+        self.request("/worker/v2/pulse", self.ui, 401, {})
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 2, "label": "like"})
+
+        def call(method, data):
+            return self.request("/worker/v2/" + method, self.worker, payload=data)
+
+        version = call("pulse", {})["version"]
+        current = {"version": version}
+        self.assertEqual(len(call("examples", dict(current, offset=0, known=[]))["texts"]), 1)
+        current["run"] = call("begin", current)["run"]
+        self.request("/worker/v2/begin", self.worker, 409, current)
+        item = call("claim", current)["items"][0]
+        self.request(
+            "/worker/v2/publish",
+            self.worker,
+            409,
+            dict(current, model="test", samples=1, elapsed=1, peak=0),
+        )
+        self.request("/worker/v2/claim", self.worker, 409, dict(current, run="previous"))
+        score = {
+            "lease": item["lease"],
+            "score": 0.1,
+            "model": "test",
+            "event": item["key"],
+            "category": "tech",
+        }
+        self.assertEqual(call("results", dict(current, items=[score]))["accepted"], 1)
+        call("publish", dict(current, model="test", samples=1, elapsed=1, peak=0))
+        self.assertEqual(self.request("/api/timeline?mode=missed", self.ui)["items"][0]["mid"], "3")
+        self.assertNotIn("score", self.request("/api/timeline?mode=review", self.ui)["items"][0])
+        self.request("/api/pilot/bookmark?source=a&mid=3&save=true", self.ui, payload={})
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        self.assertFalse(self.request("/api/timeline", self.ui)["items"])
+        for view in ["review", "saved"]:
+            self.assertEqual(
+                self.request("/api/timeline?mode=" + view, self.ui)["items"][0]["mid"], "3"
+            )
+        self.request("/api/pilot/bookmark?source=a&mid=3&save=false", self.ui, payload={})
+        self.assertFalse(self.request("/api/timeline?mode=saved", self.ui)["items"])
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 2, "label": "topic"})
+        self.request("/worker/v2/claim", self.worker, 409, current)
+        self.assertEqual(self.request("/api/pilot", self.ui)["ratings"], {"topic": 1})
+
     def test_roles_and_feed(self):
         self.assertEqual(self.request("/healthz")["revision"], "test")
         self.request("/api/status", expected=401)

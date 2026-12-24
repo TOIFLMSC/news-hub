@@ -528,3 +528,53 @@ body{color:var(--text)}
   [data-theme=glass] #scroll:not([data-paper=file]) article.outgoing{background:#e3fce7e6}
 }
 @media(max-height:650px){.appearanceBody{gap:6px}.sample{height:40px;padding:4px}}
+
+/* Reading stays in the same column in every review mode. */
+#feedBar{background:var(--panel);border-bottom:1px solid var(--line)}
+.feedTop,#modes{display:flex;align-items:center;margin:auto;max-width:704px;padding:0 10px}
+.feedTop{min-height:48px;gap:4px}
+.feedTop button{color:var(--blue);font-size:14px;padding:8px}
+#reloadFeed{font-size:23px;line-height:26px}
+#savedPosts,#posts .savePost{font-size:22px;line-height:24px;padding:5px}
+#savedPosts[aria-pressed=true]{background:var(--sel)}
+.feed .by .originalLink{max-width:calc(100% - 55px)}
+#category{margin-right:auto;font:600 17px "Segoe UI",sans-serif;border:none;background:var(--panel);color:inherit;min-width:0;padding:8px 3px}
+#modes{overflow-x:auto;scrollbar-width:none;gap:6px}
+#modes button{color:var(--sub);padding:10px;white-space:nowrap;font-weight:600;font-size:14px;border-radius:0;border-bottom:3px solid transparent}
+#modes button[aria-pressed=true]{color:var(--blue);border-color:currentColor}
+.feedEmpty{margin:10vh auto 0;max-width:395px;text-align:center;padding:16px;line-height:1.55}
+.feedEmpty h2,.story h2{font-size:20px;line-height:1.3;margin:0;overflow-wrap:anywhere}
+.feedEmpty p,.feedHint,.rankNote,.pilotBody small,.statRow span,.pilotBody p{color:var(--sub)}
+.feedEmpty p{margin:9px auto}
+#posts .feedEmpty .primary{color:var(--bg);margin:10px 0 0;padding:12px 20px}
+.feedHint{font-size:14px;margin:0 0 12px;padding-inline:6px}
+.story{background:var(--panel);border-radius:14px;overflow:hidden;margin-bottom:16px}
+.storyHeading,.statRow,.cutoff{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.storyHeading{padding:6px 2px 0 16px}
+.storyHeading small{overflow-wrap:anywhere;color:var(--sub)}
+.story h2{padding:0 16px 14px}
+.storyActions{display:flex;justify-content:space-around;padding:4px}
+#posts button.originalLink{padding:5px 0;font-size:16px;font-weight:600;overflow-wrap:anywhere;text-align:left}
+.pilotBody textarea{width:100%;resize:vertical;min-height:130px;padding:12px;background:var(--bg);color:inherit;font:inherit;border:1px solid var(--line);border-radius:8px}
+.draftArticle{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px}
+.story article{margin:0;border-radius:0;border-top:1px solid var(--line);box-shadow:none}
+.rankNote{display:block;font-size:12px;padding:4px 16px 0}
+.pilotBody{overflow:auto;padding:0 18px 14px;font-size:14px;overscroll-behavior:contain}
+.pilotBody h3{margin:16px 0 6px;font-size:16px}
+.pilotBody h3:first-child{margin-top:4px}
+.statRow{padding:5px 0}
+.statRow b{font-weight:600;text-align:right;overflow-wrap:anywhere}
+.pilotBody .primary{width:100%;margin:10px 0 2px}
+.pilotBody details{margin-top:10px;border-top:1px solid var(--line);padding:10px 0}
+.pilotBody summary,.cutoff button{cursor:pointer;color:var(--blue)}
+.cutoff input{flex:1;accent-color:var(--blue);padding:0}
+.cutoff button{padding:8px 0}
+@media(max-width:420px){
+  #modes{gap:0;justify-content:space-between;padding-inline:4px}
+  #modes button{padding:11px 6px;font-size:13px}
+  .feedTop{padding-inline:6px}
+  #category{font-size:16px}
+  .story h2{font-size:18px}
+  .cutoff{display:grid;grid-template-columns:1fr auto}
+  .cutoff input{grid-row:2;grid-column:1/-1;width:100%;min-height:32px}
+}

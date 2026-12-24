@@ -2,14 +2,13 @@
 
 import asyncio
 import base64
-import hashlib
 import shutil
 import time
 from contextlib import suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, interactions, store
+from . import albums, interactions, pilot, store
 from .dialogs import Dialogs, forum_id, topic_summary
 from .telegram import TelegramError
 
@@ -200,6 +199,10 @@ def original(db, parts):
         max(p.get("edit_date") or p["date"] for p in parts),
         kind="channel",
     )
+    db.execute(
+        "INSERT OR REPLACE INTO tags VALUES(?,?,?)",
+        (src, m["id"], int(m["content"]["@type"] != "messageText")),
+    )
     if albums.key(m):
         db.executemany(
             "INSERT OR REPLACE INTO album_parts VALUES(?,?,?)",
@@ -250,6 +253,7 @@ class Reader:
         self.warming = False
         self.chats = {}
         self.active = set()
+        self.excluded = set()
         self.checked = set()
         self.opened = None
         self.due = {}
@@ -262,7 +266,11 @@ class Reader:
             c["saved"] = cid == self.tg.me
         with store.transaction(self.path) as db:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
+            self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
         self.due = dict.fromkeys(self.active, 0)
+        for cid in self.active | self.excluded:
+            if self.chats.get(cid, {}).get("protected"):
+                self.revoke(cid)
         for key in ("main", "archive"):
             self.tg.background(self.load(key))
         self.warm_folders()
@@ -417,25 +425,25 @@ class Reader:
             if typ == "updateChatReadInbox":
                 c.update(boundary=e["last_read_inbox_message_id"], unread=e["unread_count"])
                 self.read_changed(cid)
-        if self.tg.state != "ready" or cid not in self.active:
+        if self.tg.state != "ready":
             return
-        if typ == "updateChatHasProtectedContent" and e["has_protected_content"]:
-            self.revoke(cid)
+        if typ == "updateNewChat" and e["chat"].get("has_protected_content"):
+            cid = e["chat"]["id"]
+            if cid in self.active or cid in self.excluded:
+                self.revoke(cid)
+        elif typ == "updateChatHasProtectedContent" and e["has_protected_content"]:
+            if cid in self.active or cid in self.excluded:
+                self.revoke(cid)
+        elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
+            if cid in self.active or cid in self.excluded:
+                self.purge_deleted(cid, e["message_ids"])
+        elif cid not in self.active:
+            return
         elif typ == "updateNewMessage":
             self.due[cid] = 0
         elif typ == "updateChatReadInbox":
             with store.transaction(self.path) as db:
                 store.read_to(db, str(cid), e["last_read_inbox_message_id"])
-        elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
-            with store.transaction(self.path) as db:
-                for mid in e["message_ids"]:
-                    if invalidate_album(db, cid, mid):
-                        self.due[cid] = 0
-                db.executemany(
-                    "DELETE FROM posts WHERE source=? AND mid=?",
-                    [(str(cid), i) for i in e["message_ids"]],
-                )
-                store._refresh(db)
         elif typ == "updateMessageContent":
             with store.transaction(self.path) as db:
                 mid = e["message_id"]
@@ -455,14 +463,45 @@ class Reader:
                         (str(cid), mid),
                     )
 
+    def purge_deleted(self, cid, mids):
+        src = str(cid)
+        with store.transaction(self.path) as db:
+            affected = set(mids)
+            for mid in mids:
+                part = db.execute(
+                    "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
+                ).fetchone()
+                if part:
+                    affected.add(part[0])
+                    if cid in self.active and invalidate_album(db, cid, mid):
+                        self.due[cid] = 0
+            keys = [(src, mid) for mid in affected]
+            graded = db.executemany("DELETE FROM ratings WHERE source=? AND mid=?", keys).rowcount
+            db.executemany("DELETE FROM posts WHERE source=? AND mid=?", keys)
+            db.executemany("DELETE FROM audit WHERE source=? AND mid=?", keys)
+            db.executemany("DELETE FROM bookmarks WHERE source=? AND mid=?", keys)
+            if graded:
+                self.reset_predictions(db)
+
+    @staticmethod
+    def reset_predictions(db):
+        db.execute("DELETE FROM predictions")
+        db.execute("UPDATE jobs SET score=NULL,model=NULL")
+        db.execute("UPDATE pilot SET requested=1,model=NULL,samples=0")
+        store._refresh(db)
+
     def revoke(self, cid):
+        self.forwards.revoke(cid)
         self.active.discard(cid)
+        self.excluded.discard(cid)
         self.checked.discard(cid)
         self.due.pop(cid, None)
         with store.transaction(self.path) as db:
             store.exclude(db, str(cid))
             db.execute("DELETE FROM posts WHERE source=?", (str(cid),))
-            store._refresh(db)
+            db.execute("DELETE FROM audit WHERE source=?", (str(cid),))
+            db.execute("DELETE FROM bookmarks WHERE source=?", (str(cid),))
+            self.reset_predictions(db)
 
     async def load(self, key):
         if key in self.loads or key in self.full:
@@ -825,19 +864,32 @@ class Reader:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
 
-    async def examples(self, known):
+    async def examples(self, known, *, offset=0, semantic=False):
         with store.transaction(self.path) as db:
-            rows = db.execute("""SELECT r.* FROM ratings r JOIN posts p USING(source,mid,revision)
-                WHERE label IN ('like','dislike','topic') ORDER BY r.rowid DESC LIMIT 256""").fetchall()
+            version = pilot.config(db)["version"]
+            rows = db.execute(
+                """SELECT r.*,p.published,t.media,s.active FROM ratings r
+                JOIN posts p USING(source,mid,revision) JOIN sources s ON s.id=r.source
+                LEFT JOIN tags t USING(source,mid) ORDER BY r.source,r.mid LIMIT 256 OFFSET ?""",
+                (offset,),
+            ).fetchall()
         keys = {}
         fresh = {}
+        meta = {}
+        processed = 0
         for r in rows:
+            if semantic and len(fresh) >= 16:
+                break
+            processed += 1
+            key = pilot.token(r["source"], r["mid"], r["revision"])
             chat = self.chats.get(int(r["source"]))
-            if not chat or chat.get("protected") or not chat["channel"]:
+            if chat and (chat.get("protected") or not chat["channel"]):
                 continue
-            key = hashlib.sha256(f"{r['source']}/{r['mid']}/{r['revision']}".encode()).hexdigest()
+            if not semantic and (not chat or r["label"] in ("repeat", "style")):
+                continue
             keys[key] = r["label"]
-            if key in known or len(fresh) >= 16:
+            meta[key] = pilot.identity(r)
+            if key in known or len(fresh) >= 16 or not chat or not r["active"]:
                 continue
             try:
                 m = await self.message(int(r["source"]), r["mid"])
@@ -848,6 +900,14 @@ class Reader:
                     fresh[key] = combined(parts)
             except TelegramError:
                 continue
+        if semantic:
+            return {
+                "version": version,
+                "labels": keys,
+                "meta": meta,
+                "texts": fresh,
+                "next": offset + processed if len(rows) == 256 or processed < len(rows) else None,
+            }
         return {"labels": keys, "texts": fresh}
 
     async def chunk(self, file_id, start, count, avatar=False):

@@ -3,7 +3,8 @@
 Unofficial Telegram Hub is a personal Telegram client with a separate recommended feed,
 a self-hosted API and a private desktop scoring worker. It supports QR sign-in,
 forum topics, media, forwarding, plain text, reactions and basic bot keyboards.
-The feed uses a lexical baseline. Use synthetic data for tests.
+The feed supports local semantic scoring, chronological review and an audit of missed posts.
+Use synthetic data for tests.
 
 The existing news_hub package, configuration keys and deployment identifiers
 remain stable for upgrades.
@@ -30,10 +31,30 @@ Without credentials only the static shell and service health are available.
 Use authenticated local SSH forwarding with verified host keys.
 No public web listener is needed. Never store runtime data in a checkout.
 
-On the desktop use a separate worker credential, set NEWS_HUB_LOCAL_PORT
-to the forwarded port and run `python -m news_hub worker --once` or
-`python -m news_hub worker --interval 21600` for periodic polling.
-The initial lexical baseline operates on channel text and current examples.
+## Desktop scoring
+
+Use a separate Python 3.12 environment on the desktop only. Install the CUDA
+build of PyTorch (tested on an RTX 4090) and the embedding dependencies.
+
+```sh
+python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install numpy==2.3.5 transformers==4.57.6 sentencepiece==0.2.1
+```
+
+Place the official Qwen/Qwen3-Embedding-0.6B snapshot at revision
+`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3` under `NEWS_HUB_MODELS/qwen`.
+Verify the weights against the publisher's LFS SHA256 and save the commit
+in revision.txt in that folder. Load local files only. The optional benchmark
+also supports BAAI/bge-m3 (bge) and Qwen/Qwen3-Embedding-4B (large).
+Run `python -m news_hub.benchmark qwen cuda` on synthetic data.
+
+Set NEWS_HUB_WORKER_TOKEN in the private launcher, NEWS_HUB_LOCAL_PORT to the
+forwarded port, NEWS_HUB_MODELS to the local model root, NEWS_HUB_EXAMPLES
+to a private per-account directory, and optionally NEWS_HUB_ENCODER (qwen
+by default). Run `python -m news_hub.desktop` for periodic scoring, or append
+`once` for a single pass. The supervisor polls every minute. NEWS_HUB_INTERVAL
+defaults to 10800 seconds. Each scoring pass exits to release GPU memory.
+The legacy lexical worker is for offline comparisons only.
 Personal messages and session data must stay out of the queue.
 
 ## Telegram reader

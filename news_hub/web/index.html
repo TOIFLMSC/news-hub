@@ -30,6 +30,22 @@
 <input type="search" id="threadSearch" placeholder="Поиск по темам" aria-label="Поиск по темам">
 <div id="threads" class="choices"></div></section></div></aside>
 <section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="topics" hidden>Темы</button><button id="toggle" hidden></button></div>
+<section id="feedBar" hidden aria-label="Управление лентой">
+  <div class="feedTop">
+    <select id="category" aria-label="Тема">
+      <option value="all">Все темы</option><option value="politics">Политика</option>
+      <option value="economy">Экономика</option><option value="tech">Технологии</option>
+      <option value="other">Остальное</option>
+    </select>
+    <button id="savedPosts" title="Закладки" aria-label="Закладки" aria-pressed="false">☆</button>
+    <button id="pilotReport">Статистика</button>
+    <button id="reloadFeed" aria-label="Обновить ленту" title="Обновить ленту">↻</button>
+  </div>
+  <div id="modes" role="group" aria-label="Режим ленты">
+    <button data-mode="all">Все</button><button data-mode="selected">Подборка</button>
+    <button data-mode="missed">Отсеянные</button><button data-mode="review">Сверка</button>
+  </div>
+</section>
 <div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
 <div id="selectionBar" hidden>
 <button id="cancelSelection">Отмена</button>
