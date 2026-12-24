@@ -9,7 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, store
+from . import albums, interactions, store
 from .dialogs import Dialogs, forum_id, topic_summary
 from .telegram import TelegramError
 
@@ -44,6 +44,8 @@ def body(msg):
         return data["document"].get("file_name", "")
     if data.get("@type") == "messageSticker":
         return data["sticker"].get("emoji", "")
+    if data.get("@type") == "messageAnimatedEmoji":
+        return data.get("emoji", "")
     return ""
 
 
@@ -63,9 +65,14 @@ def media(msg):
         ("audio", "audio/mpeg"),
         ("voice_note", "audio/ogg"),
     ):
-        if kind in c and c[kind] and kind in c[kind]:
+        file_key = {"video_note": "video", "voice_note": "voice"}.get(kind, kind)
+        if kind in c and c[kind] and file_key in c[kind]:
             data = c[kind]
+            if kind == "video_note":
+                return data["video"], mime, data["length"], data["length"]
             mt = data.get("mime_type", mime)
+            if kind == "animation" and mt == "image/gif":
+                return data[file_key], mt, data.get("width", 0), data.get("height", 0)
             if mt not in (
                 "video/mp4",
                 "video/webm",
@@ -75,7 +82,7 @@ def media(msg):
                 "audio/wav",
             ):
                 mt = mime
-            return data[kind], mt, data.get("width", 0), data.get("height", 0)
+            return data[file_key], mt, data.get("width", 0), data.get("height", 0)
     return None
 
 
@@ -106,6 +113,9 @@ def present(msg):
                 "mime": mime,
                 "width": w,
                 "height": h,
+                "duration": (
+                    data.get("video_note") or data.get("video") or data.get("animation") or {}
+                ).get("duration", 0),
                 "spoiler": data.get("has_spoiler", False),
             }
     return result
@@ -179,6 +189,7 @@ class Reader:
 
         self.forwards = Forwards(self)
         self.dialogs = Dialogs(self)
+        self.interactions = interactions.Interactions(self)
         self.topic = 0
         self.folders = {}
         self.chats = {}
@@ -238,9 +249,11 @@ class Reader:
             "boundary": c.get("last_read_inbox_message_id"),
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
             "preview": self.preview(c.get("last_message"), meta["group"]),
+            "replyMarkup": str(c.get("reply_markup_message_id") or 0),
         }
 
     def update(self, e):
+        self.interactions.update(e)
         self.forwards.update(e)
         self.dialogs.update(e)
         typ = e["@type"]
@@ -251,6 +264,8 @@ class Reader:
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if typ == "updateChatReplyMarkup":
+                c["replyMarkup"] = str((e.get("reply_markup_message") or {}).get("id", 0))
             if typ == "updateChatHasProtectedContent":
                 c["protected"] = e["has_protected_content"]
             if typ == "updateChatPosition":
@@ -426,6 +441,7 @@ class Reader:
         quote = ((reply.get("quote") or {}).get("text") or {}).get("text", "")
         result = dict(
             present(m),
+            **interactions.summary(m, self.dialogs),
             author=author,
             forwarded=forward,
             reply=quote or (body(reply) if reply.get("content") else ""),
@@ -433,12 +449,24 @@ class Reader:
             first=str(parts[0]["id"]),
         )
         if len(parts) > 1:
+            target = next(
+                (
+                    x
+                    for x in parts
+                    if (x.get("interaction_info") or {}).get("reactions") or x.get("reply_markup")
+                ),
+                parts[0],
+            )
+            result.update(
+                interactions.summary(target, self.dialogs), interactionId=str(target["id"])
+            )
             result["parts"] = [present(x) for x in parts]
             result["body"] = combined(parts)
             result["rateable"] = all(eligible(x) for x in parts)
         return result
 
     async def history(self, cid, anchor, direction, topic=0, topic_info=None):
+        revision = self.interactions.revision
         if direction != "inspect" and (cid != self.opened or self.topic != topic):
             raise TelegramError(409)
         if cid not in self.chats:
@@ -496,6 +524,8 @@ class Reader:
             }
             blocked = db.execute("SELECT excluded FROM sources WHERE id=?", (str(cid),)).fetchone()
         return {
+            "revision": revision,
+            "replyMarkup": c.get("replyMarkup"),
             "gap": direction == "first"
             and c["unread"] > 0
             and not c["boundary"]

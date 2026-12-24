@@ -231,3 +231,65 @@ article.bubble{max-width:89%}
 #canvas:has(video)~#mediaBar #caption{display:none}
 #bar>.avatar{flex-shrink:0}
 }
+header strong{line-height:1.1}
+header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe UI",sans-serif}
+#composer>small:empty{display:none}
+#insertEmoji{width:42px;height:44px;padding:8px;color:var(--sub)}
+#insertEmoji:hover{color:var(--blue)}
+#insertEmoji svg,.react svg,.noteSound svg{display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;width:100%}
+#posts .react{color:var(--sub);display:grid;place-items:center;width:32px;height:32px;padding:5px}
+#posts .react:hover{color:var(--blue)}
+.bubble .by:has(.react){gap:6px;flex-wrap:nowrap;padding:2px 6px 0 12px}
+#posts .by .react{width:28px;height:28px;flex:none}
+.bubble .by b{min-width:0}
+#posts footer .react{margin-left:auto}
+#posts footer .react+button.forward{margin-left:0}
+.reactions{display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:0 12px 8px}
+#posts .reactions .chip{display:flex;gap:4px;align-items:center;font-size:13px;color:#bdddf7;font-weight:600;border-radius:24px;background:#41729859;padding:4px 9px;min-height:30px}
+#posts .chip:hover{background:#416385}
+#posts .chip[aria-pressed=true],#picker .emojiGrid [aria-pressed=true]{background:#69b5ed;color:#092034}
+.glyph{font-size:17px;line-height:1.25}
+.chip .avatar{width:21px;height:21px;font-size:11px;box-shadow:0 0 0 1px var(--panel)}
+.chip .avatar+.avatar{margin-left:-10px}
+.botRow{display:flex;gap:4px;padding:0 6px 4px}
+#posts .botRow button{flex:1;min-width:0;background:#34516d;color:#e5f3ff;font-weight:600;padding:10px 7px;overflow-wrap:anywhere}
+#posts .botRow button:hover{background:#3e668c}
+#posts .botRow button:disabled,#posts .chip:disabled{cursor:default}
+.bubble:has(.botRow){width:min(400px,82%)}
+#picker.palette{width:min(380px,94vw)}
+.emojiGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(42px,1fr));padding:6px 10px 14px;overflow:auto;scrollbar-width:thin;max-height:52dvh}
+.emojiGrid button,.emojiGrid .glyph{font-size:24px;line-height:1.2}
+.emojiGrid button{padding:7px 1px;min-height:44px}
+.tile.note{isolation:isolate;aspect-ratio:1;width:min(100%,320px,53dvh);background:transparent;overflow:visible}
+.tile.note video{width:100%;height:100%;position:absolute;inset:0;border-radius:50%;object-fit:cover;cursor:pointer}
+#posts .tile.note .noteSound,.tile.note .noteSound{position:absolute;top:7px;left:calc(50% - 18px);width:36px;height:36px;padding:8px;background:#07142196;color:white;border-radius:50%}
+.noteDuration{position:absolute;left:0;bottom:0;background:#071421b3;padding:1px 8px;color:#fff;border-radius:8px;font-size:14px;font-variant-numeric:tabular-nums;pointer-events:none}
+.bubble:has(.tile.note){width:min(82%,320px,53dvh);background:none}
+.bubble .attachments:has(.tile.note){overflow:visible;margin:0}
+.bubble:has(.note) .reactions{padding:6px 0 0}
+.bubble:has(.note) .by{padding-left:2px}
+article:not(.bubble) .note,.preview .note{margin:6px auto}
+.bubble:has(.tile.gif){width:min(82%,420px)}
+.tile.gif video{cursor:pointer}
+.bubble>.attachments:has(.gif),.bubble>.attachments:has(.tile:not(.note)){overflow:hidden;border-radius:0 0 12px 12px}
+.attachments+.interactions .reactions{padding-top:6px}
+@media(max-width:520px){
+header{gap:2px}header strong{font-size:15px}header strong svg{width:22px}
+header strong small{font-size:9px}
+nav{gap:0}nav button{padding-inline:7px}
+#composer{padding-inline:4px}
+#posts .votes{max-width:calc(100% - 80px)}
+#posts footer{gap:3px}
+}
+@media(max-width:350px){header strong svg{display:none}header strong{font-size:14px}nav button{font-size:13px}}
+#toast{pointer-events:none;bottom:82px;max-height:38dvh;overflow-wrap:anywhere;overflow:hidden}
+#toast button{pointer-events:auto}
+.folderCount{display:block;width:fit-content;min-width:20px;padding:0 6px;color:#092135;background:var(--blue);margin:4px auto 0;border-radius:12px}
+#botKeys{max-height:23dvh;overflow:auto}
+#botKeys .botRow button{flex:1;min-width:0;overflow-wrap:anywhere;background:#294259;color:#e5f3ff}
+#botKeys .botRow button:hover{background:#3e668c}
+@media(min-width:761px) and (max-width:940px){
+aside{width:308px}#folders{width:78px}#chats button{padding-inline:8px;column-gap:8px}
+aside:has(.drilled){width:348px}
+#posts:has(.bubble){padding-inline:48px}
+}

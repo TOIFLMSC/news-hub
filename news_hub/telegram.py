@@ -43,7 +43,7 @@ def parameters():
         "api_id": int(os.environ["TELEGRAM_API_ID"]),
         "api_hash": os.environ["TELEGRAM_API_HASH"],
         "system_language_code": "ru",
-        "device_model": "News Hub",
+        "device_model": "Unofficial Telegram Hub",
         "system_version": "Linux",
         "application_version": "0.2",
     }

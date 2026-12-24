@@ -7,9 +7,9 @@ import time
 from pathlib import Path
 
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import gallery
+from . import gallery, interactions
 from .reader import media
 from .telegram import TelegramError
 
@@ -134,6 +134,7 @@ def register(app, tg, access):
     from .forward import routes
 
     routes(app, reader)
+    interactions.register(app, reader)
 
     @app.get("/api/topics/{cid}")
     async def topics(cid: int, query: str = "", cursor: str = ""):
@@ -278,6 +279,20 @@ def register(app, tg, access):
         if not size:
             raise HTTPException(409)
         raw = request.headers.get("range")
+        if not raw and mime == "image/gif" and size > BLOCK:
+
+            async def gif_parts():
+                for offset in range(0, size, BLOCK):
+                    yield await r.chunk(f["id"], offset, min(BLOCK, size - offset))
+
+            return StreamingResponse(
+                gif_parts(),
+                media_type=mime,
+                headers={
+                    "Content-Length": str(size),
+                    "Cross-Origin-Resource-Policy": "same-origin",
+                },
+            )
         left, right = bounds(raw, size)
         if not raw and size > BLOCK:
             if mime == "image/jpeg" and size <= 8 * BLOCK:

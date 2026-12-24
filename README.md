@@ -1,9 +1,12 @@
-# News Hub
+# Telegram Hub
 
-Personal news reader with a self-hosted API and a private desktop scoring worker.
-Early development. Includes a single-account Telegram reader, QR sign-in,
-an unread queue and a desktop lexical baseline. Neural inference and
-forwarding are not implemented yet. Use synthetic data for tests.
+Unofficial Telegram Hub is a personal Telegram client with a separate recommended feed,
+a self-hosted API and a private desktop scoring worker. It supports QR sign-in,
+forum topics, media, forwarding, plain text, reactions and basic bot keyboards.
+The feed uses a lexical baseline. Use synthetic data for tests.
+
+The existing news_hub package, configuration keys and deployment identifiers
+remain stable for upgrades.
 
 ## Development
 

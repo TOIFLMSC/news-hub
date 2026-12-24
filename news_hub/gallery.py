@@ -102,7 +102,12 @@ async def download(r, cid, mid, topic, block):
     size = f.get("size")
     if not size:
         size = (await r.call("getFile", file_id=f["id"])).get("size")
-    extension = {"image/jpeg": "jpg", "video/mp4": "mp4", "video/webm": "webm"}.get(mime)
+    extension = {
+        "image/jpeg": "jpg",
+        "image/gif": "gif",
+        "video/mp4": "mp4",
+        "video/webm": "webm",
+    }.get(mime)
     if not size or not extension:
         raise HTTPException(409)
 

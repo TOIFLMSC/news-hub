@@ -1,1 +1,1 @@
-"""News Hub service and outbound desktop worker."""
+"""Telegram Hub service and outbound desktop worker."""

@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>News Hub</title>
+<title>Unofficial Telegram Hub</title>
 <link rel="stylesheet" href="/reader.css">
 <script src="/reader.js" defer></script>
 </head>
 <body>
-<header><strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 27V5h6l13 15v7h-4L8 16v11zM15 5h6l3 4V5h6v22h-5V17z"/></svg>News Hub</strong>
-<nav hidden><button id="news">Новости</button><button id="tg" class="selected">Telegram</button></nav>
+<header><strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 4h19v5h-7v19H9V9H2zm15 9h5v5h4V8h5v20h-5v-5h-4v5h-5z"/></svg><span><small>Unofficial</small> Telegram Hub</span></strong>
+<nav hidden><button id="tg" class="selected">Telegram</button><button id="news">Лента</button></nav>
 <span id="connection" role="status"></span></header>
 <main id="auth">
 <section>
@@ -31,8 +31,9 @@
 <section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="topics" hidden>Темы</button><button id="toggle" hidden></button></div>
 <div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
 <form id="composer" hidden>
-<small><span id="senderName"></span> <span id="sendInfo" role="status"></span></small>
-<div><textarea id="messageText" rows="1" placeholder="Сообщение…" aria-label="Текст сообщения"></textarea>
+<section id="botKeys" aria-label="Клавиатура бота" hidden></section>
+<small id="sendInfo" role="status"></small>
+<div><button type="button" id="insertEmoji" title="Эмодзи" aria-label="Вставить эмодзи"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 10v.5m6-.5v.5M8 14q4 5 8 0"/></svg></button><textarea id="messageText" rows="1" placeholder="Сообщение…" aria-label="Текст сообщения"></textarea>
 <button id="sendText" aria-label="Отправить" title="Отправить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 2l21 10L2 22l2-8 12-2-12-2z"/></svg></button></div>
 </form>
 </section>
