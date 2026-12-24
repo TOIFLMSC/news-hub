@@ -140,23 +140,45 @@ article.bubble{position:relative;overflow:visible;width:fit-content;min-width:13
 .series>.outgoing+.outgoing{border-top-right-radius:4px}
 .series>.bubble>.by>b{margin-right:6px}
 .series>.bubble+.bubble>.by>:is(b,small){display:none}
-.bubble .by{padding:6px 12px 0;justify-content:space-between;gap:14px;font-size:14px}
+.bubble .by{padding:6px 12px 0;gap:5px;flex-wrap:nowrap;font-size:14px}
 .bubble .by time{font-size:11px}
 .bubble .by b{color:#85d6ed}
 .outgoing .by b{color:#b7e3ff}
 .bubble p{padding:3px 12px 8px}
 .bubble .attachments,.bubble .origin,.bubble blockquote{margin-top:6px}
-.bubble footer{position:absolute;top:calc(50% - 17px);right:-39px;padding:0}
-.bubble.outgoing footer{right:auto;left:-39px}
-#posts .bubble footer button.forward{color:#8199af;border-radius:50%}
-.bubble footer svg{width:17px}
+.bubble[aria-haspopup]{touch-action:manipulation;-webkit-touch-callout:none}
+@media(pointer:coarse){
+  .bubble[aria-haspopup]{-webkit-user-select:none;user-select:none}
+  .bubble[aria-haspopup] a{-webkit-touch-callout:default;-webkit-user-select:text;user-select:text}
+}
+#selectionBar{display:flex;align-items:center;justify-content:space-between;background:var(--panel);border-top:1px solid var(--line);padding:6px 8px max(7px,env(safe-area-inset-bottom));gap:4px}
+#selectionBar:not([hidden])+#composer{display:none}
+#selectionBar button{min-height:44px;font-weight:600;color:var(--blue);padding:6px 10px}
+#selectionBar button:disabled{cursor:default}
+#selectionCount{color:var(--sub);font-size:14px;text-align:center}
+/* Reuse the avatar gutter for one stable column without moving message text. */
+.series:has(.pickMessage){container-type:inline-size}
+.series:has(.pickMessage)>.avatar{visibility:hidden}
+.pickMessage{position:absolute;inset:0;z-index:2;display:flex;align-items:center;border-radius:inherit;cursor:pointer}
+.bubble:has(.tile.note)>.pickMessage{border-radius:50%}
+.pickMessage:has(:checked){background:color-mix(in srgb,var(--blue) 15%,transparent);outline:2px solid var(--blue);outline-offset:-2px}
+.pickMessage:has(:focus-visible){outline:2px dashed var(--blue);outline-offset:1px}
+.pickMessage input{
+  --offset:calc(var(--gutter) - (var(--portrait) - 22px)/2);
+  position:absolute;left:calc(-1 * var(--offset));appearance:none;width:22px;height:22px;
+  padding:0;margin:0;border:2px solid var(--sub);border-radius:50%;background:var(--panel);cursor:pointer
+}
+.outgoing .pickMessage input{left:auto;right:calc(100cqi + var(--offset) - 22px)}
+.pickMessage input:checked{background:var(--blue);border-color:var(--blue)}
+.pickMessage input:checked::before{content:"";display:block;width:6px;height:11px;border:solid var(--bg);border-width:0 2px 2px 0;transform:translate(5px,1px) rotate(45deg)}
+.pickMessage:has(:disabled),.pickMessage input:disabled{cursor:not-allowed}
+.pickMessage input:disabled{opacity:.35}
 .bubble>.attachments:last-of-type{border-radius:0 0 12px 12px;overflow:hidden}
 @media(max-width:760px){
 #posts:has(.bubble){padding-inline:42px}
 article.bubble{max-width:89%}
 .bubble:has(.attachments){width:89%}
 .series{--portrait:30px;--gutter:35px}
-.bubble footer{right:-34px}.bubble.outgoing footer{left:-34px}
 #bar>.avatar{width:32px;height:32px}
 #bar{gap:6px}
 #bar #topics{padding:8px}
@@ -244,8 +266,6 @@ header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe
 #insertEmoji svg,.react svg,.noteSound svg{display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;width:100%}
 #posts .react{color:var(--sub);display:grid;place-items:center;width:32px;height:32px;padding:5px}
 #posts .react:hover{color:var(--blue)}
-.bubble .by:has(.react){gap:6px;flex-wrap:nowrap;padding:2px 6px 0 12px}
-#posts .by .react{width:28px;height:28px;flex:none}
 .bubble .by b{min-width:0}
 #posts footer .react{margin-left:auto}
 #posts footer .react+button.forward{margin-left:0}
@@ -277,17 +297,16 @@ header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe
 }
 #posts article.outgoing:has(.tile.note)>.by{margin-left:auto}
 #posts article:has(.tile.note)>.by time{padding-left:7px}
-/* Keep the time and per-message menu on continuations, including round videos. */
-#posts .bubble+.bubble>.by :is(.replyAction,.react){display:none}
+/* Put the time beside the last line of a continuation. */
 #posts .bubble+.bubble:has(>p):not(:has(.attachments,.interactions,.linkCard,.pinMark)){
   &>p{padding:7px 10px 7px 12px}
-  &>p:last-of-type::after{content:"";display:inline-block;width:75px}
-  &>.by{position:absolute;bottom:0;right:0;z-index:1;margin:0;padding:0 3px;gap:1px}
+  &>p:last-of-type::after{content:"";display:inline-block;width:40px}
+  &>.by{position:absolute;bottom:6px;right:10px;margin:0;padding:0}
 }
 #posts .bubble+.bubble:has(.tile.note):not(:has(.quote,.origin,blockquote,.pinMark)){
   display:grid;grid-template-columns:minmax(0,1fr);
   &>.attachments{grid-area:1/1}
-  &>.by{grid-area:1/1;place-self:end;z-index:1;margin:0;padding:0 3px;gap:1px}
+  &>.by{grid-area:1/1;place-self:end;z-index:1;margin:0;padding:2px 8px 2px 0}
 }
 .bubble .attachments:has(.tile.note){overflow:visible;margin:0}
 .bubble:has(.note) .reactions{padding:6px 0 0}
@@ -317,7 +336,6 @@ nav{gap:0}nav button{padding-inline:7px}
 #posts .replyAction{color:var(--sub);padding:5px;width:28px;height:28px;flex:none;display:grid;place-items:center}
 .replyAction svg{width:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round}
 #reader:has(#composer[hidden]) .replyAction{display:none}
-.bubble .by:has(.replyAction){gap:4px;flex-wrap:nowrap}
 .by time{margin-left:auto;white-space:nowrap}
 .quote,.linkCard{display:block;margin:5px 12px 3px;padding:5px 9px;min-width:0;max-width:calc(100% - 24px);border-left:3px solid var(--blue);background:#78caff16;border-radius:5px;text-align:left;color:inherit;line-height:1.35}
 .quote{width:calc(100% - 24px);font-size:14px}
@@ -375,7 +393,7 @@ body{color:var(--text)}
 :root:is([data-theme=day],[data-theme=glass]) :is(#chats em,#threads em,.primary,#auth button){background:var(--blue);color:white}
 :root:is([data-theme=day],[data-theme=glass]) article{background:#fff;box-shadow:0 1px 2px #18345418}
 :root:is([data-theme=day],[data-theme=glass]) article.outgoing{background:var(--out)}
-:root:is([data-theme=day],[data-theme=glass]) :is(.bubble .by b,.linkCard b,.quote b,article a,#posts .bubble .forward){color:var(--blue)}
+:root:is([data-theme=day],[data-theme=glass]) :is(.bubble .by b,.linkCard b,.quote b,article a){color:var(--blue)}
 :root:is([data-theme=day],[data-theme=glass]) .linkCard a,:root:is([data-theme=day],[data-theme=glass]) #posts .quote span{color:var(--text)}
 :root:is([data-theme=day],[data-theme=glass]) :is(.quote,.linkCard,article code){background:#1c74ac10}
 :root:is([data-theme=day],[data-theme=glass]) :is(.quote,.linkCard):hover{background:#1c74ac1f}
@@ -440,6 +458,10 @@ body{color:var(--text)}
 .pinMark svg{width:14px;fill:currentColor;stroke:currentColor;stroke-width:1.5}
 #context{position:fixed;inset:auto;margin:0;background:var(--panel);color:inherit;padding:6px;border:1px solid var(--line);box-shadow:0 8px 36px #0c234438;border-radius:15px;width:min(268px,calc(100vw - 16px));max-width:none;max-height:calc(100dvh - 16px);overflow:auto;overscroll-behavior:contain}
 #context::backdrop{background:#11253814}
+.menuTarget{outline:2px solid var(--blue);outline-offset:-2px}
+.menuTarget:has(.tile.note){outline:none}
+.menuTarget .tile.note video{outline:2px solid var(--blue)}
+.menuSource{padding:4px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--sub);font-size:13px}
 .menuItem{display:flex;align-items:center;width:100%;gap:14px;padding:9px 12px;text-align:left;font-size:15px}
 .menuItem svg{width:19px;height:19px}
 .menuItem.delete,.dangerOption{color:var(--danger)}
@@ -462,14 +484,12 @@ body{color:var(--text)}
   #posts .by:has(.messageMenu){padding-right:4px;gap:1px}
   .themes button{font-size:12px}
 }
-@media(max-width:410px){#posts .bubble .by .messageMenu{width:36px}}
 @media(max-width:350px){header strong{font-size:12px}nav button{padding:4px}#appearance{padding:4px}}
 @media(max-width:760px){
-  #posts .bubble:has(.messageMenu) :is(.by .react,footer .forward){display:none}
-  #posts .bubble:has(.messageMenu){max-width:94%}
-  #posts .bubble:has(.messageMenu):is(:has(.attachments:not(:has(.note))),:has(.linkCard)){width:100%}
-  #posts .bubble .by .messageMenu{width:38px;height:38px}
-  #posts .bubble .by .replyAction{width:36px;height:36px}
+  #posts .bubble{max-width:94%}
+  #posts .bubble:has(.attachments):not(:has(.note,.gif)),#posts .bubble:has(.linkCard){width:100%}
+  #selectionBar{padding-inline:4px}
+  #selectionBar button{padding-inline:6px;font-size:15px}
 }
 [data-theme=glass] #scroll[data-paper=default]{background-image:
   radial-gradient(ellipse 96% 58% at 108% -4%,transparent 92%,#ffffff61 99%,#ffffffa8 99.5%,transparent 100%),

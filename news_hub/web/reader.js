@@ -184,6 +184,8 @@ async function refresh(){
 ui("search").oninput=renderDirectory;
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  replyIntent++;
+  cancelHold();endSelection(false);
   closeMenu();
   revision=0;
   replyMarkup=null;ui("botKeys").replaceChildren();ui("botKeys").hidden=true;
@@ -225,6 +227,7 @@ async function switchView(feed){
 ui("news").onclick=()=>switchView(true).catch(error);
 ui("tg").onclick=()=>switchView(false).catch(error);
 ui("back").onclick=()=>{
+  if(selection){endSelection();return}
   if(chat?.forum&&forum?.id===chat.id){
     pauseVideos();
     ui("workspace").classList.remove("opened");ui("threadBack").focus();
@@ -401,6 +404,7 @@ function groupMessages(){
   for(const node of posts.querySelectorAll(":scope > .series,:scope > .day")){
     if(!used.has(node)){clearPhotos(node);node.remove()}
   }
+  if(selection)syncSelection();
 }
 async function showSponsors(cid,id){
   if(posts.querySelector(".sponsor"))return;
@@ -676,7 +680,7 @@ function article(m){
   if(m.interactive)renderInteractions(el,m);
   const footer=create("footer");el.append(footer);
   if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(footer,m);
-  if(!chat?.protected){
+  if(!bubble&&!chat?.protected){
     const share=button("Переслать",()=>forwardFrom(m),"forward");
     share.setAttribute("aria-label",m.parts?"Переслать альбом":"Переслать");
     const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
@@ -685,20 +689,21 @@ function article(m){
     path.setAttribute("d","M3 20Q4 8 14 8V3l8 8-8 8v-5Q7 14 3 20Z");svg.append(path);
     share.replaceChildren(svg);share.title=share.getAttribute("aria-label");footer.append(share);
   }
-  if(m.interactive){
+  if(!bubble&&m.interactive){
     const react=button("",()=>pickReaction(el,m),"react");
     react.title="Реакции Telegram";react.setAttribute("aria-label",react.title);
     react.innerHTML='<svg viewBox="0 0 24 24"><path d="M20.5 11A9 9 0 1 1 14 3.2M8 10v.5m6-.5v.5M8 14q4 5 8 0M19 2v6m-3-3h6"/></svg>';
-    if(bubble)by.append(react);else footer.insertBefore(react,footer.querySelector(".forward"));
+    footer.insertBefore(react,footer.querySelector(".forward"));
   }
-  if(!news&&m.interactive){
+  if(!news&&!bubble&&m.interactive){
     const reply=button("",()=>chooseReply(m),"replyAction");
     reply.title="Ответить";reply.setAttribute("aria-label",reply.title);
     reply.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 19Q20 8 10 8V3L2 11l8 8v-5q7 0 11 5Z"/></svg>';
-    by.insertBefore(reply,by.querySelector(".react"));
+    by.append(reply);
   }
   if(!footer.children.length)footer.remove();
-  if(!news&&m.interactive)messageControls(el,by,m);
+  if(!news&&m.interactive)messageControls(el,by,m,bubble);
+  if(selection&&bubble)mountSelection(el);
   return el;
 }
 
@@ -893,7 +898,8 @@ function portrait(c){
   return el;
 }
 function clearPhotos(parent){
-  for(const node of parent.querySelectorAll(".messageMenu")){menuLoader.unobserve(node);menuQueue.delete(node)}
+  if(parent.matches("article[data-mid]")){menuLoader.unobserve(parent);menuQueue.delete(parent)}
+  for(const node of parent.querySelectorAll("article[data-mid]")){menuLoader.unobserve(node);menuQueue.delete(node)}
   for(const node of parent.querySelectorAll(".quote")){replyLoader.unobserve(node);replyQueue.delete(node)}
   for(const img of parent.querySelectorAll("[data-photo]")){photoLoader.unobserve(img);iconQueue.delete(img)}
 }
@@ -1046,9 +1052,67 @@ function formatted(m){
   }
   return p;
 }
-function forwardFrom(m,single=false,select=false){
-  const related=single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source);
-  const selected=new Set([m.mid]);
+const selectionBar=ui("selectionBar");
+let selection=null;
+function mountSelection(el){
+  const m=el.message,label=create("label",null,"pickMessage"),box=create("input");
+  el.tabIndex=-1;
+  for(const child of el.children)child.inert=true;
+  box.type="checkbox";box.checked=selection===el;
+  box.disabled=!menuRights(m)?.forward;
+  const hint=el.querySelector(".spoiler")?"Скрытый текст":m.body?.slice(0,90)||"Вложение";
+  box.setAttribute("aria-label",[el.sender.name,el.querySelector("time").textContent,hint].join(" · "));
+  box.onchange=syncSelection;
+  label.append(box);el.append(label);
+}
+function syncSelection(){
+  if(!selection)return;
+  const chosen=[];
+  let count=0;
+  for(const box of posts.querySelectorAll(".pickMessage input")){
+    const m=box.closest("article").message;
+    box.disabled=!!chat.protected||!menuRights(m)?.forward;
+    if(box.disabled)box.checked=false;
+    if(box.checked){chosen.push(m);count+=m.parts?.length||1}
+  }
+  if(!chosen.length){endSelection();return}
+  ui("selectionCount").textContent="Выбрано · "+chosen.length;
+  ui("forwardSelection").disabled=count>100;
+  if(count>100)ui("selectionCount").textContent=count+" из 100";
+  return chosen;
+}
+function startSelection(el){
+  if(selection||!el.isConnected||chat.protected||!menuRights(el.message)?.forward)return;
+  replyIntent++;
+  selection=el;
+  for(const node of posts.querySelectorAll(".bubble"))mountSelection(node);
+  selectionBar.hidden=false;syncSelection();
+  el.querySelector(".pickMessage input")?.focus({preventScroll:true});
+}
+function endSelection(focus=true){
+  if(!selection)return;
+  const anchor=selection;
+  selection=null;selectionBar.hidden=true;
+  for(const label of posts.querySelectorAll(".pickMessage")){
+    const el=label.parentElement;
+    label.remove();
+    for(const child of el.children)child.inert=false;
+    if(el.message.interactive)el.tabIndex=0;else el.removeAttribute("tabindex");
+  }
+  if(focus)(anchor.isConnected?anchor:sc).focus({preventScroll:true});
+}
+ui("cancelSelection").onclick=()=>endSelection();
+ui("forwardSelection").onclick=()=>{
+  const chosen=syncSelection();
+  if(chosen?.length&&!ui("forwardSelection").disabled)forwardFrom(chosen[0],false,false,chosen);
+};
+document.addEventListener("keydown",e=>{
+  if(selection&&e.key==="Escape"&&!picker.open&&!viewer.open)endSelection();
+});
+function forwardFrom(m,single=false,select=false,batch=null){
+  const related=batch||(single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source));
+  const selected=new Set(batch?batch.map(x=>x.mid):[m.mid]);
+  const origin=selection;
   function selectMore(){
     dialog("Выбери сообщения",()=>destinations());
     const list=create("div",null,"choices");pickerBody.append(list);
@@ -1069,7 +1133,11 @@ function forwardFrom(m,single=false,select=false){
   async function destinations(){
     const id=dialog("Переслать",null);
     const input=searchBox("Найти канал, группу или чат");
-    if(related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,selectMore,"pickMore"));
+    if(!batch&&related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,()=>{
+      if(!chat||chat.channel)return selectMore();
+      const el=posts.querySelector('[data-mid="'+m.mid+'"]');
+      picker.close();if(el)startSelection(el);
+    },"pickMore"));
     const list=create("div",null,"choices");pickerBody.append(list);
     list.append(create("p","Загружаем адресатов…","empty"));
     try{
@@ -1125,7 +1193,13 @@ function forwardFrom(m,single=false,select=false){
           return;
         }
         const n=response.states.filter(s=>s==="sent").length;
-        if(n===data.count){if(id===dialogRun)picker.close();toast("Переслано · "+n);return}
+        if(n===data.count){
+          if(id===dialogRun&&picker.open){
+            picker.close();
+            if(batch&&selection===origin)endSelection();
+          }
+          toast("Переслано · "+n);return;
+        }
         if(id===dialogRun){
           send.textContent="Подтверждено "+n+" из "+data.count;
           ui("problem").textContent=response.states.map((s,i)=>(i+1)+" — "+(s==="sent"?"отправлено":s==="failed"?"не отправлено":"проверь чат")).join(", ");
@@ -1139,7 +1213,7 @@ function forwardFrom(m,single=false,select=false){
 
 const composer=ui("composer"),inputText=ui("messageText"),sendText=ui("sendText");
 const drafts=new Map();
-let sendContext=null;
+let sendContext=null,replyIntent=0;
 function renderDraftReply(){
   const box=ui("replyDraft"),reply=sendContext?.draft.reply;
   box.hidden=!reply;box.replaceChildren();
@@ -1149,6 +1223,7 @@ function renderDraftReply(){
   fillQuote(quote,reply);box.append(quote,cancel);
 }
 function chooseReply(m){
+  replyIntent++;
   if(!sendContext||sendContext.draft.busy||composer.hidden)return;
   const {draft,key,address}=sendContext;
   if(m&&m.source!==address.target)return;
@@ -1205,7 +1280,8 @@ inputText.onkeydown=e=>{
 composer.onsubmit=async e=>{
   e.preventDefault();
   const ctx=sendContext;
-  if(!ctx||composer.hidden||ctx.draft.busy||!ctx.draft.text.trim())return;
+  if(!ctx||selection||composer.hidden||ctx.draft.busy||!ctx.draft.text.trim())return;
+  replyIntent++;
   const {draft,key,address,data}=ctx;
   if(Array.from(draft.text).length>data.limit){ui("sendInfo").textContent="Лимит сообщения · "+data.limit;return}
   draft.busy=true;inputText.readOnly=true;sendText.disabled=true;renderDraftReply();
@@ -1489,11 +1565,17 @@ async function updateArticle(el,m){
     const node=article({...fresh,label:m.label});
     clearPhotos(el);el.replaceWith(node);groupMessages();preload();return;
   }
-  m.menu=fresh.menu;m.quick=fresh.quick;
+  // An interaction-only update can hit the metadata deadline. Keep the snapshot
+  // for the same message revision until its replacement arrives.
+  el.retryRights=!fresh.menu;
+  m.menu=fresh.menu??m.menu;m.quick=fresh.quick??m.quick;
   updatePin(el,m,fresh.menu?.pinned??fresh.pinned);
-  const trigger=el.querySelector(".messageMenu");
-  if(trigger&&(!menuRights(m)||!m.quick))menuLoader.observe(trigger);
+  if(m.interactive&&(el.retryRights||!menuRights(m)||!m.quick))menuLoader.observe(el);
   m.reactions=fresh.reactions;renderInteractions(el,m);
+  if(selection){
+    for(const node of el.children)if(!node.classList.contains("pickMessage"))node.inert=true;
+    syncSelection();
+  }
 }
 setInterval(async()=>{
   if(!chat||!canRead()||checkingChanges)return;
@@ -1503,9 +1585,11 @@ setInterval(async()=>{
     if(id!==epoch||!data.ids)return;
     if(data.protected!=null&&!!chat.protected!==data.protected){
       chat.protected=data.protected;
-      for(const trigger of posts.querySelectorAll(".messageMenu")){
-        trigger.closest("article").message.menu=null;
-        menuLoader.observe(trigger);
+      if(chat.protected)endSelection();
+      for(const el of posts.querySelectorAll("article[data-mid]")){
+        if(!el.message.interactive)continue;
+        el.message.menu=null;
+        menuLoader.observe(el);
       }
     }
     setKeyboard(data.replyMarkup);
@@ -1788,7 +1872,9 @@ async function refreshRights(el){
     clearPhotos(el);el.replaceWith(article({...data.changed,label:m.label}));groupMessages();preload();return;
   }
   m.menu=data;
+  el.retryRights=false;
   if(menuRights(m))updatePin(el,m,data.pinned);
+  if(selection)syncSelection();
   return menuRights(m);
 }
 // Only a partial page (timeout, album merge or failed TDLib lookup) needs a retry.
@@ -1799,7 +1885,7 @@ function loadMenu(el){
   const current=()=>el.isConnected&&id===epoch&&!news&&chat?.id===m.source&&(topic?.id||0)===tid;
   if(!current())return;
   const jobs=[];
-  if(!menuRights(m))jobs.push(refreshRights(el));
+  if(el.retryRights||!menuRights(m))jobs.push(refreshRights(el));
   if(!m.quick)jobs.push(api("/api/reactions/"+ref(m)).then(data=>{
     if(current())m.quick=data.options?.slice(0,6);
   }));
@@ -1810,12 +1896,12 @@ const menuQueue=new Set();
 let menuRequests=0;
 function drainMenus(){
   while(menuRequests<2&&menuQueue.size){
-    const trigger=menuQueue.values().next().value;
-    menuQueue.delete(trigger);
-    if(!trigger.isConnected)continue;
-    menuLoader.unobserve(trigger);
+    const el=menuQueue.values().next().value;
+    menuQueue.delete(el);
+    if(!el.isConnected)continue;
+    menuLoader.unobserve(el);
     menuRequests++;
-    Promise.resolve(loadMenu(trigger.closest("article"))).finally(()=>{menuRequests--;drainMenus()});
+    Promise.resolve(loadMenu(el)).finally(()=>{menuRequests--;drainMenus()});
   }
 }
 const menuLoader=new IntersectionObserver(entries=>{
@@ -1824,20 +1910,73 @@ const menuLoader=new IntersectionObserver(entries=>{
   }
   drainMenus();
 },{root:sc,rootMargin:"300px"});
-function messageControls(el,by,m){
+let hold=null;
+function cancelHold(){
+  clearTimeout(hold?.timer);hold=null;
+}
+function consumeRelease(e){
+  // A long touch can synthesize a click on the newly opened dialog or one of its actions.
+  if(e.cancelable)e.preventDefault();
+}
+function showHeldMessage(){
+  if(!hold||hold.opened)return;
+  const {el,x,y}=hold;
+  if(!el.isConnected||selection||!canRead())return cancelHold();
+  hold.opened=true;
+  document.addEventListener("touchend",consumeRelease,{capture:true,passive:false,once:true});
+  openMenu(el,el.message,el,{clientX:x,clientY:y});
+}
+document.addEventListener("pointerdown",e=>{
+  document.removeEventListener("touchend",consumeRelease,true);
+  cancelHold();
+  if(e.pointerType!=="touch"||!e.isPrimary||selection||!canRead())return;
+  const el=e.target.closest("#posts .bubble[aria-haspopup]");
+  if(!el||e.target.closest("a,button,input,textarea"))return;
+  hold={el,x:e.clientX,y:e.clientY,id:e.pointerId,timer:setTimeout(showHeldMessage,450)};
+},true);
+document.addEventListener("pointermove",e=>{
+  if(hold?.id===e.pointerId&&Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>10)cancelHold();
+},true);
+for(const type of ["pointerup","pointercancel"]){
+  document.addEventListener(type,e=>{if(hold?.id===e.pointerId)cancelHold()},true);
+}
+sc.addEventListener("scroll",cancelHold,{passive:true});
+window.addEventListener("blur",cancelHold);
+document.addEventListener("visibilitychange",cancelHold);
+function messageControls(el,by,m,bubble){
   updatePin(el,m,menuRights(m)?.pinned??m.pinned);
-  const trigger=button("",()=>openMenu(el,m,trigger),"messageMenu");
+  const trigger=bubble?el:button("",()=>openMenu(el,m,trigger),"messageMenu");
   trigger.setAttribute("aria-haspopup","menu");
-  trigger.title="Действия с сообщением";trigger.setAttribute("aria-label",trigger.title);
-  trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
-  by.append(trigger);
-  if(!menuRights(m)||!m.quick)menuLoader.observe(trigger);
+  if(bubble){
+    el.tabIndex=0;
+    el.setAttribute("aria-keyshortcuts","Shift+F10");
+    el.setAttribute("aria-description","Действия с сообщением — Shift+F10 или удержание.");
+    el.ondblclick=async e=>{
+      if(selection||e.button||e.ctrlKey||e.altKey||e.metaKey||e.shiftKey||!canRead()||
+         !sendContext||composer.hidden||sendContext.draft.busy||
+         e.target.closest("a,button,input,textarea,video,audio,[role=button]"))return;
+      const intent=++replyIntent;
+      const rights=menuRights(m)||await refreshRights(el).catch(()=>null);
+      if(intent!==replyIntent||!rights?.reply||!el.isConnected||selection||!canRead())return;
+      window.getSelection()?.removeAllRanges();
+      chooseReply(m);
+    };
+  }else{
+    trigger.title="Действия с сообщением";trigger.setAttribute("aria-label",trigger.title);
+    trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+    by.append(trigger);
+  }
+  if(!menuRights(m)||!m.quick)menuLoader.observe(el);
   el.oncontextmenu=e=>{
-    if(e.shiftKey||e.target.closest("a,input,textarea,video,audio"))return;
-    e.preventDefault();openMenu(el,m,trigger,e.clientX||e.clientY?e:null);
+    if(e.shiftKey||e.target.closest("a,input,textarea")||(!bubble&&e.target.closest("video,audio")))return;
+    e.preventDefault();
+    if(selection)return;
+    if(hold?.el===el){showHeldMessage();return}
+    if(bubble&&e.pointerType==="touch")return;
+    openMenu(el,m,trigger,e.clientX||e.clientY?e:null);
   };
   el.onkeydown=e=>{
-    if(e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10")){
+    if(!selection&&(e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10"))){
       e.preventDefault();openMenu(el,m,trigger);
     }
   };
@@ -1846,7 +1985,11 @@ function closeMenu(){
   contextRun++;
   if(contextBox.open)contextBox.close();
 }
-contextBox.onclose=()=>{if(!contextBox.open){menu.replaceChildren();schedule()}};
+contextBox.onclose=()=>{
+  if(contextBox.open)return;
+  posts.querySelector(".menuTarget")?.classList.remove("menuTarget");
+  menu.replaceChildren();schedule();
+};
 contextBox.onclick=e=>{if(e.target===contextBox)closeMenu()};
 contextBox.onkeydown=e=>{
   const list=[...menu.querySelectorAll("button:not([disabled])")],i=list.indexOf(document.activeElement);
@@ -1937,7 +2080,7 @@ function openMenu(el,m,trigger,event){
   if(rights?.pin)row("pin",rights.pinned?"Открепить":"Закрепить",()=>confirmMenu(el,m,rights,false));
   if(rights?.forward&&!chat.protected){
     row("forward","Переслать",()=>forwardFrom(m));
-    row("select","Выделить",()=>forwardFrom(m,false,true));
+    row("select","Выделить",()=>chat.channel?forwardFrom(m,false,true):startSelection(el));
   }
   if(rights?.self||rights?.everyone)row("delete","Удалить",()=>confirmMenu(el,m,rights,true));
   const chosen=new Set((m.reactions||[]).filter(r=>r.chosen&&r.key!=="paid").map(r=>r.key));
@@ -1964,7 +2107,14 @@ function openMenu(el,m,trigger,event){
     actions.append(create("small","Действия недоступны","menuNote"));
   }
   if(event)trigger.focus({preventScroll:true});
+  posts.querySelector(".menuTarget")?.classList.remove("menuTarget");
+  if(el.classList.contains("bubble"))el.classList.add("menuTarget");
   contextBox.showModal();place();pauseVideos();
+  if(el.sender&&innerWidth<=760&&el.getBoundingClientRect().bottom>contextBox.getBoundingClientRect().top){
+    const text=el.querySelector(".spoiler")?"":m.body?.slice(0,80);
+    const hint=[m.out?"Вы":el.sender.name,el.querySelector("time").textContent,text].filter(Boolean);
+    menu.prepend(create("div",hint.join(" · "),"menuSource"));
+  }
 }
 window.addEventListener("resize",closeMenu);
 boot().catch(error);
