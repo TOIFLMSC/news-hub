@@ -89,6 +89,21 @@ class Pipeline(unittest.TestCase):
             store.exclude(db, "a")
             self.assertFalse(store.finish(db, **next(predict(job))))
 
+    def test_same_mid_is_scoped_to_one_channel(self):
+        with store.transaction(self.path) as db:
+            store.read_to(db, "b", 100)
+            for mid in range(101, 103):
+                store.ingest(db, "b", mid, mid, "космос", 1, kind="channel")
+            for source in ("a", "b"):
+                store.rate(db, source, 101, "like")
+            for result in predict(store.claim(db)):
+                self.assertTrue(store.finish(db, **result))
+            store.mark(db, "a", 102)
+            store.exclude(db, "a")
+            self.assertEqual([(p["source"], p["mid"]) for p in store.feed(db)], [("b", "102")])
+            store.read_to(db, "a", 104)
+            self.assertEqual(len(store.feed(db)), 1)
+
     def test_unknown_status_and_private_messages(self):
         with store.transaction(self.path) as db:
             with self.assertRaises(ValueError):
