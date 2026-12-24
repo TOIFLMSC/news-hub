@@ -1,0 +1,77 @@
+import json
+import os
+import secrets
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+import uvicorn
+
+from news_hub import store, worker
+from news_hub.api import create_app
+
+
+class ApiTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "news.sqlite3"
+        store.migrate(path)
+        with store.transaction(path) as db:
+            store.read_to(db, "a", 1)
+            for mid in range(1, 4):
+                store.ingest(db, "a", mid, mid, "тест подборки", 1, kind="channel")
+        self.ui, self.worker = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with patch.dict(os.environ, NEWS_HUB_UI_TOKEN=self.ui, NEWS_HUB_WORKER_TOKEN=self.worker):
+            app = create_app(path, "test")
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        self.port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", proxy_headers=False))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(setattr, server, "should_exit", True)
+        for _ in range(150):
+            if server.started:
+                return
+            time.sleep(0.02)
+        self.fail("server failed to start")
+
+    def request(self, url, token="", expected=200, payload=None, **headers):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            headers["Authorization"] = "Bearer " + token
+            headers["Content-Type"] = "application/json"
+            conn.request(
+                "POST" if payload is not None else "GET", url, json.dumps(payload), headers
+            )
+            response = conn.getresponse()
+            self.assertEqual(response.status, expected)
+            return json.load(response)
+        finally:
+            conn.close()
+
+    def test_roles_and_feed(self):
+        self.assertEqual(self.request("/healthz")["revision"], "test")
+        self.request("/api/status", expected=401)
+        self.request("/api/status", self.worker, 401)
+        self.request("/worker/claim", self.ui, 401, {})
+        self.request("/api/status", self.ui, 403, Origin="https://example.org")
+        decision = {"source": "a", "mid": 2, "label": "like"}
+        status = self.request("/api/decision", self.ui, payload=decision)
+        self.assertEqual(status["queued"], 1)
+        batch = worker.post(self.port, self.worker, "/worker/claim", {})
+        results = list(worker.predict(batch))
+        for accepted in (1, 0):
+            reply = worker.post(self.port, self.worker, "/worker/results", results)
+            self.assertEqual(reply["accepted"], accepted)
+        self.assertEqual([p["mid"] for p in self.request("/api/feed", self.ui)], ["3"])
+        self.request("/api/decision", self.ui, payload={**decision, "mid": 3, "label": "seen"})
+        self.assertEqual(self.request("/api/feed", self.ui), [])

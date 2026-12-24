@@ -1,0 +1,153 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check runtime dependencies, tests and lint
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/news-ci"
+          source "$RUNNER_TEMP/news-ci/bin/activate"
+          mkdir -p dist/release/install-inputs
+          python -m pip download --only-binary=:all: --no-deps -r requirements.lock \
+            --dest dist/release/install-inputs
+          python -m pip install --no-index --find-links dist/release/install-inputs \
+            --no-deps -r requirements.lock
+          python -m pip check
+          python -m pip install ruff==0.17.4
+          python -m unittest discover -s tests
+          ruff check news_hub tests deploy/adapter.py
+      - name: Seal and verify the offline release
+        run: |
+          cp requirements.lock dist/release/
+          find news_hub -type f -name '*.py' -exec cp --parents -t dist/release/ {} +
+          python3.12 deploy/pull-cd/bundle.py dist/release "$GITHUB_SHA"
+          export CHECK_DIR="$(mktemp -d)"
+          umask 0007
+          python3.12 - <<'PY'
+          import json, os, shutil, sys
+          from pathlib import Path
+          sys.path.insert(0, "deploy/pull-cd")
+          from install import validate
+          from pull_release import unpack
+          config = json.loads(Path("deploy/project.example.json").read_text())
+          assert validate(config) == config["github"]["prefix"] == "news-hub"
+          check = Path(os.environ["CHECK_DIR"])
+          archive = shutil.make_archive(str(check / "bundle"), "zip", "dist/release")
+          unpack(archive, check / "stage", os.environ["GITHUB_SHA"])
+          PY
+          adapter() { python3.12 deploy/adapter.py "$@"; }
+          release="$CHECK_DIR/release"
+          export PULL_CD_DATA="$CHECK_DIR/data"
+          export PULL_CD_REVISION="$GITHUB_SHA"
+          export PULL_CD_HEALTH_URL="http://127.0.0.1:18879/healthz"
+          mkdir "$PULL_CD_DATA" "$CHECK_DIR/empty" "$CHECK_DIR/saved"
+          adapter stage "$CHECK_DIR/stage"
+          mv "$CHECK_DIR/stage" "$release"
+          mv "$release/install-inputs" "$CHECK_DIR/unused"
+          chmod -R g-w,o-rwx "$release"
+          PULL_CD_BOOTSTRAP=1 adapter snapshot "$CHECK_DIR/empty"
+          cp -r "$CHECK_DIR/empty" "$CHECK_DIR/candidate"
+          adapter migrate "$release" "$CHECK_DIR/candidate"
+          adapter verify "$CHECK_DIR/candidate"
+          adapter apply "$CHECK_DIR/candidate"
+          adapter can-stop
+          python3.12 - <<'PY'
+          import os, sqlite3
+          from pathlib import Path
+          import stat
+          db = Path(os.environ["PULL_CD_DATA"]) / "news.sqlite3"
+          assert stat.S_IMODE(db.stat().st_mode) == 0o660
+          with sqlite3.connect(db) as conn:
+              conn.execute("PRAGMA journal_mode=WAL")
+              conn.execute("CREATE TABLE smoke(value TEXT NOT NULL)")
+              conn.execute("INSERT INTO smoke VALUES ('preserved')")
+          PY
+          adapter snapshot "$CHECK_DIR/saved"
+          cp -r "$CHECK_DIR/saved" "$CHECK_DIR/upgrade"
+          adapter migrate "$release" "$CHECK_DIR/upgrade"
+          adapter apply "$CHECK_DIR/upgrade"
+          adapter apply "$CHECK_DIR/empty"
+          adapter apply "$CHECK_DIR/saved"
+          adapter apply "$CHECK_DIR/saved"
+          adapter verify "$PULL_CD_DATA"
+          python3.12 - <<'PY'
+          import json, os, sqlite3, subprocess, sys, time
+          from pathlib import Path
+          from urllib.request import urlopen
+          with sqlite3.connect(Path(os.environ["PULL_CD_DATA"]) / "news.sqlite3") as conn:
+              assert conn.execute("SELECT value FROM smoke").fetchall() == [("preserved",)]
+          release = Path(os.environ["CHECK_DIR"]) / "release"
+          app = subprocess.Popen([sys.executable, "deploy/adapter.py", "start", release])
+          try:
+              for _ in range(50):
+                  if app.poll() is not None:
+                      raise RuntimeError("server stopped before readiness")
+                  try:
+                      with urlopen(os.environ["PULL_CD_HEALTH_URL"], timeout=1) as response:
+                          health = json.load(response)
+                      assert health["status"] == "ok"
+                      assert health["revision"] == os.environ["GITHUB_SHA"]
+                      break
+                  except OSError:
+                      time.sleep(0.2)
+              else:
+                  raise RuntimeError("readiness timeout")
+          finally:
+              app.terminate()
+              app.wait(timeout=10)
+          PY
+      - name: Publish verified release
+        id: upload
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: news-hub-${{ github.sha }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  mirror:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Mirror the exact CI archive for credential-free server pulls
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.verify.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]]
+          file="news-hub-$ARTIFACT.zip"
+          url="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+          gh api "$url/zip" > "$file"
+          test "sha256:$(sha256sum "$file" | cut -d' ' -f1)" = "$(gh api "$url" --jq .digest)"
+          tag="build-$GITHUB_SHA"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$file" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$file" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "News Hub ${GITHUB_SHA:0:8}" --prerelease --notes "Verified server build"
+          fi

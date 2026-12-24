@@ -1,0 +1,24 @@
+# Deny by default. Publish only reviewed source and deployment templates.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/pyproject.toml
+!/requirements.lock
+!/news_hub/
+!/tests/
+!/.github/
+!/deploy/
+**/__pycache__/
+*.py[cod]
+*.db*
+*.sqlite*
+*.session*
+*.env*
+*.pem
+*.key
+*.age
+**/project.json
+**/github-token
+**/age-recipient
+**/rclone.conf
