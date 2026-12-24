@@ -103,15 +103,9 @@ aside{width:100%}#folders{width:82px}
 .arrows{display:flex;justify-content:space-between;padding:8px}
 .tile{display:grid;min-width:0;align-items:center;overflow:hidden;background:#0b1420}
 .tile img[role=button]{cursor:zoom-in}
-.album{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
-.album .tile{aspect-ratio:1.32;position:relative}
-.album .tile img,.album .tile video{position:absolute;inset:0;width:100%;height:100%;max-height:none;object-fit:cover}
-.album .tile video:fullscreen{object-fit:contain}
-.album.count3 .tile:first-child,.album.count5 .tile:first-child,.album.count7 .tile:first-child{grid-column:span 2;aspect-ratio:2.25}
-.album:is(.count6,.count9){grid-template-columns:repeat(3,minmax(0,1fr))}
-.album:is(.count8,.count10){grid-template-columns:repeat(6,minmax(0,1fr))}
-.album:is(.count8,.count10) .tile{grid-column:span 2}
-.album.count8 .tile:nth-child(-n+2),.album.count10 .tile:nth-child(-n+4){grid-column:span 3}
+.album,.albumRow{display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
+.albumRow{width:100%;grid-template-rows:minmax(0,1fr)}
+.album .tile img,.album .tile video{position:absolute;inset:0;width:100%;height:100%;max-height:none;object-fit:contain}
 .origin,blockquote{display:flex;flex-direction:column;align-items:flex-start;margin:2px 12px 8px;border-left:3px solid var(--blue);padding:5px 10px;background:#78c5ff10;border-radius:4px;color:var(--blue);font-size:14px;overflow-wrap:anywhere}
 .origin .avatar{width:21px;height:21px}
 .origin button,.origin b,.origin small{color:var(--blue);font-size:14px;max-width:100%;overflow-wrap:anywhere}
@@ -284,7 +278,37 @@ nav{gap:0}nav button{padding-inline:7px}
 @media(max-width:350px){header strong svg{display:none}header strong{font-size:14px}nav button{font-size:13px}}
 #toast{pointer-events:none;bottom:82px;max-height:38dvh;overflow-wrap:anywhere;overflow:hidden}
 #toast button{pointer-events:auto}
-.folderCount{display:block;width:fit-content;min-width:20px;padding:0 6px;color:#092135;background:var(--blue);margin:4px auto 0;border-radius:12px}
+#folders button{padding:10px 2px 9px;line-height:1.3}
+#folders button.selected{background:#1b354d;color:var(--blue)}
+.folderIcon{display:block;position:relative;width:32px;height:28px;margin:0 auto 5px}
+.folderIcon svg{width:100%;fill:currentColor}
+.folderCount{position:absolute;top:-6px;right:-14px;min-width:21px;padding:0 5px;background:#48637c;color:white;font:600 12px/19px "Segoe UI",sans-serif;border-radius:14px;box-shadow:0 0 0 2px #111d29;white-space:nowrap}
+.selected .folderCount,#folders button:first-child .folderCount{background:var(--blue);color:#092135}
+.selected .folderCount{box-shadow:0 0 0 2px #1b354d}
+#posts .replyAction{color:var(--sub);padding:5px;width:28px;height:28px;flex:none;display:grid;place-items:center}
+.replyAction svg{width:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round}
+#reader:has(#composer[hidden]) .replyAction{display:none}
+.bubble .by:has(.replyAction){gap:4px;flex-wrap:nowrap}
+.by time{margin-left:auto;white-space:nowrap}
+.quote,.linkCard{display:block;margin:5px 12px 3px;padding:5px 9px;min-width:0;max-width:calc(100% - 24px);border-left:3px solid var(--blue);background:#78caff16;border-radius:5px;text-align:left;color:inherit;line-height:1.35}
+.quote{width:calc(100% - 24px);font-size:14px}
+.quote b,.quote span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.quote b,.linkCard b{color:#91d6ff}
+#posts .quote span{color:#edf3f9}
+.quote:hover,.linkCard:hover{background:#78caff28}
+.highlight{outline:2px solid var(--blue);outline-offset:-2px}
+#replyDraft{max-width:860px;margin:auto;display:flex;align-items:center}
+#replyDraft .quote{flex:1;margin:2px 0 5px 8px}
+#replyDraft button{font-size:20px;color:var(--sub)}
+.linkCard{font-size:14px;margin-bottom:10px;overflow:hidden;overflow-wrap:anywhere}
+.linkCard a{display:block;color:inherit}
+.linkCard a:hover{text-decoration:none}
+.linkCard strong,.linkCard span{display:block;margin-top:3px}
+.linkCard strong{font-size:15px;letter-spacing:0;white-space:normal}
+.linkCard span{white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:6;overflow:hidden}
+.linkCard :is(img,video){display:block;width:100%;height:auto;max-height:50dvh;object-fit:contain;border-radius:5px;margin:6px 0 2px}
+.linkCard img.compact{float:right;width:min(33%,98px);margin:1px 0 5px 8px;max-height:108px}
+.bubble:has(.linkCard){width:min(500px,82%)}
 #botKeys{max-height:23dvh;overflow:auto}
 #botKeys .botRow button{flex:1;min-width:0;overflow-wrap:anywhere;background:#294259;color:#e5f3ff}
 #botKeys .botRow button:hover{background:#3e668c}

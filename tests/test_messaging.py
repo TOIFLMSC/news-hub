@@ -72,7 +72,11 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         if op == "getOption":
             return {"value": 4096}
         if op == "getMessageProperties":
-            return {"can_be_saved": self.allowed, "can_be_forwarded": self.allowed}
+            return {
+                "can_be_saved": self.allowed,
+                "can_be_forwarded": self.allowed,
+                "can_be_replied": self.allowed,
+            }
         if op == "getMessage":
             return photo(args["message_id"])
         if op == "sendMessage":
@@ -92,6 +96,21 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
             "text": "text\nsecond",
         }
         return TextMessage(**(data | changes))
+
+    async def test_send_reply(self):
+        d = await self.draft(reply_id=23)
+        await self.fw.send(d, b"me")
+        (sent,) = self.sent
+        self.assertEqual(sent["reply_to"]["message_id"], 23)
+        self.assertEqual(sent["reply_to"]["@type"], "inputMessageReplyToMessage")
+        self.assertFalse(sent["input_message_content"]["link_preview_options"]["is_disabled"])
+
+    async def test_reject_reply_to_wrong_topic(self):
+        self.forum = True
+        self.r.topic = 2
+        with self.assertRaises(HTTPException):
+            await self.fw.send(await self.draft(reply_id=23), b"me")
+        self.assertFalse(self.sent)
 
     async def test_topic_send_once(self):
         self.forum = True

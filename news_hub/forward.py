@@ -9,7 +9,7 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import albums
-from .dialogs import user_name
+from .dialogs import forum_id, user_name
 from .telegram import TelegramError
 
 
@@ -19,6 +19,7 @@ class Target(BaseModel):
 
 
 class TextMessage(Target):
+    reply_id: int | None = Field(default=None, gt=0, lt=2**53)
     text: str = Field(min_length=1, max_length=16384)
     stamp: str
     request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
@@ -308,6 +309,28 @@ class Forwards:
         self.tickets[key] = entry
         try:
             dest = await self.compose(d)
+            if message.reply_id is not None:
+                try:
+                    original = await self.r.message(d.target, message.reply_id)
+                    props = await self.r.call(
+                        "getMessageProperties", chat_id=d.target, message_id=message.reply_id
+                    )
+                except TelegramError:
+                    reject("Не удалось проверить исходное сообщение. Ответ не отправлен.")
+                if (
+                    original["chat_id"] != d.target
+                    or original["id"] != message.reply_id
+                    or (forum_id(original) or 0) != d.topic
+                    or not props.get("can_be_replied")
+                ):
+                    reject("На это сообщение больше нельзя ответить в текущем чате или теме.")
+                entry["reply"] = {
+                    "@type": "inputMessageReplyToMessage",
+                    "message_id": message.reply_id,
+                    "quote": None,
+                    "checklist_task_id": 0,
+                    "poll_option_id": "",
+                }
             self.active(d)
             if entry.get("changed") or message.stamp != dest["stamp"]:
                 reject("Отправитель или адресат изменился. Проверь чат заново.")
@@ -359,14 +382,14 @@ class Forwards:
                 msg = await self.r.call(
                     "sendMessage",
                     **args,
-                    reply_to=None,
+                    reply_to=entry.get("reply"),
                     reply_markup=None,
                     input_message_content={
                         "@type": "inputMessageText",
                         "text": {"@type": "formattedText", "text": text, "entities": []},
                         "link_preview_options": {
                             "@type": "linkPreviewOptions",
-                            "is_disabled": True,
+                            "is_disabled": False,
                         },
                         "clear_draft": False,
                     },

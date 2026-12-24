@@ -86,6 +86,55 @@ def media(msg):
     return None
 
 
+def link_media(msg):
+    """Use only files included in Telegram's link preview, never a remote player URL."""
+    content = msg["content"]
+    if content.get("is_secret") or msg.get("self_destruct_type") or msg.get("restriction_info"):
+        return None
+    kind = (content.get("link_preview") or {}).get("type") or {}
+    if kind.get("media"):
+        kind = kind["media"][0]
+    for key in ("video", "animation", "video_note"):
+        obj = kind.get(key)
+        if obj:
+            video = media({"content": {"@type": "preview", key: obj}})
+            if video and (video[0].get("size") or video[0].get("expected_size")):
+                return video
+    for key in ("photo", "cover", "thumbnail"):
+        photo = kind.get(key)
+        if photo and photo.get("sizes"):
+            return media({"content": {"@type": "messagePhoto", "photo": photo}})
+    return None
+
+
+def link_card(msg):
+    content = msg["content"]
+    link = content.get("link_preview")
+    if (
+        not link
+        or msg.get("restriction_info")
+        or msg.get("self_destruct_type")
+        or content.get("is_secret")
+    ):
+        return None
+    card = {
+        "url": link["url"],
+        "site": link.get("site_name") or link.get("author"),
+        "title": link.get("title"),
+        "description": (link.get("description") or {}).get("text", "")[:1200],
+        "above": link.get("show_above_text"),
+        "mediaFirst": link.get("show_media_above_description"),
+        "small": link.get("show_large_media") is False,
+        "confirm": not link.get("skip_confirmation"),
+    }
+    target = link_media(msg)
+    if target:
+        f, mime, w, h = target
+        if f.get("size") or f.get("expected_size"):
+            card["media"] = {"mime": mime, "width": w, "height": h, "key": str(f["id"])}
+    return card
+
+
 def present(msg):
     data = msg["content"]
     result = {
@@ -105,6 +154,8 @@ def present(msg):
         else [],
     }
     media_info = media(msg)
+    if card := link_card(msg):
+        result["link"] = card
     if media_info:
         file, mime, w, h = media_info
         size = file.get("size") or file.get("expected_size")
@@ -192,6 +243,10 @@ class Reader:
         self.interactions = interactions.Interactions(self)
         self.topic = 0
         self.folders = {}
+        self.read_revision = 0
+        self.read_changes = {}
+        self.read_event = asyncio.Event()
+        self.warming = False
         self.chats = {}
         self.active = set()
         self.checked = set()
@@ -209,7 +264,64 @@ class Reader:
         self.due = dict.fromkeys(self.active, 0)
         for key in ("main", "archive"):
             self.tg.background(self.load(key))
+        self.warm_folders()
         self.tg.background(self.sync())
+
+    def warm_folders(self):
+        # TDLib doesn't provide folder totals with the message database disabled.
+        if self.folders and not self.warming and self.tg.state == "ready":
+            self.warming = True
+            self.tg.background(self.load_folders())
+
+    async def load_folders(self):
+        attempted = set()
+        try:
+            while self.tg.state == "ready":
+                key = next(
+                    (k for k in self.folders if k not in attempted and k not in self.full), None
+                )
+                if not key:
+                    break
+                attempted.add(key)
+                await self.load(key)
+                await asyncio.sleep(0.15)
+        finally:
+            self.warming = False
+
+    def read_changed(self, cid):
+        self.read_revision += 1
+        self.read_changes[cid] = self.read_revision
+        self.read_event.set()
+
+    def folder_counts(self):
+        counts = dict.fromkeys(["main", "archive", "active", *self.folders], 0)
+        for cid, c in self.chats.items():
+            if not (c.get("unread") or c.get("marked")):
+                continue
+            counts["active"] += int(cid in self.active)
+            for key, order in c["positions"].items():
+                if order and key in counts:
+                    counts[key] += 1
+        return counts
+
+    async def unread(self, after):
+        if after == self.read_revision:
+            self.read_event.clear()
+            try:
+                await asyncio.wait_for(self.read_event.wait(), 12)
+            except TimeoutError:
+                return {"readRevision": after, "changed": {}}
+        # Coalesce a burst of position changes or viewMessages acknowledgements.
+        await asyncio.sleep(0.06)
+        return {
+            "readRevision": self.read_revision,
+            "counts": self.folder_counts(),
+            "changed": {
+                str(cid): self.chats[cid]["unread"]
+                for cid, rev in self.read_changes.items()
+                if rev > after and cid in self.chats
+            },
+        }
 
     def preview(self, m, group):
         if not m:
@@ -238,6 +350,7 @@ class Reader:
         if c["type"]["@type"] == "chatTypeSecret":
             return
         meta = self.dialogs.metadata(c)
+        previous = self.chats.get(cid)
         self.chats[cid] = {
             **meta,
             "id": str(cid),
@@ -246,11 +359,19 @@ class Reader:
             "protected": c.get("has_protected_content", False),
             "saved": self.tg.me is not None and c["type"].get("user_id") == self.tg.me,
             "unread": c["unread_count"],
+            "marked": c.get("is_marked_as_unread", False),
             "boundary": c.get("last_read_inbox_message_id"),
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
             "preview": self.preview(c.get("last_message"), meta["group"]),
             "replyMarkup": str(c.get("reply_markup_message_id") or 0),
         }
+        if (
+            not previous
+            or previous.get("unread") != c["unread_count"]
+            or previous.get("positions") != self.chats[cid]["positions"]
+            or previous.get("marked") != self.chats[cid]["marked"]
+        ):
+            self.read_changed(cid)
 
     def update(self, e):
         self.interactions.update(e)
@@ -259,11 +380,22 @@ class Reader:
         typ = e["@type"]
         if typ == "updateChatFolders":
             self.folders = {str(f["id"]): f["name"]["text"]["text"] for f in e["chat_folders"]}
+            self.full.intersection_update({"main", "archive", *self.folders})
+            self.warm_folders()
         if typ == "updateNewChat":
             self.remember(e["chat"])
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if typ == "updateChatIsMarkedAsUnread":
+                c["marked"] = e["is_marked_as_unread"]
+                self.read_changed(cid)
+            if typ in (
+                "updateChatPosition",
+                "updateChatDraftMessage",
+                "updateChatLastMessage",
+            ) and (c.get("unread") or c.get("marked")):
+                self.read_changed(cid)
             if typ == "updateChatReplyMarkup":
                 c["replyMarkup"] = str((e.get("reply_markup_message") or {}).get("id", 0))
             if typ == "updateChatHasProtectedContent":
@@ -280,6 +412,7 @@ class Reader:
                 c["name"] = e["title"]
             if typ == "updateChatReadInbox":
                 c.update(boundary=e["last_read_inbox_message_id"], unread=e["unread_count"])
+                self.read_changed(cid)
         if self.tg.state != "ready" or cid not in self.active:
             return
         if typ == "updateChatHasProtectedContent" and e["has_protected_content"]:
@@ -375,6 +508,8 @@ class Reader:
         return {
             "chats": rows,
             "folders": self.folders,
+            "counts": self.folder_counts(),
+            "readRevision": self.read_revision,
             "total": len(self.active),
             "paused": self.paused,
             "loading": key != "active" and key not in self.full,
@@ -423,7 +558,44 @@ class Reader:
             m, lambda anchor, offset: self.page(m["chat_id"], anchor, offset, 22)
         )
 
-    def bundle(self, parts):
+    def reply_preview(self, m, index=None):
+        reply = m.get("reply_to")
+        if not reply or m.get("restriction_info") or reply.get("@type") == "messageReplyToStory":
+            return None
+        cid, mid = reply.get("chat_id", 0), reply.get("message_id", 0)
+        original = (index or {}).get((cid, mid))
+        target = original or reply
+        author = self.dialogs.author(reply.get("origin") or target.get("sender_id") or {})
+        quote = ((reply.get("quote") or {}).get("text") or {}).get("text", "")
+        if (
+            target.get("restriction_info")
+            or target.get("self_destruct_type")
+            or (target.get("content") or {}).get("is_secret")
+        ):
+            text = "Сообщение недоступно"
+        else:
+            content = target.get("content") or {}
+            text = quote or (body(target) if content else "")
+            if not text and content:
+                text = {
+                    "messagePhoto": "Фото",
+                    "messageVideo": "Видео",
+                    "messageVoiceNote": "Голосовое сообщение",
+                    "messageVideoNote": "Видеосообщение",
+                    "messageAnimation": "GIF",
+                    "messageAudio": "Аудио",
+                    "messageSticker": "Стикер",
+                }.get(content.get("@type"), "Вложение")
+        return {
+            "source": str(cid),
+            "mid": str(mid),
+            "via": str(m["id"]),
+            "author": (author or {}).get("name"),
+            "text": text[:240],
+            "pending": bool(mid and not original and (not author or not text)),
+        }
+
+    def bundle(self, parts, index=None):
         m = parts[-1]
         info = next((x["forward_info"] for x in parts if x.get("forward_info")), None)
         forward = None
@@ -437,14 +609,14 @@ class Reader:
             if signature:
                 forward = dict(forward, signature=signature)
         author = self.dialogs.author(m.get("sender_id") or {})
-        reply = m.get("reply_to") or {}
-        quote = ((reply.get("quote") or {}).get("text") or {}).get("text", "")
+        reply = self.reply_preview(next((p for p in parts if p.get("reply_to")), m), index)
         result = dict(
             present(m),
             **interactions.summary(m, self.dialogs),
             author=author,
             forwarded=forward,
-            reply=quote or (body(reply) if reply.get("content") else ""),
+            reply=(reply or {}).get("text", ""),
+            replyTo=reply,
             signature=m.get("author_signature"),
             first=str(parts[0]["id"]),
         )
@@ -523,6 +695,7 @@ class Reader:
                 for r in db.execute("SELECT mid,label FROM ratings WHERE source=?", (str(cid),))
             }
             blocked = db.execute("SELECT excluded FROM sources WHERE id=?", (str(cid),)).fetchone()
+        index = {(x["chat_id"], x["id"]): x for x in msgs}
         return {
             "revision": revision,
             "replyMarkup": c.get("replyMarkup"),
@@ -531,7 +704,7 @@ class Reader:
             and not c["boundary"]
             and len(msgs) < c["unread"],
             "messages": [
-                dict(self.bundle(parts), label=ratings.get(parts[-1]["id"]))
+                dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"]))
                 for parts in albums.groups(msgs)
             ],
             "excluded": bool(blocked and blocked[0]),

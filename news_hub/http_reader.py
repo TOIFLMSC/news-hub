@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from . import gallery, interactions
-from .reader import media
+from .reader import link_media, media
 from .telegram import TelegramError
 
 WEB = Path(__file__).parent / "web"
@@ -197,6 +197,28 @@ def register(app, tg, access):
     async def history(cid: int, anchor: int = 0, direction: str = "first", topic: int = 0):
         return await reader().history(cid, anchor, direction, topic)
 
+    @app.get("/api/reply/{cid}/{mid}")
+    async def reply_preview(cid: int, mid: int):
+        r = reader()
+        m = await r.interactions.current(cid, mid)
+        preview = r.reply_preview(m)
+        if preview and preview["pending"]:
+            try:
+                original = await r.call("getRepliedMessage", chat_id=cid, message_id=mid)
+            except TelegramError as exc:
+                if exc.code not in (400, 403, 404):
+                    raise
+            else:
+                r.interactions.scope(cid)
+                preview = r.reply_preview(m, {(original["chat_id"], original["id"]): original})
+        if preview:
+            preview["pending"] = False
+        return preview
+
+    @app.get("/api/unread")
+    async def unread(after: int):
+        return await reader().unread(after)
+
     @app.post("/api/visible/{cid}/{mid}")
     async def visible(cid: int, mid: int, topic: int = 0, parts: str = ""):
         r = reader()
@@ -208,7 +230,7 @@ def register(app, tg, access):
                 ids = list(map(int, parts.split(",")))
             except ValueError:
                 raise HTTPException(400) from None
-            if not 1 <= len(ids) <= 10 or ids != sorted(set(ids)) or ids[-1] != mid:
+            if not 1 <= len(ids) <= 100 or ids != sorted(set(ids)) or ids[-1] != mid:
                 raise HTTPException(400)
         await r.call(
             "viewMessages",
@@ -266,12 +288,12 @@ def register(app, tg, access):
         return await reader().examples(set(known))
 
     @app.get("/media/{cid}/{mid}")
-    async def attachment(request: Request, cid: int, mid: int):
+    async def attachment(request: Request, cid: int, mid: int, preview: bool = False):
         r = reader()
         if r.opened != cid and cid not in r.active:
             raise HTTPException(403)
         m = await r.message(cid, mid)
-        target = media(m)
+        target = link_media(m) if preview else media(m)
         if not target:
             raise HTTPException(404)
         f, mime, _, _ = target

@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException
 from news_hub import albums, store
 from news_hub.forward import Draft, fingerprint
 from news_hub.http_reader import Access, register
-from news_hub.reader import Reader, original
+from news_hub.reader import Reader, link_media, original, present
 from news_hub.telegram import TelegramError
 
 
@@ -44,6 +44,97 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.r = Reader(SimpleNamespace(me=5, path=self.path, state="ready", call=AsyncMock()))
         self.r.remember(chat(101))
         self.r.opened = 101
+
+    async def test_reply_with_id_only_and_other_chat(self):
+        r = self.r
+        r.update({"@type": "updateUser", "user": {"id": 4, "first_name": "Marina"}})
+        answer = dict(msg(2), reply_to={"chat_id": 101, "message_id": 1})
+        index = {(101, 1): msg(1)}
+        result = r.bundle([answer], index)
+        self.assertEqual(result["reply"], "demo 1")
+        self.assertEqual(result["replyTo"]["author"], "Marina")
+        answer["reply_to"]["chat_id"] = 102
+        external = r.bundle([answer], index)
+        self.assertFalse(external["reply"])
+        self.assertTrue(external["replyTo"]["pending"])
+
+    async def test_unread_deltas(self):
+        r = self.r
+        r.full.add("main")
+        r.folders = {"2": "Two", "3": "Other"}
+        r.chats[101].update(unread=8, positions={"main": 1, "2": 12, "3": 0})
+        d = r.directory("main")
+        self.assertEqual(d["counts"]["2"], 1)
+        self.assertEqual(d["counts"]["3"], 0)
+        r.update(
+            {
+                "@type": "updateChatReadInbox",
+                "chat_id": 101,
+                "last_read_inbox_message_id": 7,
+                "unread_count": 0,
+            }
+        )
+        delta = await r.unread(d["readRevision"])
+        self.assertEqual(delta["counts"]["2"], 0)
+        self.assertEqual(delta["changed"]["101"], 0)
+
+    async def test_lazy_original_and_deleted_target(self):
+        app = FastAPI()
+        register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())
+        endpoint = next(route.endpoint for route in app.routes if route.name == "reply_preview")
+        self.r.update({"@type": "updateUser", "user": {"id": 4, "first_name": "Alice"}})
+        self.r.message = AsyncMock(
+            return_value=dict(msg(20), reply_to={"chat_id": 101, "message_id": 3})
+        )
+        self.r.call.return_value = msg(3)
+        preview = await endpoint(101, 20)
+        self.r.call.assert_awaited_once_with("getRepliedMessage", chat_id=101, message_id=20)
+        self.assertEqual((preview["author"], preview["text"]), ("Alice", "demo 3"))
+        self.r.call.side_effect = TelegramError(404)
+        self.assertFalse((await endpoint(101, 20))["pending"])
+        with self.assertRaises(HTTPException):
+            await endpoint(102, 20)
+
+    def test_embedded_video_preview_files_only(self):
+        m = msg(3)
+        player = {
+            "@type": "linkPreviewTypeEmbeddedVideoPlayer",
+            "url": "https://example.org/player",
+            "thumbnail": {
+                "sizes": [
+                    {"type": "y", "width": 800, "height": 450, "photo": {"id": 4, "size": 25}}
+                ]
+            },
+        }
+        m["content"]["link_preview"] = {
+            "url": "https://example.org",
+            "site_name": "Video",
+            "title": "Preview",
+            "type": player,
+            "description": {"text": "Info"},
+        }
+        card = present(m)["link"]
+        self.assertEqual(card["description"], "Info")
+        self.assertEqual(card["media"]["width"], 800)
+        self.assertNotIn("media", present(m))
+        self.assertNotIn("player", str(card))
+        player["video"] = {"width": 360, "height": 640, "video": {"id": 34, "size": 4000}}
+        self.assertEqual(link_media(m)[0]["id"], 34)
+        self.assertEqual(present(m)["link"]["media"]["mime"], "video/mp4")
+        m["restriction_info"] = {"reason": "blocked"}
+        self.assertNotIn("link", present(m))
+        self.assertIsNone(link_media(m))
+
+    async def test_visible_batch_scoped_to_current_chat(self):
+        app = FastAPI()
+        register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())
+        endpoint = next(route.endpoint for route in app.routes if route.name == "visible")
+        for args in [(102, 30, 0, "1,30"), (101, 30, 1, "1,30"), (101, 30, 0, "30,1")]:
+            with self.assertRaises(HTTPException):
+                await endpoint(*args)
+        self.r.call.assert_not_awaited()
+        await endpoint(101, 30, 0, ",".join(map(str, range(1, 31))))
+        self.assertEqual(self.r.call.await_args.kwargs["message_ids"], list(range(1, 31)))
 
     async def test_album_edge_and_sender(self):
         r = self.r
