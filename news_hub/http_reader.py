@@ -138,7 +138,11 @@ def register(app, tg, access):
 
     @app.get("/api/original/{cid}/{mid}")
     async def original_link(cid: int, mid: int):
-        link = await reader().call(
+        # getMessageLink is offline. A forwarded origin can exist without the
+        # corresponding message being cached in this session.
+        r = reader()
+        await r.message(cid, mid)
+        link = await r.call(
             "getMessageLink",
             chat_id=cid,
             message_id=mid,

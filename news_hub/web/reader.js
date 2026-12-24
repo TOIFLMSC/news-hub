@@ -227,12 +227,17 @@ async function page(dir){
         }
       }else if(!posts.querySelector('[data-mid="'+m.mid+'"]'))nodes.push(article(m));
     }
-    if(dir==="before"){posts.prepend(...nodes);sc.scrollTop+=sc.scrollHeight-before;topEnd=!nodes.length}
+    const insert=where=>{
+      posts[where](...nodes);
+      if(nodes.length&&!c.channel)dateBreaks();
+    };
+    if(dir==="before"){insert("prepend");sc.scrollTop+=sc.scrollHeight-before;topEnd=!nodes.length}
     else{
-      posts.append(...nodes);
+      insert("append");
       if(dir==="first"){
         const first=[...posts.children].find(a=>Number(a.dataset.mid)>Number(data.boundary));
-        sc.scrollTop=first&&(topic?.unread??c.unread)?first.offsetTop-posts.offsetTop:sc.scrollHeight;
+        const start=first?.previousElementSibling?.classList.contains("day")?first.previousElementSibling:first;
+        sc.scrollTop=start&&(topic?.unread??c.unread)?start.offsetTop-posts.offsetTop:sc.scrollHeight;
         if(!nodes.length)empty("Нет сообщений.");
       }
       if(dir==="after"&&!nodes.length){
@@ -245,6 +250,18 @@ async function page(dir){
     if(id===epoch&&dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>page("first")))}
     throw e;
   }finally{if(epoch===id)loading=false}
+}
+const dayLabel=new Intl.DateTimeFormat("ru",{day:"numeric",month:"long",year:"numeric"});
+function dateBreaks(){
+  let last=null;
+  for(const el of posts.querySelectorAll("article.bubble")){
+    const date=dayLabel.format(el.message.published*1000);
+    const old=el.previousElementSibling;
+    if(date!==last){
+      if(!old?.classList.contains("day"))el.before(create("div",date,"day"));
+    }else if(old?.classList.contains("day"))old.remove();
+    last=date;
+  }
 }
 async function showSponsors(cid,id){
   if(posts.querySelector(".sponsor"))return;
@@ -294,7 +311,7 @@ function mountMedia(host,m,preview=false){
       slot.replaceChildren(player);
       if(preview)player.src=url;else player.dataset.url=url;
     }
-    if(item.media.spoiler)slot.append(button("Показать вложение",add));else add();
+    if(item.media.spoiler)slot.append(button("Показать вложение",()=>{add();if(!preview)preload()}));else add();
   }
 }
 function lightbox(items,index){
@@ -316,10 +333,13 @@ function forwardLabel(el,origin){
   let line=create("b");
   if(origin.chat&&origin.mid){
     line=button("",async()=>{
+      const tab=window.open("about:blank","_blank");
+      if(tab)tab.opener=null;
       try{
         const link=await api("/api/original/"+origin.chat+"/"+origin.mid);
-        window.open(link.url,"_blank","noopener,noreferrer");
-      }catch{toast("Оригинал недоступен")}
+        if(tab)tab.location.replace(link.url);
+        else toast("Браузер заблокировал открытие ссылки");
+      }catch{tab?.close();toast("Оригинал недоступен")}
     });
     line.title="Открыть оригинал в Telegram";
   }
@@ -347,7 +367,7 @@ function article(m){
     el.classList.add("bubble",m.out?"outgoing":"incoming");
     const author=m.author||(m.out?{name:"Вы"}:chat?.group?{name:"Участник"}:chat);
     el.append(portrait(author));
-    const label=m.out?"Вы":author.name;
+    const label=m.out?(author.id?.startsWith("-")?"Вы · "+author.name:"Вы"):author.name;
     by.append(create("b",label));
     el.setAttribute("aria-label",(m.out?"Исходящее":"Входящее")+" · "+label);
   }
@@ -667,7 +687,8 @@ function forwardFrom(m){
         const box=create("article");
         forwardLabel(box,item.forwarded);mountMedia(box,item,true);captions(box,item);list.append(box);
       }
-      const send=button("Переслать · "+data.items.length,async()=>{
+      const oneAlbum=data.items.length===1&&data.items[0].parts;
+      const send=button(oneAlbum?"Переслать альбом · "+data.count:"Переслать · "+data.items.length,async()=>{
         if(send.disabled)return;
         send.disabled=true;ui("goBack").hidden=true;
         send.textContent="Отправляем…";

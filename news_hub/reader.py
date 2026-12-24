@@ -192,12 +192,35 @@ class Reader:
             self.tg.background(self.load(key))
         self.tg.background(self.sync())
 
+    def preview(self, m, group):
+        if not m:
+            return ""
+        typ = m["content"]["@type"]
+        text = body(m) or {
+            "messagePhoto": "Фото",
+            "messageVideo": "Видео",
+            "messageAudio": "Аудио",
+            "messageVideoNote": "Видеосообщение",
+            "messageVoiceNote": "Голосовое сообщение",
+            "messageAnimation": "GIF",
+            "messageDocument": "Документ",
+            "messageSticker": "Стикер",
+        }.get(typ, "")
+        if albums.key(m):
+            text = "Альбом" + (" · " + text if body(m) else "")
+        if m.get("forward_info"):
+            text = "↪ " + (text or "Пересланное сообщение")
+        author = self.dialogs.author(m.get("sender_id") or {}) if group else None
+        name = "Вы" if m.get("is_outgoing") else (author or {}).get("name")
+        return ((name + " · " if name else "") + text)[:90]
+
     def remember(self, c):
         cid = c["id"]
         if c["type"]["@type"] == "chatTypeSecret":
             return
+        meta = self.dialogs.metadata(c)
         self.chats[cid] = {
-            **self.dialogs.metadata(c),
+            **meta,
             "id": str(cid),
             "name": c["title"],
             "channel": channel(c),
@@ -206,7 +229,7 @@ class Reader:
             "unread": c["unread_count"],
             "boundary": c.get("last_read_inbox_message_id"),
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
-            "preview": body(c.get("last_message") or {})[:90],
+            "preview": self.preview(c.get("last_message"), meta["group"]),
         }
 
     def update(self, e):
@@ -228,7 +251,7 @@ class Reader:
             if typ == "updateChatDraftMessage":
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
             if typ == "updateChatLastMessage":
-                c["preview"] = body(e.get("last_message") or {})[:90]
+                c["preview"] = self.preview(e.get("last_message"), c["group"])
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
             if typ == "updateChatTitle":
                 c["name"] = e["title"]

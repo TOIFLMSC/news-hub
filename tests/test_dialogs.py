@@ -5,10 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from news_hub import albums, store
 from news_hub.forward import Draft, fingerprint
+from news_hub.http_reader import Access, register
 from news_hub.reader import Reader, original
 from news_hub.telegram import TelegramError
 
@@ -80,6 +81,16 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.bundle([hidden])["forwarded"], {"person": True, "name": "Author"})
         self.assertTrue(r.bundle([hidden])["out"])
+
+    async def test_link_loads_missing_original_first(self):
+        app = FastAPI()
+        register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())
+        endpoint = next(route.endpoint for route in app.routes if route.name == "original_link")
+        self.r.call.side_effect = [msg(4), {"link": "https://t.me/example/4"}]
+        self.assertEqual((await endpoint(101, 4))["url"], "https://t.me/example/4")
+        self.assertEqual(
+            [c.args[0] for c in self.r.call.await_args_list], ["getMessage", "getMessageLink"]
+        )
 
     async def test_avatar_replacement(self):
         d = self.r.dialogs

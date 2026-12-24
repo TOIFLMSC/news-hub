@@ -124,6 +124,7 @@ article code{background:#0e16218f;border-radius:4px;white-space:pre-wrap;padding
 .votes{display:flex;flex-wrap:wrap;gap:3px}
 #posts footer button.forward{margin-left:auto;display:grid;place-items:center;min-width:36px;height:34px}
 /* Conversation messages */
+.day{width:fit-content;margin:8px auto 14px;padding:3px 12px;border-radius:16px;background:#203144;color:#c6d7e7;font-size:13px}
 #posts:has(.bubble){max-width:908px;padding-inline:60px}
 article.bubble{position:relative;overflow:visible;width:fit-content;min-width:135px;max-width:82%;margin:0 auto 8px 0;border-radius:14px 14px 14px 4px}
 .bubble.outgoing{margin-left:auto;margin-right:0;background:#244b6b;border-radius:14px 14px 4px 14px}
