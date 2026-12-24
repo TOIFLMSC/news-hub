@@ -417,6 +417,7 @@ body{color:var(--text)}
   background-image:radial-gradient(ellipse at 5% 30%,#d7ffef,transparent 58%),radial-gradient(ellipse at 83% 82%,#f7def9,transparent 50%),linear-gradient(145deg,#8cbbef,#afa5ed 54%,#86d6e6)}
 [data-theme=glass] #reader{background:linear-gradient(115deg,#c1e4ee,#c4c3f1 65%,#b5dcf4)}
 [data-theme=glass] article{border:1px solid #ffffffba}
+[data-theme=glass] .bubble:not(:has(.tile.note))>.pickMessage{inset:-1px}
 @supports(backdrop-filter:blur(1px)){
   @media(prefers-reduced-transparency:no-preference){
     [data-theme=glass] :is(#bar,#composer,#picker,#context){background:#ffffffd8;backdrop-filter:blur(18px) saturate(135%);border-color:#ffffffaa}
