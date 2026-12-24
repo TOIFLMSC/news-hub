@@ -126,8 +126,20 @@ button.spoiler *{visibility:hidden}
 article.bubble{position:relative;overflow:visible;width:fit-content;min-width:135px;max-width:82%;margin:0 auto 8px 0;border-radius:14px 14px 14px 4px}
 .bubble.outgoing{margin-left:auto;margin-right:0;background:#244b6b;border-radius:14px 14px 4px 14px}
 .bubble:has(.attachments){width:min(555px,82%)}
-.bubble>.avatar{position:absolute;bottom:0;left:-46px;width:38px;height:38px;font-size:14px}
-.bubble.outgoing>.avatar{left:auto;right:-46px}
+.series{display:flow-root;margin-bottom:10px;--portrait:38px;--gutter:46px}
+.series>.avatar{
+  position:sticky;bottom:6px;width:var(--portrait);height:var(--portrait);font-size:14px;
+  margin-left:calc(-1 * var(--gutter))
+}
+.series>.outgoing+.avatar{margin-left:auto;margin-right:calc(-1 * var(--gutter))}
+.series>.bubble{margin-bottom:0}
+/* Keep the sticky avatar's margin box inside its own series. */
+.series>.bubble:has(+.avatar){margin-bottom:calc(-1 * var(--portrait))}
+.series>.bubble+.bubble{margin-top:3px}
+.series>.incoming+.incoming{border-top-left-radius:4px}
+.series>.outgoing+.outgoing{border-top-right-radius:4px}
+.series>.bubble>.by>b{margin-right:6px}
+.series>.bubble+.bubble>.by>:is(b,small){display:none}
 .bubble .by{padding:6px 12px 0;justify-content:space-between;gap:14px;font-size:14px}
 .bubble .by time{font-size:11px}
 .bubble .by b{color:#85d6ed}
@@ -143,8 +155,7 @@ article.bubble{position:relative;overflow:visible;width:fit-content;min-width:13
 #posts:has(.bubble){padding-inline:42px}
 article.bubble{max-width:89%}
 .bubble:has(.attachments){width:89%}
-.bubble>.avatar{width:30px;height:30px;left:-35px}
-.bubble.outgoing>.avatar{right:-35px}
+.series{--portrait:30px;--gutter:35px}
 .bubble footer{right:-34px}.bubble.outgoing footer{left:-34px}
 #bar>.avatar{width:32px;height:32px}
 #bar{gap:6px}
@@ -266,6 +277,18 @@ header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe
 }
 #posts article.outgoing:has(.tile.note)>.by{margin-left:auto}
 #posts article:has(.tile.note)>.by time{padding-left:7px}
+/* Keep the time and per-message menu on continuations, including round videos. */
+#posts .bubble+.bubble>.by :is(.replyAction,.react){display:none}
+#posts .bubble+.bubble:has(>p):not(:has(.attachments,.interactions,.linkCard,.pinMark)){
+  &>p{padding:7px 10px 7px 12px}
+  &>p:last-of-type::after{content:"";display:inline-block;width:75px}
+  &>.by{position:absolute;bottom:0;right:0;z-index:1;margin:0;padding:0 3px;gap:1px}
+}
+#posts .bubble+.bubble:has(.tile.note):not(:has(.quote,.origin,blockquote,.pinMark)){
+  display:grid;grid-template-columns:minmax(0,1fr);
+  &>.attachments{grid-area:1/1}
+  &>.by{grid-area:1/1;place-self:end;z-index:1;margin:0;padding:0 3px;gap:1px}
+}
 .bubble .attachments:has(.tile.note){overflow:visible;margin:0}
 .bubble:has(.note) .reactions{padding:6px 0 0}
 article:not(.bubble) .note,.preview .note{margin:6px auto}

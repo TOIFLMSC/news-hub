@@ -293,7 +293,7 @@ async function page(dir){
     const nodes=[];
     for(const m of data.messages){
       const album=m.album&&m.album!=="0";
-      const existing=album?[...posts.children].find(el=>el.dataset.album===m.album&&el.dataset.source===m.source):null;
+      const existing=album?[...posts.querySelectorAll("article[data-album]")].find(el=>el.dataset.album===m.album&&el.dataset.source===m.source):null;
       if(existing){
         const parts=new Map();
         for(const x of [...(existing.message.parts||[existing.message]),...(m.parts||[m])])parts.set(x.mid,x);
@@ -304,16 +304,18 @@ async function page(dir){
         }
       }else if(!posts.querySelector('[data-mid="'+m.mid+'"]'))nodes.push(article(m));
     }
+    if(dir==="first")unreadBoundary=(topic?.unread??c.unread)?Number(data.boundary):0;
     const insert=where=>{
       posts[where](...nodes);
-      if(nodes.length&&!c.channel)dateBreaks();
+      if(data.messages.length&&!c.channel)groupMessages();
     };
     if(dir==="before"){insert("prepend");sc.scrollTop+=sc.scrollHeight-before;topEnd=!nodes.length}
     else{
       insert("append");
       if(dir==="first"){
-        const first=[...posts.children].find(a=>Number(a.dataset.mid)>Number(data.boundary));
-        const start=first?.previousElementSibling?.classList.contains("day")?first.previousElementSibling:first;
+        const first=[...posts.querySelectorAll("article[data-mid]")].find(a=>Number(a.dataset.mid)>Number(data.boundary));
+        const block=first?.closest(".series")||first;
+        const start=block?.previousElementSibling?.classList.contains("day")?block.previousElementSibling:block;
         sc.scrollTop=start&&(topic?.unread??c.unread)?start.offsetTop-posts.offsetTop:sc.scrollHeight;
         if(!nodes.length)empty("Нет сообщений.");
       }
@@ -336,15 +338,68 @@ async function page(dir){
   }finally{if(epoch===id)loading=false}
 }
 const dayLabel=new Intl.DateTimeFormat("ru",{day:"numeric",month:"long",year:"numeric"});
-function dateBreaks(){
-  let last=null;
+let unreadBoundary=0;
+const regularMessage=/^message(Text|AnimatedEmoji|Photo|Video|VideoNote|VoiceNote|Audio|Document|Animation|Sticker|Contact|Location|Venue|Poll|Dice|Game|Story|PaidMedia|Checklist)$/;
+function continuesSeries(a,b){
+  if(!a||a.source!==b.source||!!a.out!==!!b.out||a.topic!==b.topic||
+     a.signature!==b.signature||Math.abs(b.published-a.published)>=15*60||
+     !regularMessage.test(a.kind)||!regularMessage.test(b.kind))return false;
+  // Only a private chat can identify a missing sender by direction alone.
+  const from=a.author?.id,to=b.author?.id;
+  if(from&&to?from!==to:!chat.private)return false;
+  if(chat.saved&&(a.forwarded||b.forwarded)){
+    return !!a.forwarded?.id&&a.forwarded.id===b.forwarded?.id;
+  }
+  return true;
+}
+function groupMessages(){
+  if(news||!chat||chat.channel)return;
+  const groups=[],used=new Set();
+  let group,previous;
   for(const el of posts.querySelectorAll("article.bubble")){
-    const date=dayLabel.format(el.message.published*1000);
-    const old=el.previousElementSibling;
-    if(date!==last){
-      if(!old?.classList.contains("day"))el.before(create("div",date,"day"));
-    }else if(old?.classList.contains("day"))old.remove();
-    last=date;
+    const m=el.message;
+    const date=el.dayLabel??=dayLabel.format(m.published*1000);
+    const newDay=date!==group?.date;
+    const unread=unreadBoundary&&Number(previous?.mid)<=unreadBoundary&&Number(m.mid)>unreadBoundary;
+    if(newDay||unread||!continuesSeries(previous,m)){
+      const divider=newDay?date:unread?"Непрочитанные сообщения":null;
+      group={date,divider,items:[]};groups.push(group);
+    }
+    group.items.push(el);
+    const parent=el.parentElement;
+    if(!group.run&&parent!==posts&&!used.has(parent)){
+      group.run=parent;used.add(parent);
+    }
+    previous=m;
+  }
+  // Reuse mounted series across history pages. Moving a playing video can reset it.
+  let next=null;
+  for(const {divider,items,run=create("div",null,"series")} of groups.reverse()){
+    if(!run.parentElement)posts.insertBefore(run,next);
+    const author=items.findLast(el=>el.message.author?.id)?.sender||items.at(-1).sender;
+    let avatar=run.querySelector(":scope > .avatar");
+    if(!avatar||run.sender!==author){
+      if(avatar){clearPhotos(avatar);avatar.remove()}
+      run.sender=author;avatar=portrait(author);run.append(avatar);
+    }
+    let ref=avatar;
+    for(const el of items.reverse()){
+      if(el.parentElement!==run){
+        if(run.moveBefore)run.moveBefore(el,ref);else run.insertBefore(el,ref);
+      }
+      ref=el;
+    }
+    next=run;
+    if(divider){
+      const old=run.previousElementSibling;
+      if(old?.classList.contains("day")&&old.textContent===divider)next=old;
+      else{next=create("div",divider,"day");run.before(next)}
+      used.add(next);
+    }
+    used.add(run);
+  }
+  for(const node of posts.querySelectorAll(":scope > .series,:scope > .day")){
+    if(!used.has(node)){clearPhotos(node);node.remove()}
   }
 }
 async function showSponsors(cid,id){
@@ -603,7 +658,7 @@ function article(m){
   if(bubble){
     el.classList.add("bubble",m.out?"outgoing":"incoming");
     const author=m.author||(m.out?{name:"Вы"}:chat?.group?{name:"Участник"}:chat);
-    el.append(portrait(author));
+    el.sender=author;
     const label=m.out?(author.id?.startsWith("-")?"Вы · "+author.name:"Вы"):author.name;
     by.append(create("b",label));
     el.setAttribute("aria-label",(m.out?"Исходящее":"Входящее")+" · "+label);
@@ -1432,7 +1487,7 @@ async function updateArticle(el,m){
      JSON.stringify(m.link)!==JSON.stringify(fresh.link)))||
      m.keyboard?.revision!==fresh.keyboard?.revision){
     const node=article({...fresh,label:m.label});
-    clearPhotos(el);el.replaceWith(node);preload();return;
+    clearPhotos(el);el.replaceWith(node);groupMessages();preload();return;
   }
   m.menu=fresh.menu;m.quick=fresh.quick;
   updatePin(el,m,fresh.menu?.pinned??fresh.pinned);
@@ -1730,7 +1785,7 @@ async function refreshRights(el){
   const data=await api("/api/menu/"+m.source+"/"+(m.first||m.mid)+"?topic="+tid+"&known="+m.menuStamp);
   if(!el.isConnected||id!==epoch||chat?.id!==m.source||(topic?.id||0)!==tid)return;
   if(data.changed){
-    clearPhotos(el);el.replaceWith(article({...data.changed,label:m.label}));preload();return;
+    clearPhotos(el);el.replaceWith(article({...data.changed,label:m.label}));groupMessages();preload();return;
   }
   m.menu=data;
   if(menuRights(m))updatePin(el,m,data.pinned);
@@ -1828,10 +1883,8 @@ function confirmMenu(el,m,rights,remove){
         if(el.isConnected){
           if(remove){
             if(sendContext?.draft.reply?.mid===(m.first||m.mid))chooseReply(null);
-            const day=el.previousElementSibling;
             clearPhotos(el);el.remove();
-            if(day?.classList.contains("day")&&!day.nextElementSibling?.classList.contains("bubble"))day.remove();
-            dateBreaks();
+            groupMessages();
             if(!posts.querySelector("article"))empty("Нет сообщений.");
           }else updatePin(el,m,!rights.pinned);
         }
