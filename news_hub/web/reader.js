@@ -117,14 +117,14 @@ function setUnread(b,c){
 }
 function folderButton(key,name){
   const b=button("",()=>{
-    hideTopics();folder=key;ui("search").value="";return refresh();
-  },folder===key?"selected":"");
+    hideTopics();folder=key;ui("search").value="";
+    if(mobileFolders.matches)b.scrollIntoView({inline:"nearest",block:"nearest"});
+    return refresh();
+  });
   b.dataset.folder=key;b.dataset.name=name;
   const icon=create("span",null,"folderIcon");
   icon.innerHTML='<svg viewBox="0 0 32 28" aria-hidden="true"><path d="M1 6q0-4 4-4h7l4 4h11q4 0 4 4v12q0 4-4 4H5q-4 0-4-4Z"/></svg>';
   icon.append(create("span",null,"folderCount"));b.append(icon,create("span",name));
-  if(key==="active")b.title="Каналов на разборе · "+directory.total;
-  if(folder===key)b.setAttribute("aria-current","true");
   return b;
 }
 function folderCounts(counts){
@@ -174,9 +174,13 @@ async function refresh(){
   const id=++redraw;
   const d=await api("/api/chats?folder="+folder);
   if(id!==redraw||news)return;
+  const warmup=!d.loading&&(!directory||directory.loading);
   directory=d;
+  directoryVersion=id;
+  if(warmup)prepareRecipients()?.catch(()=>{});
   if(!drag)renderFolders();
-  folderCounts(d.counts);watchUnread();
+  else folderCounts(d.counts);
+  watchUnread();
   renderDirectory();
   if(d.paused)ui("connection").textContent="Сбор приостановлен · мало места";
   if(d.loading)setTimeout(()=>{if(id===redraw&&!news)refresh().catch(error)},1200);
@@ -920,7 +924,9 @@ function pagedList(node,rows,render,key){
   };
   do{next()}while(i<rows.length&&i<extent);
   node.scrollTop=top;
-  node.onscroll=()=>{if(i<rows.length&&node.scrollHeight-node.scrollTop-node.clientHeight<360)next()};
+  const nearEnd=()=>node.scrollHeight-node.scrollTop-node.clientHeight<360;
+  node.onscroll=()=>{if(i<rows.length&&nearEnd())next()};
+  return more=>{rows.push(...more);if(i<rows.length&&(i<60||nearEnd()))next()};
 }
 function dialog(title,back){
   pauseVideos();
@@ -1010,7 +1016,7 @@ function browseTopics(c){
   ui("forumName").textContent=c.name;
   ui("list").classList.add("drilled");ui("search").hidden=true;ui("threadPanel").hidden=false;
   if(matchMedia("(max-width:760px)").matches){pauseVideos();ui("workspace").classList.remove("opened")}
-  ui("threadBack").focus();
+  ui("threadBack").focus({preventScroll:true});
   topics(c,t=>openChat(c,t,true),null,true);
 }
 ui("threadBack").onclick=()=>{
@@ -1083,6 +1089,7 @@ function syncSelection(){
 }
 function startSelection(el){
   if(selection||!el.isConnected||chat.protected||!menuRights(el.message)?.forward)return;
+  prepareRecipients()?.catch(()=>{});
   replyIntent++;
   selection=el;
   for(const node of posts.querySelectorAll(".bubble"))mountSelection(node);
@@ -1109,6 +1116,27 @@ ui("forwardSelection").onclick=()=>{
 document.addEventListener("keydown",e=>{
   if(selection&&e.key==="Escape"&&!picker.open&&!viewer.open)endSelection();
 });
+// Directory hints only. Preview and confirmation still validate the actual destination.
+let recipients=[],recipientRequest=null,recipientExpiry=0,directoryVersion=0,recipientVersion=0;
+function prepareRecipients(force=false){
+  if(recipientRequest)return recipientRequest;
+  if(!force&&recipients.length&&Date.now()<recipientExpiry)return;
+  const partial=directory?.loading,version=directoryVersion;
+  recipientRequest=api("/api/chats?folder=targets").then(d=>{
+    recipients=d.chats;
+    recipientVersion=version;
+    recipientExpiry=Date.now()+(partial?2000:60000);
+  }).finally(()=>{recipientRequest=null});
+  return recipientRequest;
+}
+function knownRecipients(){
+  if(recipients.length&&recipientVersion===directoryVersion)return recipients;
+  const known=new Map(recipients.map(c=>[c.id,c]));
+  for(const c of directory?.chats||[]){
+    if(c.saved||!c.positions||Object.values(c.positions).some(Boolean))known.set(c.id,c);
+  }
+  return [...known.values()].sort((a,b)=>Number(!!b.saved)-Number(!!a.saved));
+}
 function forwardFrom(m,single=false,select=false,batch=null){
   const related=batch||(single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source));
   const selected=new Set(batch?batch.map(x=>x.mid):[m.mid]);
@@ -1130,31 +1158,69 @@ function forwardFrom(m,single=false,select=false,batch=null){
     next.disabled=!selected.size||selected.size>100;
     pickerBody.append(next);
   }
-  async function destinations(){
+  async function destinations(query=""){
     const id=dialog("Переслать",null);
     const input=searchBox("Найти канал, группу или чат");
+    if(typeof query==="string")input.value=query;
     if(!batch&&related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,()=>{
       if(!chat||chat.channel)return selectMore();
       const el=posts.querySelector('[data-mid="'+m.mid+'"]');
       picker.close();if(el)startSelection(el);
     },"pickMore"));
     const list=create("div",null,"choices");pickerBody.append(list);
-    list.append(create("p","Загружаем адресатов…","empty"));
-    try{
-      const d=await api("/api/chats?folder=targets");
-      if(id!==dialogRun)return;
-      input.oninput=()=>{
-        const text=input.value.trim().toLowerCase();
-        const found=d.chats.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(text));
-        pagedList(list,found,c=>{
-          const row=button("",()=>c.forum?topics(c,t=>preview(c,t),destinations):preview(c),"choice");
-          row.append(portrait(c),create("b",chatName(c)),create("small",c.forum?"Группа с темами  ›":c.channel?"Канал":c.group?"Группа":c.saved?"Личные заметки":"Чат"));
-          return row;
-        });
-        if(!found.length)list.append(create("p","Ничего не найдено","empty"));
-      };
-      input.oninput();
-    }catch(e){if(id===dialogRun)warn(e)}
+    let rows=knownRecipients(),matches,append,pending=false,checked=false;
+    const filter=()=>{
+      const text=input.value.trim().toLowerCase();
+      return rows.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(text));
+    };
+    function render(found){
+      matches=found;
+      append=pagedList(list,matches,c=>{
+        const row=button("",()=>c.forum?topics(c,t=>preview(c,t),destinations):preview(c),"choice");
+        row.dataset.recipient=c.id;
+        row.append(portrait(c),create("b",chatName(c)),create("small",c.forum?"Группа с темами  ›":c.channel?"Канал":c.group?"Группа":c.saved?"Личные заметки":"Чат"));
+        return row;
+      },"recipients:"+input.value);
+      if(!matches.length){
+        if(!checked)update(prepareRecipients(true));
+        list.append(create("p",pending?"Ищем в остальных чатах…":"Ничего не найдено","empty"));
+      }
+    }
+    input.oninput=()=>render(filter());
+    async function update(request){
+      if(!request)return;
+      checked=pending=true;
+      try{
+        await request;
+        pending=false;
+        if(id!==dialogRun||!picker.open)return;
+        rows=knownRecipients();
+        if(!matches.length)return input.oninput();
+        // Keep the order under the pointer, replacing stale metadata only when necessary.
+        const fresh=new Map(filter().map(c=>[c.id,c]));
+        const kept=[];
+        let changed=false;
+        for(const old of matches){
+          const c=fresh.get(old.id);
+          if(!c||["name","avatar","forum","saved","channel","group"].some(k=>c[k]!==old[k]))changed=true;
+          if(c)kept.push(c);
+          fresh.delete(old.id);
+        }
+        if(!changed)return append([...fresh.values()]);
+        const focused=document.activeElement.dataset.recipient;
+        render([...kept,...fresh.values()]);
+        if(focused)([...list.children].find(b=>b.dataset.recipient===focused)||input).focus({preventScroll:true});
+      }catch(e){
+        pending=false;
+        if(id!==dialogRun||!picker.open)return;
+        if(e.status===401)return error(e);
+        list.querySelector(".empty")?.remove();
+        ui("problem").textContent="Не удалось обновить список. ";
+        ui("problem").append(button("Повторить",()=>destinations(input.value)));
+      }
+    }
+    update(prepareRecipients());
+    input.oninput();
   }
   async function preview(c,t){
     const id=dialog("Предпросмотр",()=>c.forum?topics(c,x=>preview(c,x),destinations):destinations());
@@ -1666,6 +1732,7 @@ async function setKeyboard(mid){
 }
 // Folder order is local to this browser. Keep Telegram's order for new folders.
 const rail=ui("folders");
+const mobileFolders=matchMedia("(max-width:760px)");
 let drag=null;
 function preference(key,fallback){
   try{return JSON.parse(localStorage.getItem("hub."+key))??fallback}catch{return fallback}
@@ -1678,30 +1745,55 @@ function renderFolders(){
   const names={...directory.folders,active:"На разбор",main:"Все чаты",archive:"Архив"};
   const initial=["active",...(directory.order||["main",...Object.keys(directory.folders)]),"archive"];
   const order=[...new Set([...preference("folders",[]),...initial])].filter(k=>Object.hasOwn(names,k));
-  const top=rail.scrollTop;
-  rail.replaceChildren(...order.map(key=>folderButton(key,names[key])));
-  rail.scrollTop=top;
+  const first=!rail.childElementCount,left=rail.scrollLeft,top=rail.scrollTop;
+  if(order.length!==rail.childElementCount||order.some((key,i)=>{
+    const b=rail.children[i];
+    return b.dataset.folder!==key||b.dataset.name!==names[key];
+  })){
+    rail.replaceChildren(...order.map(key=>folderButton(key,names[key])));
+    rail.scrollTop=top;rail.scrollLeft=left;
+  }
   folderCounts(directory.counts);
+  for(const b of rail.children){
+    const selected=folder===b.dataset.folder;
+    b.classList.toggle("selected",selected);
+    if(selected)b.setAttribute("aria-current","true");
+    else b.removeAttribute("aria-current");
+    if(b.dataset.folder==="active")b.title="Каналов на разборе · "+directory.total;
+  }
+  if(first&&mobileFolders.matches)rail.querySelector(".selected")?.scrollIntoView({inline:"nearest",block:"nearest"});
 }
 function saveFolders(){
   remember("folders",[...rail.children].map(b=>b.dataset.folder));
 }
 rail.addEventListener("keydown",e=>{
   const row=e.target.closest("button");
-  if(!row||!e.altKey||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  const keys=mobileFolders.matches?["ArrowLeft","ArrowRight"]:["ArrowUp","ArrowDown"];
+  if(!row||!keys.includes(e.key)||e.ctrlKey||e.metaKey||e.shiftKey)return;
   e.preventDefault();
-  if(e.key==="ArrowUp")row.previousElementSibling?.before(row);
+  const prev=e.key===keys[0];
+  if(!e.altKey){
+    (prev?row.previousElementSibling||rail.lastElementChild:row.nextElementSibling||rail.firstElementChild).focus();
+    return;
+  }
+  if(prev)row.previousElementSibling?.before(row);
   else row.nextElementSibling?.after(row);
-  row.focus();saveFolders();
+  row.focus();row.scrollIntoView({inline:"nearest",block:"nearest"});saveFolders();
 });
 rail.addEventListener("pointerdown",e=>{
   const row=e.target.closest("button");
   if(!row||e.button||!e.isPrimary||drag)return;
-  if(e.pointerType==="touch"&&!e.target.closest(".folderIcon"))return;
-  const d=drag={row,pointer:e.pointerId,start:e.clientY,y:e.clientY};
+  const horizontal=mobileFolders.matches,touch=e.pointerType==="touch";
+  if(!horizontal&&touch&&!e.target.closest(".folderIcon"))return;
+  const pos=horizontal?e.clientX:e.clientY;
+  const d=drag={row,pointer:e.pointerId,horizontal,touch,start:pos,pos};
   row.setPointerCapture(d.pointer);
   d.timer=setTimeout(beginDrag,260);
 });
+// Leave swipes to the browser until a long press has actually lifted the tab.
+rail.addEventListener("touchmove",e=>{
+  if(drag?.horizontal&&drag.ghost&&e.cancelable)e.preventDefault();
+},{passive:false});
 function beginDrag(){
   const d=drag;
   if(!d||d.ghost)return;
@@ -1711,15 +1803,23 @@ function beginDrag(){
   const rect=d.row.getBoundingClientRect();
   Object.assign(d.ghost.style,{left:rect.left+"px",width:rect.width+"px",height:rect.height+"px"});
   document.body.append(d.ghost);
-  d.row.classList.add("moving");d.offset=d.start-rect.top;
+  const edge=d.horizontal?"left":"top",size=d.horizontal?"width":"height";
+  const scroll=d.horizontal?"scrollLeft":"scrollTop";
+  d.ghost.style.top=rect.top+"px";
+  d.row.classList.add("moving");d.offset=d.start-rect[edge];
   function move(){
     if(d!==drag)return;
-    d.ghost.style.top=d.y-d.offset+"px";
+    d.ghost.style[edge]=d.pos-d.offset+"px";
     const area=rail.getBoundingClientRect();
-    if(d.y<area.top+35)rail.scrollTop-=9;
-    else if(d.y>area.bottom-35)rail.scrollTop+=9;
+    if(Math.abs(d.pos-d.start)>6){
+      if(d.pos<area[edge]+35)rail[scroll]-=9;
+      else if(d.pos>area[edge]+area[size]-35)rail[scroll]+=9;
+    }
     const rows=[...rail.children].filter(row=>row!==d.row);
-    const before=rows.find(row=>{const r=row.firstElementChild.getBoundingClientRect();return d.y<r.top+r.height/2});
+    const before=rows.find(row=>{
+      const r=(d.horizontal?row:row.firstElementChild).getBoundingClientRect();
+      return d.pos<r[edge]+r[size]/2;
+    });
     if(d.row.nextElementSibling!==(before||null)){
       rail.insertBefore(d.row,before||null);
       rail.setPointerCapture(d.pointer);
@@ -1730,8 +1830,11 @@ function beginDrag(){
 }
 rail.addEventListener("pointermove",e=>{
   if(!drag||drag.pointer!==e.pointerId)return;
-  drag.y=e.clientY;
-  if(Math.abs(drag.y-drag.start)>6)beginDrag();
+  drag.pos=drag.horizontal?e.clientX:e.clientY;
+  if(!drag.ghost&&Math.abs(drag.pos-drag.start)>6){
+    if(drag.horizontal&&drag.touch)endDrag(true);
+    else beginDrag();
+  }
 });
 let ignoreDrop=false;
 function endDrag(cancel){
@@ -1745,6 +1848,10 @@ function endDrag(cancel){
 window.addEventListener("pointerup",e=>{if(drag?.pointer===e.pointerId)endDrag(false)},true);
 window.addEventListener("pointercancel",e=>{if(drag?.pointer===e.pointerId)endDrag(true)},true);
 window.addEventListener("blur",()=>endDrag(true));
+mobileFolders.addEventListener("change",()=>{
+  endDrag(true);
+  rail.querySelector(".selected")?.scrollIntoView({inline:"nearest",block:"nearest"});
+});
 document.addEventListener("keydown",e=>{if(e.key==="Escape")endDrag(true)});
 rail.addEventListener("click",e=>{if(ignoreDrop&&e.detail){e.stopPropagation();ignoreDrop=false}},true);
 rail.oncontextmenu=e=>{if(drag)e.preventDefault()};

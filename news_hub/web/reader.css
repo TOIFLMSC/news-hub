@@ -64,7 +64,8 @@ footer svg{width:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-line
 #toast{position:fixed;max-width:90vw;left:50%;bottom:24px;transform:translateX(-50%);padding:10px 18px;background:#263b50;box-shadow:0 4px 22px #0006;border-radius:12px}
 @media(max-width:760px){
 :root{--head:52px}header{padding:0 10px;gap:10px}strong{font-size:16px;gap:5px}svg{width:23px}nav{margin-left:auto}nav button{font-size:14px;padding:5px 8px}#connection{display:none}
-aside{width:100%}#folders{width:82px}
+aside{width:100%;flex-direction:column;border:0}
+aside #list{min-height:0}
 #workspace:not(.opened) #reader,#workspace.opened aside{display:none}
 #back{display:block;font-size:28px;padding:0 9px;color:var(--blue)}#bar{padding:0 8px;height:58px}#toggle{font-size:12px;max-width:110px;padding:2px}
 .feed #title{display:none}.feed #bar{height:32px;padding:0 14px}.feed #desc{font-size:13px}
@@ -214,7 +215,11 @@ article.bubble{max-width:89%}
 #threads .choice:not(:has(em)) small{grid-column:2/4}
 #threads .choice:not(:has(time)) b{grid-column:2/4}
 @media(min-width:761px){aside:has(.drilled){width:clamp(410px,36%,490px)}}
-@media(max-width:540px){aside:has(.drilled) #folders{display:none}#list.drilled #chats{width:58px}#list.drilled #chats button{padding:10px 5px}#threadPanel{left:58px}#threads .choice{gap:2px 6px}}
+@media(max-width:760px){
+  #list.drilled #chats{visibility:hidden}
+  #threadPanel{left:0;border:0}
+  #threads .choice{gap:2px 6px}
+}
 /* Channel and original appear together */
 .origin{flex-direction:row;align-items:center;flex-wrap:wrap;gap:0 5px;padding:0 14px;margin:0 0 7px;background:none;border:none}
 .by:has(+.origin){padding-bottom:0}
@@ -475,6 +480,27 @@ body{color:var(--text)}
 .pinOption{color:var(--blue)}
 .cancelOption{margin-bottom:10px}
 @media(max-width:760px){
+  :root[data-theme] aside #folders{
+    display:flex;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+    width:100%;padding:0 4px;background:var(--panel);border-bottom:1px solid var(--line);
+    touch-action:pan-x pinch-zoom;-webkit-touch-callout:none;-webkit-user-select:none
+  }
+  #folders button,.folderGhost:disabled{
+    display:flex;align-items:center;gap:6px;flex:none;width:auto;min-height:44px;
+    font-size:14px;font-weight:600;white-space:nowrap;padding:0 12px;border-radius:0
+  }
+  #folders button[data-folder=active]{border:0;margin:0;color:var(--sub)}
+  #folders .folderIcon,.folderGhost .folderIcon{display:contents;touch-action:auto}
+  :is(#folders,.folderGhost) .folderIcon svg{display:none}
+  :root[data-theme] #folders button .folderCount,.folderGhost .folderCount{
+    order:1;position:static;box-shadow:none;text-align:center;min-width:19px
+  }
+  :root[data-theme] #folders button.selected{background:transparent;position:relative;color:var(--blue)}
+  #folders button.selected::after{
+    content:"";position:absolute;bottom:0;left:10px;right:10px;height:3px;
+    border-radius:3px 3px 0 0;background:currentColor
+  }
+  #search{margin:8px 12px;padding-block:7px}
   #appearance{padding:6px}header strong svg{display:none}nav button{padding-inline:6px}
   #context{top:auto!important;bottom:8px;left:8px!important;width:calc(100vw - 16px);padding-bottom:max(8px,env(safe-area-inset-bottom))}
   #context::backdrop{background:#06101e50}
@@ -486,6 +512,7 @@ body{color:var(--text)}
   .themes button{font-size:12px}
 }
 @media(max-width:350px){header strong{font-size:12px}nav button{padding:4px}#appearance{padding:4px}}
+@media(max-width:360px){#folders button,.folderGhost:disabled{padding-inline:8px;gap:4px}}
 @media(max-width:760px){
   #posts .bubble{max-width:94%}
   #posts .bubble:has(.attachments):not(:has(.note,.gif)),#posts .bubble:has(.linkCard){width:100%}
