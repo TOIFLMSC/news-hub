@@ -8,7 +8,8 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import store
+from . import albums, store
+from .dialogs import Dialogs, forum_id, topic_summary
 from .telegram import TelegramError
 
 
@@ -29,7 +30,16 @@ def eligible(m):
 def body(msg):
     data = msg.get("content", {})
     field = data.get("text") or data.get("caption") or {}
-    return field.get("text", "") if isinstance(field, dict) else ""
+    if isinstance(field, dict) and field.get("text"):
+        return field["text"]
+    if data.get("@type") == "messagePoll":
+        p = data["poll"]
+        return "\n".join([p["question"]["text"], *["• " + o["text"]["text"] for o in p["options"]]])
+    if data.get("@type") == "messageDocument":
+        return data["document"].get("file_name", "")
+    if data.get("@type") == "messageSticker":
+        return data["sticker"].get("emoji", "")
+    return ""
 
 
 def media(msg):
@@ -75,6 +85,10 @@ def present(msg):
         "album": str(msg.get("media_album_id", "0")),
         "out": msg.get("is_outgoing", False),
         "rateable": bool(eligible(msg)),
+        "topic": forum_id(msg),
+        "entities": (data.get("text") or data.get("caption") or {}).get("entities", [])
+        if isinstance(data.get("text") or data.get("caption"), dict)
+        else [],
     }
     media_info = media(msg)
     if media_info:
@@ -96,16 +110,51 @@ def folder_key(cl):
     return "archive" if cl["@type"] == "chatListArchive" else "main"
 
 
-def original(db, m):
+def combined(parts):
+    return "\n".join(dict.fromkeys(body(m) for m in parts if body(m)))
+
+
+def original(db, parts):
+    m = parts[-1]
+    src = str(m["chat_id"])
+    if albums.key(m):
+        # A partially delivered album may already have an earlier representative.
+        db.executemany(
+            "DELETE FROM posts WHERE source=? AND mid=? AND seen=0",
+            [(src, p["id"]) for p in parts[:-1]],
+        )
     store.ingest(
         db,
         str(m["chat_id"]),
         m["id"],
-        m["date"],
-        body(m),
-        m.get("edit_date") or m["date"],
+        parts[0]["date"],
+        combined(parts),
+        max(p.get("edit_date") or p["date"] for p in parts),
         kind="channel",
     )
+    if albums.key(m):
+        db.executemany(
+            "INSERT OR REPLACE INTO album_parts VALUES(?,?,?)",
+            [(src, p["id"], m["id"]) for p in parts],
+        )
+
+
+def invalidate_album(db, cid, part):
+    src = str(cid)
+    match = db.execute(
+        """SELECT mid, min(part) FROM album_parts
+        WHERE source=? AND mid=(SELECT mid FROM album_parts WHERE source=? AND part=?)
+        GROUP BY mid""",
+        (src, src, part),
+    ).fetchone()
+    if not match:
+        return False
+    # Drop the score and outstanding lease immediately. Rescan only unread originals.
+    db.execute("DELETE FROM posts WHERE source=? AND mid=? AND seen=0", (src, match[0]))
+    db.execute(
+        "UPDATE scans SET cursor=0,high=0,synced=min(synced,?) WHERE source=?", (match[1] - 1, src)
+    )
+    return True
 
 
 class Reader:
@@ -118,6 +167,11 @@ class Reader:
         self.clear()
 
     def clear(self):
+        from .forward import Forwards
+
+        self.forwards = Forwards(self)
+        self.dialogs = Dialogs(self)
+        self.topic = 0
         self.folders = {}
         self.chats = {}
         self.active = set()
@@ -129,6 +183,8 @@ class Reader:
         self.loads = set()
 
     def start(self):
+        for cid, c in self.chats.items():
+            c["saved"] = cid == self.tg.me
         with store.transaction(self.path) as db:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
         self.due = dict.fromkeys(self.active, 0)
@@ -141,11 +197,12 @@ class Reader:
         if c["type"]["@type"] == "chatTypeSecret":
             return
         self.chats[cid] = {
+            **self.dialogs.metadata(c),
             "id": str(cid),
             "name": c["title"],
             "channel": channel(c),
             "protected": c.get("has_protected_content", False),
-            "saved": c["type"].get("user_id") == self.tg.me,
+            "saved": self.tg.me is not None and c["type"].get("user_id") == self.tg.me,
             "unread": c["unread_count"],
             "boundary": c.get("last_read_inbox_message_id"),
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
@@ -153,6 +210,8 @@ class Reader:
         }
 
     def update(self, e):
+        self.forwards.update(e)
+        self.dialogs.update(e)
         typ = e["@type"]
         if typ == "updateChatFolders":
             self.folders = {str(f["id"]): f["name"]["text"]["text"] for f in e["chat_folders"]}
@@ -166,6 +225,8 @@ class Reader:
             if typ == "updateChatPosition":
                 p = e["position"]
                 c["positions"][folder_key(p["list"])] = int(p["order"])
+            if typ == "updateChatDraftMessage":
+                c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
             if typ == "updateChatLastMessage":
                 c["preview"] = body(e.get("last_message") or {})[:90]
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
@@ -184,6 +245,9 @@ class Reader:
                 store.read_to(db, str(cid), e["last_read_inbox_message_id"])
         elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
             with store.transaction(self.path) as db:
+                for mid in e["message_ids"]:
+                    if invalidate_album(db, cid, mid):
+                        self.due[cid] = 0
                 db.executemany(
                     "DELETE FROM posts WHERE source=? AND mid=?",
                     [(str(cid), i) for i in e["message_ids"]],
@@ -192,6 +256,9 @@ class Reader:
         elif typ == "updateMessageContent":
             with store.transaction(self.path) as db:
                 mid = e["message_id"]
+                if invalidate_album(db, cid, mid):
+                    self.due[cid] = 0
+                    return
                 # Replace the queued revision atomically. Never mutate an existing vote.
                 if db.execute(
                     "SELECT 1 FROM jobs WHERE source=? AND mid=?", (str(cid), mid)
@@ -232,6 +299,22 @@ class Reader:
             self.loads.discard(key)
 
     def directory(self, key):
+        if key == "targets":
+            rows = sorted(
+                self.chats.values(),
+                key=lambda c: (c["saved"], max(c["positions"].values(), default=0)),
+                reverse=True,
+            )
+            return {
+                "chats": [
+                    {
+                        k: c[k]
+                        for k in ("id", "name", "avatar", "saved", "group", "forum", "channel")
+                    }
+                    for c in rows
+                    if c["saved"] or any(c["positions"].values())
+                ]
+            }
         if key not in ("active", "main", "archive") and key not in self.folders:
             raise TelegramError(404)
         if key != "active" and key not in self.full:
@@ -261,9 +344,12 @@ class Reader:
     async def message(self, cid, mid):
         return await self.call("getMessage", chat_id=cid, message_id=mid)
 
-    async def switch(self, cid):
+    async def switch(self, cid, topic=0):
         async with self.chat_lock:
+            if topic:
+                await self.dialogs.topic(cid, topic)
             await self._switch(cid)
+            self.topic = topic
 
     async def _switch(self, cid):
         if self.opened and self.opened != cid:
@@ -286,16 +372,79 @@ class Reader:
         )
         return reply["messages"]
 
-    async def history(self, cid, anchor, direction):
-        if cid != self.opened:
+    async def parts(self, m):
+        return await albums.around(
+            m, lambda anchor, offset: self.page(m["chat_id"], anchor, offset, 22)
+        )
+
+    def bundle(self, parts):
+        m = parts[-1]
+        info = next((x["forward_info"] for x in parts if x.get("forward_info")), None)
+        forward = None
+        if info:
+            origin = info["origin"]
+            forward = self.dialogs.author(origin) or {"name": "Скрытый источник"}
+            forward["person"] = origin["@type"] in ("messageOriginUser", "messageOriginHiddenUser")
+            if origin["@type"] == "messageOriginChannel" and origin.get("message_id"):
+                forward = dict(forward, chat=str(origin["chat_id"]), mid=str(origin["message_id"]))
+            signature = origin.get("author_signature")
+            if signature:
+                forward = dict(forward, signature=signature)
+        author = self.dialogs.author(m.get("sender_id") or {})
+        reply = m.get("reply_to") or {}
+        quote = ((reply.get("quote") or {}).get("text") or {}).get("text", "")
+        result = dict(
+            present(m),
+            author=author,
+            forwarded=forward,
+            reply=quote or (body(reply) if reply.get("content") else ""),
+            signature=m.get("author_signature"),
+            first=str(parts[0]["id"]),
+        )
+        if len(parts) > 1:
+            result["parts"] = [present(x) for x in parts]
+            result["body"] = combined(parts)
+            result["rateable"] = all(eligible(x) for x in parts)
+        return result
+
+    async def history(self, cid, anchor, direction, topic=0):
+        if direction != "inspect" and (cid != self.opened or self.topic != topic):
             raise TelegramError(409)
-        c = self.chats[cid]
+        if cid not in self.chats:
+            raise TelegramError(404)
+        c = dict(self.chats[cid])
+        if topic:
+            info = topic_summary(await self.dialogs.topic(cid, topic))
+            c.update(boundary=int(info["boundary"]), unread=info["unread"])
         if not anchor and direction == "first" and c["unread"]:
             anchor = c["boundary"] or 0
         newer = direction == "after"
-        msgs = await self.page(
-            cid, anchor, -39 if newer else (-20 if anchor and direction == "first" else 0)
-        )
+
+        async def page(start, offset):
+            if not topic:
+                return await self.page(cid, start, offset)
+            result = await self.call(
+                "getForumTopicHistory",
+                chat_id=cid,
+                forum_topic_id=topic,
+                from_message_id=start,
+                offset=offset,
+                limit=40,
+            )
+            return [m for m in result["messages"] if forum_id(m) == topic]
+
+        msgs = await page(anchor, -39 if newer else (-20 if anchor and direction == "first" else 0))
+        if not newer:
+            # TDLib may initially return just the one cached last message.
+            for _ in range(3):
+                if not msgs or len(msgs) >= 18:
+                    break
+                low = min(m["id"] for m in msgs)
+                extra = [m for m in await page(low, 0) if m["id"] < low]
+                if not extra:
+                    break
+                msgs.extend(extra)
+        msgs = await albums.complete_edges(msgs, page)
         if direction in ("after", "before"):
             msgs = [m for m in msgs if (m["id"] > anchor if newer else m["id"] < anchor)]
         with store.transaction(self.path) as db:
@@ -309,7 +458,10 @@ class Reader:
             and c["unread"] > 0
             and not c["boundary"]
             and len(msgs) < c["unread"],
-            "messages": [dict(present(m), label=ratings.get(m["id"])) for m in reversed(msgs)],
+            "messages": [
+                dict(self.bundle(parts), label=ratings.get(parts[-1]["id"]))
+                for parts in albums.groups(msgs)
+            ],
             "excluded": bool(blocked and blocked[0]),
             "boundary": str(c["boundary"] or 0),
         }
@@ -319,14 +471,15 @@ class Reader:
         if not channel(chat) or chat.get("has_protected_content"):
             raise TelegramError(403)
         m = await self.message(cid, mid)
-        if not eligible(m):
+        parts = await self.parts(m)
+        if parts[-1]["id"] != mid or not all(eligible(x) for x in parts):
             raise TelegramError(403)
         with store.transaction(self.path) as db:
             if not store.room(db, self.path):
                 raise TelegramError(507)
             if chat.get("last_read_inbox_message_id") is not None:
                 store.read_to(db, str(cid), chat["last_read_inbox_message_id"])
-            original(db, m)
+            original(db, parts)
             store.rate(db, str(cid), mid, label)
         self.active.add(cid)
         self.due[cid] = 0
@@ -370,7 +523,11 @@ class Reader:
             cursor, high, synced = db.execute(
                 "SELECT cursor,high,synced FROM scans WHERE source=?", (src,)
             ).fetchone()
+        scan_start = (cursor, high, synced)
         msgs = await self.page(cid, cursor, limit=64)
+        msgs = await albums.complete_edges(
+            msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
+        )
         if cid not in self.active or self.tg.state != "ready":
             return
         if cursor:
@@ -378,15 +535,20 @@ class Reader:
         high = max([high, *[m["id"] for m in msgs]])
         low = min((m["id"] for m in msgs), default=0)
         with store.transaction(self.path) as db:
+            state = db.execute(
+                "SELECT cursor,high,synced FROM scans WHERE source=?", (src,)
+            ).fetchone()
+            if not state or tuple(state) != scan_start:
+                return
             row = db.execute(
                 "SELECT read_until FROM sources WHERE id=? AND active", (src,)
             ).fetchone()
             if not row or not store.room(db, self.path):
                 return
             stop = max(row[0], synced)
-            for m in msgs:
-                if m["id"] > stop and eligible(m):
-                    original(db, m)
+            for parts in albums.groups(msgs):
+                if parts[-1]["id"] > stop and all(eligible(x) for x in parts):
+                    original(db, parts)
             store.compact(db, src)
             if low <= stop:
                 db.execute(
@@ -413,21 +575,24 @@ class Reader:
                 continue
             try:
                 m = await self.message(int(r["source"]), r["mid"])
-                if (m.get("edit_date") or m["date"]) == r["revision"] and eligible(m):
-                    fresh[key] = body(m)
+                parts = await self.parts(m)
+                if max(p.get("edit_date") or p["date"] for p in parts) == r["revision"] and all(
+                    eligible(p) for p in parts
+                ):
+                    fresh[key] = combined(parts)
             except TelegramError:
                 continue
         return {"labels": keys, "texts": fresh}
 
-    async def chunk(self, file_id, start, count):
-        async with self.file_lock:
+    async def chunk(self, file_id, start, count, avatar=False):
+        async with asyncio.Lock() if avatar else self.file_lock:
             if shutil.disk_usage(Path(self.tg.config["files_directory"])).free < 16 * 1024**2:
                 raise TelegramError(507)
             try:
                 await self.call(
                     "downloadFile",
                     file_id=file_id,
-                    priority=16,
+                    priority=4 if avatar else 16,
                     offset=start,
                     limit=count,
                     synchronous=True,
@@ -435,7 +600,7 @@ class Reader:
                 )
                 part = await self.call("readFilePart", file_id=file_id, offset=start, count=count)
                 data = base64.b64decode(part["data"])
-                if len(data) != count:
+                if count and len(data) != count:
                     raise TelegramError(502)
                 return data
             except (TelegramError, asyncio.CancelledError):

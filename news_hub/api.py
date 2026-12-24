@@ -12,7 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import store
 from .http_reader import PUBLIC, Access, register
-from .reader import Reader, present
+from .reader import Reader
 from .telegram import Telegram, TelegramError, parameters
 
 
@@ -118,6 +118,7 @@ def create_app(path, revision, telegram=None):
                 continue
             try:
                 msg = await tg.reader_state.message(cid, int(row["mid"]))
+                parts = await tg.reader_state.parts(msg)
             except TelegramError as exc:
                 if exc.code not in (403, 404):
                     raise
@@ -130,12 +131,21 @@ def create_app(path, revision, telegram=None):
             chat = tg.reader_state.chats.get(cid)
             if not chat or chat.get("protected") or cid not in tg.reader_state.active:
                 continue
+            if parts[-1]["id"] != int(row["mid"]):
+                tg.reader_state.due[cid] = 0
+                continue
             with store.transaction(path) as db:
                 if db.execute(
                     "SELECT 1 FROM jobs WHERE source=? AND mid=? AND score>=0.5",
                     (str(cid), row["mid"]),
                 ).fetchone():
-                    out.append(dict(present(msg), name=chat["name"]))
+                    out.append(
+                        dict(
+                            tg.reader_state.bundle(parts),
+                            name=chat["name"],
+                            avatar=chat.get("avatar"),
+                        )
+                    )
             if len(out) >= 24:
                 break
         return out

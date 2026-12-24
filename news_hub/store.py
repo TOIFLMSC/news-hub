@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS posts(
  source TEXT REFERENCES sources(id), mid INTEGER, published INTEGER NOT NULL,
  body TEXT NOT NULL, revision INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(source,mid));
+CREATE TABLE IF NOT EXISTS album_parts(
+ source TEXT, part INTEGER, mid INTEGER, PRIMARY KEY(source,part),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS album_owner ON album_parts(source,mid);
 CREATE TABLE IF NOT EXISTS ratings(
  source TEXT, mid INTEGER, label TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);

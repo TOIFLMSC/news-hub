@@ -128,29 +128,70 @@ def register(app, tg, access):
             raise HTTPException(409)
         return tg.reader_state
 
+    from .forward import routes
+
+    routes(app, reader)
+
+    @app.get("/api/topics/{cid}")
+    async def topics(cid: int, query: str = "", cursor: str = ""):
+        return await reader().dialogs.topics(cid, query, cursor)
+
+    @app.get("/api/original/{cid}/{mid}")
+    async def original_link(cid: int, mid: int):
+        link = await reader().call(
+            "getMessageLink",
+            chat_id=cid,
+            message_id=mid,
+            media_timestamp=0,
+            checklist_task_id=0,
+            poll_option_id="",
+            for_album=True,
+            in_message_thread=False,
+        )
+        if not link["link"].startswith("https://t.me/"):
+            raise HTTPException(404)
+        return {"url": link["link"]}
+
+    @app.get("/media/avatar/{identity}/{ref}")
+    async def avatar(identity: str, ref: str):
+        data = await reader().dialogs.avatar(identity, ref)
+        return Response(
+            data, media_type="image/jpeg", headers={"Cross-Origin-Resource-Policy": "same-origin"}
+        )
+
     @app.get("/api/chats")
     async def directory(folder: str = "main"):
         return reader().directory(folder)
 
     @app.post("/api/open/{cid}")
-    async def switch(cid: int):
-        await reader().switch(cid)
+    async def switch(cid: int, topic: int = 0):
+        await reader().switch(cid, topic)
         return {"ok": True}
 
     @app.get("/api/history/{cid}")
-    async def history(cid: int, anchor: int = 0, direction: str = "first"):
-        return await reader().history(cid, anchor, direction)
+    async def history(cid: int, anchor: int = 0, direction: str = "first", topic: int = 0):
+        return await reader().history(cid, anchor, direction, topic)
 
     @app.post("/api/visible/{cid}/{mid}")
-    async def visible(cid: int, mid: int):
+    async def visible(cid: int, mid: int, topic: int = 0, parts: str = ""):
         r = reader()
-        if r.opened != cid:
+        if r.opened != cid or r.topic != topic:
             raise HTTPException(409)
+        ids = [mid]
+        if parts:
+            try:
+                ids = list(map(int, parts.split(",")))
+            except ValueError:
+                raise HTTPException(400) from None
+            if not 1 <= len(ids) <= 10 or ids != sorted(set(ids)) or ids[-1] != mid:
+                raise HTTPException(400)
         await r.call(
             "viewMessages",
             chat_id=cid,
-            message_ids=[mid],
-            source={"@type": "messageSourceChatHistory"},
+            message_ids=ids,
+            source={
+                "@type": "messageSourceForumTopicHistory" if topic else "messageSourceChatHistory"
+            },
             force_read=False,
         )
         return {"ok": True}

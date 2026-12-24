@@ -1,0 +1,157 @@
+"""Presentation metadata held in RAM. No dialog list or avatar archive."""
+
+import asyncio
+import hashlib
+from collections import OrderedDict
+
+from .telegram import TelegramError
+
+
+def topic_summary(t):
+    info = t["info"]
+    return {
+        "id": info["forum_topic_id"],
+        "name": info["name"],
+        "general": info["is_general"],
+        "hidden": info["is_hidden"],
+        "closed": info["is_closed"],
+        "pinned": t["is_pinned"],
+        "unread": t["unread_count"],
+        "boundary": str(t["last_read_inbox_message_id"]),
+    }
+
+
+def forum_id(m):
+    return (m.get("topic_id") or {}).get("forum_topic_id")
+
+
+def user_name(user):
+    return (
+        " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x) or "Пользователь"
+    )
+
+
+class Dialogs:
+    def __init__(self, reader):
+        self.r = reader
+        self.users = {}
+        self.groups = {}
+        self.group_chats = {}
+        self.photos = {}
+        self.cache = OrderedDict()
+        self.loading = {}
+        self.slots = asyncio.Semaphore(3)
+
+    def photo(self, cid, info):
+        f = (info or {}).get("small")
+        if not f:
+            self.photos.pop(cid, None)
+            return None
+        identity = f.get("remote", {}).get("unique_id") or str(f["id"])
+        ref = hashlib.sha256(identity.encode()).hexdigest()[:20]
+        self.photos[cid] = (ref, f["id"], f.get("size") or f.get("expected_size") or 0)
+        return ref
+
+    def metadata(self, c):
+        kind = c["type"]
+        gid = kind.get("supergroup_id")
+        if gid:
+            self.group_chats[gid] = c["id"]
+        return {
+            "avatar": self.photo(c["id"], c.get("photo")),
+            "group": kind["@type"] == "chatTypeBasicGroup"
+            or bool(gid and not kind.get("is_channel")),
+            "forum": bool(gid and self.groups.get(gid, c.get("view_as_topics", False))),
+        }
+
+    def update(self, e):
+        kind = e["@type"]
+        if kind == "updateSupergroup":
+            group = e["supergroup"]
+            self.groups[group["id"]] = group["is_forum"]
+            c = self.r.chats.get(self.group_chats.get(group["id"]))
+            if c:
+                c["forum"] = group["is_forum"]
+        if kind == "updateUser":
+            user = e["user"]
+            uid = user["id"]
+            self.users[uid] = {
+                "name": user_name(user),
+                "avatar": self.photo("u" + str(uid), user.get("profile_photo")),
+            }
+        if kind == "updateChatPhoto" and e["chat_id"] in self.r.chats:
+            self.r.chats[e["chat_id"]]["avatar"] = self.photo(e["chat_id"], e.get("photo"))
+
+    def author(self, sender):
+        uid = sender.get("user_id") or sender.get("sender_user_id")
+        cid = sender.get("chat_id") or sender.get("sender_chat_id")
+        if uid:
+            item = self.users.get(uid)
+            if item:
+                return dict(item, id="u" + str(uid))
+        if cid and cid in self.r.chats:
+            c = self.r.chats[cid]
+            return {"name": c["name"], "avatar": c["avatar"], "id": str(cid)}
+        if sender.get("sender_name"):
+            return {"name": sender["sender_name"]}
+        return None
+
+    async def avatar(self, identity, ref):
+        key = identity if identity.startswith("u") else int(identity)
+        found = self.photos.get(key)
+        if not found or found[0] != ref:
+            raise TelegramError(404)
+        if ref in self.cache:
+            self.cache.move_to_end(ref)
+            return self.cache[ref]
+        if ref not in self.loading:
+            task = asyncio.create_task(self._load(key, *found))
+            self.loading[ref] = task
+            task.add_done_callback(lambda _: self.loading.pop(ref, None))
+        return await asyncio.shield(self.loading[ref])
+
+    async def _load(self, key, ref, fid, size):
+        async with self.slots:
+            if size > 512 * 1024:
+                raise TelegramError(413)
+            data = await self.r.chunk(fid, 0, size, avatar=True)
+            if not data or len(data) > 512 * 1024 or self.photos.get(key, (None,))[0] != ref:
+                raise TelegramError(404)
+            self.cache[ref] = data
+            while len(self.cache) > 256 or sum(map(len, self.cache.values())) > 8 * 1024**2:
+                self.cache.popitem(last=False)
+            return data
+
+    async def topics(self, cid, query="", cursor=""):
+        if cid not in self.r.chats:
+            await self.r.chat(cid)
+        offsets = (0, 0, 0)
+        if cursor:
+            try:
+                offsets = tuple(map(int, cursor.split(",")))
+            except ValueError:
+                raise TelegramError(400) from None
+            if len(offsets) != 3:
+                raise TelegramError(400)
+        result = await self.r.call(
+            "getForumTopics",
+            chat_id=cid,
+            query=query,
+            icon_custom_emoji_id="0",
+            exclude_open=False,
+            exclude_closed=False,
+            offset_date=offsets[0],
+            offset_message_id=offsets[1],
+            offset_forum_topic_id=offsets[2],
+            limit=50,
+        )
+        rows = [topic_summary(t) for t in result["topics"]]
+        seq = tuple(result["next_offset_" + k] for k in ("date", "message_id", "forum_topic_id"))
+        more = rows and any(seq) and seq != offsets
+        return {"topics": rows, "next": ",".join(map(str, seq)) if more else None}
+
+    async def topic(self, cid, tid):
+        t = await self.r.call("getForumTopic", chat_id=cid, forum_topic_id=tid)
+        if t["info"]["forum_topic_id"] != tid or t["info"]["chat_id"] != cid:
+            raise TelegramError(409)
+        return t

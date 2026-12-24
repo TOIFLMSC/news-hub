@@ -24,10 +24,15 @@
 </main>
 <main id="workspace" hidden>
 <aside><div id="folders"></div><div id="list"><input type="search" id="search" placeholder="Поиск чатов" aria-label="Поиск чатов"><div id="chats"></div></div></aside>
-<section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="toggle" hidden></button></div>
+<section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="topics" hidden>Темы</button><button id="toggle" hidden></button></div>
 <div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
 </section>
 </main>
 <div id="toast" role="status" hidden></div>
+<dialog id="picker" aria-labelledby="dialogTitle">
+<div class="dialogBar"><button id="goBack" aria-label="Назад">‹</button><b id="dialogTitle"></b><button id="close" aria-label="Закрыть">×</button></div>
+<div id="pickerBody"></div>
+<div id="problem" role="alert"></div>
+</dialog>
 </body>
 </html>

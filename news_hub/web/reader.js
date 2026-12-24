@@ -30,7 +30,10 @@ async function api(path,body,image=false){
   const options={headers,cache:"no-store"};
   if(body!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body)}
   const resp=await fetch(path,options);
-  if(!resp.ok)throw Object.assign(new Error("Request failed"),{status:resp.status});
+  if(!resp.ok){
+    const detail=await resp.json().catch(()=>({}));
+    throw Object.assign(new Error(typeof detail.detail==="string"&&resp.status===409?detail.detail:"Request failed"),{status:resp.status});
+  }
   return image?resp.blob():resp.json();
 }
 let generation=-1,qrUrl="",entered=false,polling=false,pollTimer;
@@ -106,13 +109,14 @@ let redraw=0,settle=0,viewTimer=0,loadTimer=0,lastSeen=new Set(),marked=new Set(
 function renderDirectory(){
   if(!directory)return;
   const filter=ui("search").value.toLowerCase();
-  const items=directory.chats.filter(c=>c.name.toLowerCase().includes(filter));
-  ui("chats").replaceChildren(...items.map(c=>{
+  const items=directory.chats.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(filter));
+  pagedList(ui("chats"),items,c=>{
     const b=button("",()=>openChat(c),chat?.id===c.id?"selected":"");
-    b.append(create("span",c.saved?"★":Array.from(c.name)[0],"avatar"),create("b",c.saved?"Избранное":c.name),
-      create("small",c.preview||(c.channel?"Канал":"Чат")));
+    b.dataset.cid=c.id;
+    b.append(portrait(c),create("b",chatName(c)),
+      create("small",c.forum?"Темы · "+(c.preview||"Обсуждения"):c.preview||(c.channel?"Канал":"Чат")));
     if(c.unread)b.append(create("em",c.unread));return b;
-  }));
+  },JSON.stringify([folder,filter]));
   if(!items.length)ui("chats").append(create("p",directory.loading?"Загружаем чаты…":folder==="active"?"Первая оценка добавит канал сюда.":"Чаты не найдены","empty"));
 }
 async function refresh(){
@@ -131,6 +135,7 @@ async function refresh(){
 ui("search").oninput=renderDirectory;
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  topic=null;topicButton.hidden=true;heading(null);clearPhotos(posts);
   ui("readHere")?.remove();
   epoch++;loading=false;topEnd=end=gap=false;lastSeen.clear();marked.clear();
   ui("toast").hidden=true;
@@ -163,13 +168,16 @@ async function switchView(feed){
 }
 ui("news").onclick=()=>switchView(true).catch(error);
 ui("tg").onclick=ui("back").onclick=()=>switchView(false).catch(error);
-async function openChat(c){
-  reset();const id=epoch;chat=c;
+async function openChat(c,t=null,chosen=false){
+  if(c.forum&&!chosen){browseTopics(c);return}
+  reset();const id=epoch;chat=c;topic=t;
+  topicButton.hidden=!c.forum;heading(c);
   ui("workspace").classList.add("opened");
-  ui("title").textContent=c.saved?"Избранное":c.name;
-  ui("desc").textContent=c.channel?"Канал · оценки видны только тебе":"Чат";
-  renderDirectory();empty("Загружаем сообщения…");
-  await api("/api/open/"+c.id,{});
+  ui("title").textContent=t?t.name:chatName(c);
+  ui("desc").textContent=t?c.name:c.channel?"Канал · оценки видны только тебе":c.forum?"Все сообщения":c.group?"Группа":"Чат";
+  for(const row of ui("chats").children)row.classList.toggle("selected",row.dataset.cid===c.id);
+  empty("Загружаем сообщения…");
+  await api("/api/open/"+c.id+"?topic="+(t?.id||0),{});
   if(id===epoch)await page("first");
 }
 function channelControl(excluded){
@@ -183,16 +191,16 @@ function channelControl(excluded){
       chat.active=excluded;channelControl(!excluded);await refresh();
     }catch(e){error(e)}
   };
-  for(const f of posts.querySelectorAll("footer"))f.hidden=!b.hidden&&!chat.active;
+  for(const f of posts.querySelectorAll(".votes"))f.hidden=!b.hidden&&!chat.active;
 }
 async function page(dir){
   if(loading||!chat)return;
   loading=true;
   const id=epoch,c=chat;
   const old=posts.querySelectorAll("article[data-mid]");
-  const anchor=(dir==="before"?old[0]:old[old.length-1])?.dataset.mid||0;
+  const anchor=(dir==="before"?old[0]?.dataset.first:old[old.length-1]?.dataset.mid)||0;
   try{
-    const data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor);
+    const data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+(topic?.id||0));
     if(id!==epoch)return;
     if(dir==="first")posts.replaceChildren();
     if(data.gap){
@@ -205,13 +213,26 @@ async function page(dir){
       read.id="readHere";ui("bar").append(read);
     }
     const before=sc.scrollHeight;
-    const nodes=data.messages.filter(m=>!posts.querySelector('[data-mid="'+m.mid+'"]')).map(article);
+    const nodes=[];
+    for(const m of data.messages){
+      const album=m.album&&m.album!=="0";
+      const existing=album?[...posts.children].find(el=>el.dataset.album===m.album&&el.dataset.source===m.source):null;
+      if(existing){
+        const parts=new Map();
+        for(const x of [...(existing.message.parts||[existing.message]),...(m.parts||[m])])parts.set(x.mid,x);
+        if(parts.size>(existing.message.parts?.length||1)){
+          const seq=[...parts.values()].sort((a,b)=>Number(a.mid)-Number(b.mid));
+          const updated={...m,parts:seq,mid:seq.at(-1).mid,first:seq[0].mid,label:m.label||existing.message.label};
+          clearPhotos(existing);existing.replaceWith(article(updated));
+        }
+      }else if(!posts.querySelector('[data-mid="'+m.mid+'"]'))nodes.push(article(m));
+    }
     if(dir==="before"){posts.prepend(...nodes);sc.scrollTop+=sc.scrollHeight-before;topEnd=!nodes.length}
     else{
       posts.append(...nodes);
       if(dir==="first"){
         const first=[...posts.children].find(a=>Number(a.dataset.mid)>Number(data.boundary));
-        sc.scrollTop=first&&c.unread?first.offsetTop-posts.offsetTop:sc.scrollHeight;
+        sc.scrollTop=first&&(topic?.unread??c.unread)?first.offsetTop-posts.offsetTop:sc.scrollHeight;
         if(!nodes.length)empty("Нет сообщений.");
       }
       if(dir==="after"&&!nodes.length){
@@ -219,7 +240,10 @@ async function page(dir){
       }
     }
     channelControl(data.excluded);
-    if(nodes.length)schedule();
+    if(nodes.length||(dir==="after"&&!topEnd&&sc.scrollTop<135))schedule();
+  }catch(e){
+    if(id===epoch&&dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>page("first")))}
+    throw e;
   }finally{if(epoch===id)loading=false}
 }
 async function showSponsors(cid,id){
@@ -238,33 +262,119 @@ async function showSponsors(cid,id){
   }));
   posts.append(box);schedule();
 }
-function article(m){
-  const el=create("article");
-  el.dataset.mid=m.mid;el.dataset.source=m.source;
-  const by=create("div",null,"by");
-  if(news&&m.name)by.append(create("b",m.name));
-  by.append(create("time",new Date(m.published*1000).toLocaleString("ru",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})));
-  el.append(by);
-  if(m.media){
-    const add=()=>{
-      const tag=m.media.mime.startsWith("image")?"img":m.media.mime.startsWith("video")?"video":"audio";
-      const player=create(tag);
-      player.dataset.url="/media/"+m.source+"/"+m.mid;
-      if(tag!=="img"){player.controls=true;player.playsInline=true;player.preload="none"}
-      else player.alt="Фотография";
-      if(m.media.width&&m.media.height){player.width=m.media.width;player.height=m.media.height;player.style.aspectRatio=m.media.width+"/"+m.media.height;player.style.height="auto"}
-      player.onerror=()=>{if(player.hasAttribute("src"))player.replaceWith(button("Загрузить ещё раз",b=>{b.replaceWith(player);player.src=player.dataset.url}))};
-      el.insertBefore(player,by.nextSibling);schedule();
-    };
-    if(m.media.spoiler)el.append(button("Показать вложение",b=>{b.remove();add()}));else add();
+function mountMedia(host,m,preview=false){
+  const items=(m.parts||[m]).filter(x=>x.media);
+  if(!items.length)return;
+  const grid=create("div",null,"attachments");
+  if(items.length>1&&items.every(x=>!x.media.mime.startsWith("audio"))){
+    grid.classList.add("album","count"+items.length);
   }
-  if(m.body)el.append(create("p",m.body));
-  else if(!m.media)el.append(create("p","Вложение доступно в Telegram","empty"));
-  if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(el,m);
+  host.append(grid);
+  for(const item of items){
+    const slot=create("div",null,"tile");grid.append(slot);
+    function add(){
+      const tag=item.media.mime.startsWith("image")?"img":item.media.mime.startsWith("video")?"video":"audio";
+      const player=create(tag);
+      const url="/media/"+item.source+"/"+item.mid;
+      if(tag!=="img"){player.controls=true;player.playsInline=true;player.preload=preview?"metadata":"none"}
+      else{
+        player.alt="Фотография";
+        if(!preview){
+          player.tabIndex=0;player.setAttribute("role","button");
+          const expand=()=>lightbox(items,items.indexOf(item));
+          player.onclick=expand;
+          player.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();expand()}};
+        }
+      }
+      if(item.media.width&&item.media.height&&!grid.classList.contains("album")){
+        player.width=item.media.width;player.height=item.media.height;
+        player.style.aspectRatio=item.media.width+"/"+item.media.height;player.style.height="auto";
+      }
+      player.onerror=()=>{if(player.hasAttribute("src"))player.replaceWith(button("Загрузить ещё раз",()=>{add();if(!preview)preload()}))};
+      slot.replaceChildren(player);
+      if(preview)player.src=url;else player.dataset.url=url;
+    }
+    if(item.media.spoiler)slot.append(button("Показать вложение",add));else add();
+  }
+}
+function lightbox(items,index){
+  dialog("Вложение "+(index+1)+" из "+items.length);
+  picker.classList.add("viewer");
+  mountMedia(pickerBody,items[index],true);
+  if(items.length>1){
+    const row=create("div",null,"arrows");
+    row.append(button("‹ Назад",()=>lightbox(items,(index+items.length-1)%items.length)),
+               button("Вперёд ›",()=>lightbox(items,(index+1)%items.length)));
+    pickerBody.append(row);
+  }
+}
+function forwardLabel(el,origin){
+  if(!origin)return;
+  const box=create("div",null,"origin");
+  box.append(create("small",origin.person?"Переслано от":"Переслано из"));
+  const label=origin.name+(origin.signature?" · "+origin.signature:"");
+  let line=create("b");
+  if(origin.chat&&origin.mid){
+    line=button("",async()=>{
+      try{
+        const link=await api("/api/original/"+origin.chat+"/"+origin.mid);
+        window.open(link.url,"_blank","noopener,noreferrer");
+      }catch{toast("Оригинал недоступен")}
+    });
+    line.title="Открыть оригинал в Telegram";
+  }
+  if(origin.avatar)line.append(portrait(origin));
+  line.append(label);box.append(line);el.append(box);
+}
+function captions(host,m){
+  const done=new Set();
+  for(const p of m.parts||[m]){
+    if(!p.body||done.has(p.body))continue;
+    host.append(formatted(p));done.add(p.body);
+  }
+  if(!done.size&&!(m.parts||[m]).some(x=>x.media)){
+    const kind={messageCall:"Звонок",messageContact:"Контакт",messageLocation:"Геопозиция",messageForumTopicCreated:"Тема создана",messagePinMessage:"Закреплённое сообщение",messageChatAddMembers:"Новые участники",messageChatDeleteMember:"Участник покинул чат",messageAnimatedEmoji:"Эмодзи"};
+    host.append(create("p",kind[m.kind]||"Вложение доступно в Telegram","empty"));
+  }
+}
+function article(m){
+  const el=create("article");el.message=m;
+  el.dataset.mid=m.mid;el.dataset.first=m.first||m.mid;el.dataset.source=m.source;
+  if(m.album&&m.album!=="0")el.dataset.album=m.album;
+  const by=create("div",null,"by"),bubble=!news&&!chat?.channel;
+  if(news&&m.name)by.append(portrait({id:m.source,name:m.name,avatar:m.avatar}),create("b",m.name));
+  if(bubble){
+    el.classList.add("bubble",m.out?"outgoing":"incoming");
+    const author=m.author||(m.out?{name:"Вы"}:chat?.group?{name:"Участник"}:chat);
+    el.append(portrait(author));
+    const label=m.out?"Вы":author.name;
+    by.append(create("b",label));
+    el.setAttribute("aria-label",(m.out?"Исходящее":"Входящее")+" · "+label);
+  }
+  if(m.signature)by.append(create("small",m.signature));
+  const date=new Date(m.published*1000);
+  const stamp=create("time",date.toLocaleString("ru",bubble?{hour:"2-digit",minute:"2-digit"}:{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}));
+  stamp.title=date.toLocaleString("ru");stamp.dateTime=date.toISOString();by.append(stamp);el.append(by);
+  forwardLabel(el,m.forwarded);
+  if(m.reply)el.append(create("blockquote",m.reply));
+  mountMedia(el,m);captions(el,m);
+  const footer=create("footer");el.append(footer);
+  if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(footer,m);
+  if(!chat?.protected){
+    const share=button("Переслать",()=>forwardFrom(m),"forward");
+    share.setAttribute("aria-label",m.parts?"Переслать альбом":"Переслать");
+    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    svg.setAttribute("viewBox","0 0 24 24");
+    const path=document.createElementNS(svg.namespaceURI,"path");
+    path.setAttribute("d","M3 20Q4 8 14 8V3l8 8-8 8v-5Q7 14 3 20Z");svg.append(path);
+    share.replaceChildren(svg);share.title=share.getAttribute("aria-label");footer.append(share);
+  }
+  if(!footer.children.length)footer.remove();
   return el;
 }
+
 function actions(el,m){
-  const foot=create("footer");el.append(foot);
+  const foot=create("div",null,"votes");el.append(foot);
   const reasons=[["topic","Не моя тема"],["repeat","Уже видел"],["style","Не нравится подача"]];
   async function vote(label,undo=true){
     const prev=m.label;
@@ -313,7 +423,7 @@ function preload(){
   }
 }
 function record(){
-  if(document.hidden||!document.hasFocus())return;
+  if(document.hidden||!document.hasFocus()||picker.open)return;
   const r=sc.getBoundingClientRect();
   for(const el of posts.querySelectorAll("article")){
     const b=el.getBoundingClientRect(),visible=Math.min(b.bottom,r.bottom)-Math.max(b.top,r.top);
@@ -322,7 +432,7 @@ function record(){
     if(visible<(el.dataset.sponsor?b.height:Math.min(b.height,r.height)*.6)||b.bottom>r.bottom+12)continue;
     if(chat&&!gap&&(el.dataset.sponsor||el.dataset.source===chat.id)&&!lastSeen.has(key)){
       lastSeen.add(key);
-      api("/api/visible/"+chat.id+"/"+mid,{}).catch(()=>lastSeen.delete(key));
+      api("/api/visible/"+chat.id+"/"+mid+"?topic="+(topic?.id||0)+(el.message?.parts?"&parts="+el.message.parts.map(x=>x.mid).join(","):""),{}).catch(()=>lastSeen.delete(key));
     }
     if(news&&!marked.has(key)){
       marked.add(key);
@@ -332,7 +442,7 @@ function record(){
 }
 function schedule(){
   clearTimeout(settle);clearTimeout(viewTimer);clearTimeout(loadTimer);
-  if(document.hidden)return;
+  if(document.hidden||picker.open)return;
   settle=setTimeout(preload,85);
   viewTimer=setTimeout(record,1500);
   loadTimer=setTimeout(()=>{
@@ -347,8 +457,246 @@ window.addEventListener("focus",schedule);
 window.addEventListener("blur",()=>clearTimeout(viewTimer));
 document.addEventListener("visibilitychange",schedule);
 setInterval(()=>{
-  if(!entered||document.hidden||news)return;
+  if(!entered||document.hidden||news||picker.open)return;
   refresh().catch(()=>{});
   if(chat&&end&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
 },30000);
+const picker=ui("picker"),pickerBody=ui("pickerBody"),topicButton=ui("topics");
+let topic=null,dialogRun=0;
+const icons=new Map(),pendingIcons=new Map();
+const photoLoader=new IntersectionObserver(entries=>{
+  for(const {target:img,isIntersecting} of entries){
+    if(!isIntersecting||!img.isConnected)continue;
+    photoLoader.unobserve(img);
+    const path=img.dataset.photo;
+    if(!pendingIcons.has(path)){
+      const hit=icons.get(path);
+      if(hit)img.src=hit;
+      else pendingIcons.set(path,fetch(path,{cache:"no-store"}).then(async r=>{
+        if(!r.ok)throw Error();
+        const url=URL.createObjectURL(await r.blob());
+        icons.set(path,url);
+        while(icons.size>180){
+          const k=icons.keys().next().value;
+          URL.revokeObjectURL(icons.get(k));icons.delete(k);
+        }
+        return url;
+      }).finally(()=>pendingIcons.delete(path)));
+    }
+    pendingIcons.get(path)?.then(url=>{if(img.isConnected)img.src=url}).catch(()=>img.remove());
+  }
+},{rootMargin:"100px"});
+function portrait(c){
+  const el=create("span",c.saved?"★":Array.from(c.name||"?")[0],"avatar");
+  el.setAttribute("aria-hidden","true");
+  if(c.avatar&&c.id){
+    const img=create("img");img.alt="";img.decoding="async";
+    img.dataset.photo="/media/avatar/"+c.id+"/"+c.avatar;
+    img.onload=()=>img.classList.add("loaded");
+    img.onerror=()=>img.remove();
+    el.append(img);photoLoader.observe(img);
+  }
+  return el;
+}
+function clearPhotos(parent){
+  for(const img of parent.querySelectorAll("[data-photo]"))photoLoader.unobserve(img);
+}
+function heading(c){
+  const old=ui("bar").querySelector(".avatar");
+  if(old){clearPhotos(old);old.remove()}
+  if(c)ui("bar").insertBefore(portrait(c),ui("bar").querySelector("div"));
+}
+function chatName(c){return c.saved?"Избранное":c.name}
+function pagedList(node,rows,render,key){
+  const preserve=key&&node.listKey===key;
+  const top=preserve?node.scrollTop:0,extent=preserve?node.childElementCount:0;
+  node.listKey=key;
+  clearPhotos(node);node.replaceChildren();
+  let i=0;
+  const next=()=>{
+    const chunk=rows.slice(i,i+60);i+=chunk.length;node.append(...chunk.map(render));
+  };
+  do{next()}while(i<rows.length&&i<extent);
+  node.scrollTop=top;
+  node.onscroll=()=>{if(i<rows.length&&node.scrollHeight-node.scrollTop-node.clientHeight<360)next()};
+}
+function dialog(title,back){
+  clearTimeout(viewTimer);
+  const id=++dialogRun;
+  clearPhotos(pickerBody);pickerBody.replaceChildren();ui("dialogTitle").textContent=title;
+  ui("goBack").hidden=!back;ui("goBack").onclick=back||null;
+  ui("problem").textContent="";
+  if(!picker.open)picker.showModal();
+  ui("close").focus();
+  return id;
+}
+ui("close").onclick=()=>picker.close();
+picker.onclose=()=>{picker.classList.remove("viewer");dialogRun++;clearPhotos(pickerBody);pickerBody.replaceChildren();schedule()};
+function warn(e){
+  ui("problem").textContent=e.message&&e.message!=="Request failed"?e.message:"Telegram не смог выполнить запрос. Проверь доступ и повтори.";
+}
+function searchBox(label){
+  const input=create("input");input.type="search";input.placeholder=label;input.setAttribute("aria-label",label);
+  pickerBody.append(input);input.focus();return input;
+}
+function topics(c,choose,back,browse=false){
+  const id=dialog("Темы · "+chatName(c),back);
+  const input=searchBox("Поиск по темам");
+  const list=create("div",null,"choices");pickerBody.append(list);
+  let cursor="",timer,request=0;
+  async function load(fresh){
+    if(id!==dialogRun)return;
+    const stamp=++request;
+    if(fresh){
+      cursor="";list.replaceChildren();
+      if(browse)list.append(button("Все сообщения группы",()=>choose(null),"allTopics"));
+    }
+    const more=button("Загружаем темы…",()=>{more.remove();load(false)});more.disabled=true;
+    list.append(more);
+    try{
+      const page=await api("/api/topics/"+c.id+"?query="+encodeURIComponent(input.value)+"&cursor="+cursor);
+      if(id!==dialogRun||stamp!==request)return;
+      more.remove();
+      for(const t of page.topics){
+        if(list.querySelector('[data-topic="'+t.id+'"]'))continue;
+        const row=button("",()=>choose(t),"choice");row.dataset.topic=t.id;
+        row.append(create("span",t.general?"#":"◇","avatar"),create("b",t.name),
+                  create("small",t.hidden?"Скрытая":t.closed?"Закрыта":t.unread?t.unread+" непрочитанных":t.general?"Общая":"Тема"));
+        if(!browse&&t.hidden)row.disabled=true;
+        list.append(row);
+      }
+      cursor=page.next;
+      if(cursor){more.disabled=false;more.textContent="Ещё темы";list.append(more)}
+      if(!list.querySelector("[data-topic]")&&!cursor)list.append(create("p","Темы не найдены","empty"));
+    }catch(e){if(id===dialogRun){more.remove();warn(e)}}
+  }
+  input.oninput=()=>{request++;clearTimeout(timer);timer=setTimeout(()=>load(true),220)};
+  load(true);
+}
+function browseTopics(c){
+  topics(c,t=>{picker.close();return openChat(c,t,true)},null,true);
+}
+topicButton.onclick=()=>browseTopics(chat);
+function formatted(m){
+  const p=create("p"),text=m.body||"",tokens=m.entities||[];
+  const tags={Bold:"b",Italic:"i",Code:"code",Pre:"code",PreCode:"code",Underline:"u",Strikethrough:"s",BlockQuote:"q",ExpandableBlockQuote:"q"};
+  const points=[...new Set([0,text.length,...tokens.flatMap(t=>[t.offset,t.offset+t.length])])].sort((a,b)=>a-b);
+  for(let i=1;i<points.length;i++){
+    const start=points[i-1],end=points[i];
+    let node=document.createTextNode(text.slice(start,end));
+    for(const t of tokens){
+      if(start<t.offset||end>t.offset+t.length)continue;
+      const type=t.type["@type"].slice("textEntityType".length);
+      let wrap;
+      if(tags[type])wrap=create(tags[type]);
+      if(type==="Spoiler"){
+        wrap=button("",btn=>btn.replaceWith(...btn.childNodes),"spoiler");
+        wrap.setAttribute("aria-label","Показать скрытый текст");
+      }
+      if(type==="Url"||type==="TextUrl"||type==="Mention"){
+        const raw=text.slice(t.offset,t.offset+t.length);
+        const href=t.type.url||(type==="Mention"?"https://t.me/"+raw.slice(1):raw);
+        try{
+          const url=new URL(/^[a-z][\w+.-]*:/i.test(href)?href:"https://"+href);
+          if(["http:","https:"].includes(url.protocol)){
+            wrap=create("a");wrap.href=url.href;wrap.target="_blank";wrap.rel="noreferrer noopener";
+            if(type==="TextUrl")wrap.onclick=e=>{if(!confirm("Перейти на "+url.hostname+"?"))e.preventDefault()};
+          }
+        }catch{}
+      }
+      if(wrap){wrap.append(node);node=wrap}
+    }
+    p.append(node);
+  }
+  return p;
+}
+function forwardFrom(m){
+  const related=[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source);
+  const selected=new Set([m.mid]);
+  function selectMore(){
+    dialog("Выбери сообщения",()=>destinations());
+    const list=create("div",null,"choices");pickerBody.append(list);
+    for(const item of related){
+      const row=create("label",null,"pickRow"),box=create("input");box.type="checkbox";box.checked=selected.has(item.mid);
+      row.append(box,create("span",item.body||item.kind.replace("message","")));
+      box.onchange=()=>{
+        if(box.checked)selected.add(item.mid);else selected.delete(item.mid);
+        next.disabled=!selected.size||selected.size>100;
+        next.textContent="Выбрать адресата · "+selected.size;
+      };
+      list.append(row);
+    }
+    const next=button("Выбрать адресата · "+selected.size,destinations,"primary");
+    next.disabled=!selected.size||selected.size>100;
+    pickerBody.append(next);
+  }
+  async function destinations(){
+    const id=dialog("Переслать",null);
+    const input=searchBox("Найти канал, группу или чат");
+    if(related.length>1)pickerBody.append(button("Выбрать сообщения · "+selected.size,selectMore,"pickMore"));
+    const list=create("div",null,"choices");pickerBody.append(list);
+    list.append(create("p","Загружаем адресатов…","empty"));
+    try{
+      const d=await api("/api/chats?folder=targets");
+      if(id!==dialogRun)return;
+      input.oninput=()=>{
+        const text=input.value.trim().toLowerCase();
+        const found=d.chats.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(text));
+        pagedList(list,found,c=>{
+          const row=button("",()=>c.forum?topics(c,t=>preview(c,t),destinations):preview(c),"choice");
+          row.append(portrait(c),create("b",chatName(c)),create("small",c.forum?"Группа с темами  ›":c.channel?"Канал":c.group?"Группа":c.saved?"Личные заметки":"Чат"));
+          return row;
+        });
+        if(!found.length)list.append(create("p","Ничего не найдено","empty"));
+      };
+      input.oninput();
+    }catch(e){if(id===dialogRun)warn(e)}
+  }
+  async function preview(c,t){
+    const id=dialog("Предпросмотр",()=>c.forum?topics(c,x=>preview(c,x),destinations):destinations());
+    const payload={source:m.source,mids:related.filter(item=>selected.has(item.mid)).flatMap(item=>(item.parts||[item]).map(x=>x.mid)),target:c.id,topic:t?.id||0};
+    pickerBody.append(create("p","Проверяем права и оригиналы…","empty"));
+    try{
+      const data=await api("/api/forward/preview",payload);
+      if(id!==dialogRun)return;
+      const target=create("div",null,"choice");
+      target.append(portrait(c),create("b",data.target+(data.topic?" → "+data.topic:"")),create("small","Отправитель · "+data.sender));
+      const list=create("div",null,"choices preview");
+      list.append(create("small","Из чата · "+data.source));
+      for(const item of data.items){
+        const box=create("article");
+        forwardLabel(box,item.forwarded);mountMedia(box,item,true);captions(box,item);list.append(box);
+      }
+      const send=button("Переслать · "+data.items.length,async()=>{
+        if(send.disabled)return;
+        send.disabled=true;ui("goBack").hidden=true;
+        send.textContent="Отправляем…";
+        let response;
+        try{
+          response=await api("/api/forward/confirm",{ticket:data.ticket});
+          for(let j=0;j<10&&response.states.some(s=>s==="pending"||s==="checking");j++){
+            await new Promise(r=>setTimeout(r,900));
+            response=await api("/api/forward/status",{ticket:data.ticket});
+          }
+        }catch(e){
+          if(id===dialogRun){
+            send.textContent="Отправка остановлена";
+            if(e.status===409)warn(e);
+            else ui("problem").textContent="Нет подтверждения. Перед повтором проверь чат адресата.";
+          }
+          return;
+        }
+        const n=response.states.filter(s=>s==="sent").length;
+        if(n===data.count){if(id===dialogRun)picker.close();toast("Переслано · "+n);return}
+        if(id===dialogRun){
+          send.textContent="Подтверждено "+n+" из "+data.count;
+          ui("problem").textContent=response.states.map((s,i)=>(i+1)+" — "+(s==="sent"?"отправлено":s==="failed"?"не отправлено":"проверь чат")).join(", ");
+        }
+      },"primary");
+      pickerBody.replaceChildren(target,list,send);
+    }catch(e){if(id===dialogRun){pickerBody.replaceChildren();warn(e)}}
+  }
+  return destinations();
+}
+
 boot().catch(error);
