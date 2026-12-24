@@ -7,6 +7,7 @@ import re
 import time
 from collections import Counter
 from http.client import HTTPConnection
+from pathlib import Path
 
 
 def vector(text):
@@ -50,6 +51,25 @@ def post(port, token, path, body):
         conn.close()
 
 
+def feedback(port, token, folder):
+    """Keep the working training set only on the private desktop."""
+    folder = Path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = folder / "examples.json"
+    cache = json.loads(db.read_text("utf8")) if db.exists() else {}
+    for _ in range(16):
+        reply = post(port, token, "/worker/examples", list(cache))
+        labels = reply["labels"]
+        cache = {k: v for k, v in cache.items() if k in labels}
+        cache.update(reply["texts"])
+        if len(cache) == len(labels) or not reply["texts"]:
+            break
+    new = db.with_suffix(".tmp")
+    new.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf8")
+    new.replace(db)
+    return [{"body": cache[k], "label": value} for k, value in labels.items() if k in cache]
+
+
 def run(interval, once):
     token = os.environ["NEWS_HUB_WORKER_TOKEN"]
     port = int(os.getenv("NEWS_HUB_LOCAL_PORT", "18879"))
@@ -58,10 +78,13 @@ def run(interval, once):
     while True:
         try:
             accepted = 0
+            private = os.getenv("NEWS_HUB_EXAMPLES")
+            examples = feedback(port, token, private) if private else []
             while True:
                 batch = post(port, token, "/worker/claim", {})
                 if not batch["items"]:
                     break
+                batch["examples"].extend(examples)
                 accepted += post(port, token, "/worker/results", list(predict(batch)))["accepted"]
             print(f"Completed batch cycle. Accepted: {accepted}", flush=True)
             delay = interval

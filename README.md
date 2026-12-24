@@ -1,8 +1,9 @@
 # News Hub
 
 Personal news reader with a self-hosted API and a private desktop scoring worker.
-Early development. This revision implements the queue and the deployment path.
-Telegram sign-in, the reader UI and neural inference are not connected yet.
+Early development. Includes a single-account Telegram reader, QR sign-in,
+an unread queue and a desktop lexical baseline. Neural inference and
+forwarding are not implemented yet. Use synthetic data for tests.
 
 ## Development
 
@@ -22,7 +23,7 @@ Run `python -m news_hub migrate /path/to/data/news.sqlite3` before
 `python -m news_hub serve`. The service listens on loopback only.
 Set NEWS_HUB_UI_TOKEN and NEWS_HUB_WORKER_TOKEN to distinct high entropy
 secrets of at least 32 characters through a protected environment file.
-Without credentials only the liveness endpoint is available.
+Without credentials only the static shell and service health are available.
 Use authenticated local SSH forwarding with verified host keys.
 No public web listener is needed. Never store runtime data in a checkout.
 
@@ -31,6 +32,20 @@ to the forwarded port and run `python -m news_hub worker --once` or
 `python -m news_hub worker --interval 21600` for periodic polling.
 The initial lexical baseline operates on channel text and current examples.
 Personal messages and session data must stay out of the queue.
+
+## Telegram reader
+
+Set NEWS_HUB_TELEGRAM_DIR to a private absolute path outside PULL_CD_DATA.
+The app needs TELEGRAM_API_ID, TELEGRAM_API_HASH, and NEWS_HUB_DB_KEY
+(32 independent random bytes encoded as Base64). Keep these outside Git and CI.
+Use one process per TDLib database. Provide a private bounded temporary
+filesystem for its files subdirectory. Disable core dumps. Use a separate,
+private desktop directory for NEWS_HUB_EXAMPLES. See deploy/README.md.
+
+A trusted local launcher authenticates with the UI bearer to POST /api/ticket.
+Open the loopback root with the single-use ticket in the fragment as
+`/#ticket=...`. Never put the bearer in a URL. Never share the QR image.
+Only the owner scans the code. Session grants expire on service restart.
 
 ## Delivery
 

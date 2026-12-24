@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>News Hub</title>
+<link rel="stylesheet" href="/reader.css">
+<script src="/reader.js" defer></script>
+</head>
+<body>
+<header><strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 27V5h6l13 15v7h-4L8 16v11zM15 5h6l3 4V5h6v22h-5V17z"/></svg>News Hub</strong>
+<nav hidden><button id="news">Новости</button><button id="tg" class="selected">Telegram</button></nav>
+<span id="connection" role="status"></span></header>
+<main id="auth">
+<section>
+<h1 id="headline">Подключение Telegram</h1>
+<div id="code" hidden><img alt="QR-код для входа в Telegram"></div>
+<ol id="steps" hidden><li>Открой Telegram на телефоне.</li><li>В настройках выбери <b>Устройства</b>.</li><li>Нажми <b>Подключить устройство</b> и наведи камеру на код.</li></ol>
+<form id="password" hidden><label for="secret">Облачный пароль Telegram</label><input id="secret" type="password" required autocomplete="current-password" maxlength="512"><button>Продолжить</button></form>
+<p id="state" role="status">Проверяем подключение…</p>
+<button id="retry" hidden>Повторить</button>
+</section>
+</main>
+<main id="workspace" hidden>
+<aside><div id="folders"></div><div id="list"><input type="search" id="search" placeholder="Поиск чатов" aria-label="Поиск чатов"><div id="chats"></div></div></aside>
+<section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="toggle" hidden></button></div>
+<div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
+</section>
+</main>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

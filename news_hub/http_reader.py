@@ -1,0 +1,227 @@
+"""Loopback reader, private one-time browser launch, and bounded media transfer."""
+
+import re
+import secrets
+import time
+from pathlib import Path
+
+from fastapi import HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+from .reader import media
+from .telegram import TelegramError
+
+WEB = Path(__file__).parent / "web"
+PUBLIC = {"/", "/reader.js", "/reader.css", "/healthz", "/session"}
+BLOCK = 1024 * 1024
+
+
+class Access:
+    def __init__(self):
+        self.tickets = {}
+        self.sessions = {}
+        self.media = {}
+
+    def issue(self, group, seconds):
+        now = time.monotonic()
+        for key in list(group):
+            if group[key] <= now:
+                del group[key]
+        if len(group) >= 32:
+            del group[next(iter(group))]
+        value = secrets.token_urlsafe(32)
+        group[value] = now + seconds
+        return value
+
+    def valid(self, key, media=False):
+        return (self.media if media else self.sessions).get(key, 0) > time.monotonic()
+
+
+def bounds(value, size):
+    if not value:
+        return 0, size - 1
+    match = re.fullmatch(r"bytes=(\d{0,16})-(\d{0,16})", value)
+    if match and any(match.groups()):
+        a, b = match.groups()
+        left = int(a) if a else max(0, size - int(b))
+        right = min(size - 1, int(b)) if a and b else size - 1
+        if left <= right:
+            return left, min(right, left + BLOCK - 1)
+    raise HTTPException(416, headers={"Content-Range": f"bytes */{size}"})
+
+
+async def value(request, field):
+    try:
+        payload = await request.json()
+        data = payload[field]
+        if isinstance(data, str) and 0 < len(data) <= 1024:
+            return data
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise HTTPException(400)
+
+
+def register(app, tg, access):
+    @app.get("/")
+    def index():
+        return FileResponse(WEB / "index.html")
+
+    @app.get("/reader.js")
+    def javascript():
+        return FileResponse(WEB / "reader.js", media_type="application/javascript")
+
+    @app.get("/reader.css")
+    def stylesheet():
+        return FileResponse(WEB / "reader.css")
+
+    @app.post("/api/ticket")
+    def ticket():
+        return {"ticket": access.issue(access.tickets, 60)}
+
+    @app.post("/session")
+    async def enter(request: Request):
+        code = await value(request, "ticket")
+        if access.tickets.pop(code, 0) <= time.monotonic():
+            raise HTTPException(401)
+        session = access.issue(access.sessions, 12 * 3600)
+        resp = JSONResponse({"session": session})
+        resp.set_cookie(
+            "nh_media",
+            access.issue(access.media, 12 * 3600),
+            httponly=True,
+            samesite="strict",
+            path="/media/",
+        )
+        return resp
+
+    @app.exception_handler(TelegramError)
+    async def failure(request, exc):
+        code = exc.code if exc.code in (400, 403, 404, 409, 429, 502, 503, 504, 507) else 502
+        return JSONResponse({"detail": "Telegram request unavailable"}, code)
+
+    @app.get("/api/auth")
+    async def auth():
+        return tg.status() if tg else {"state": "disabled"}
+
+    @app.post("/api/auth/qr")
+    async def login():
+        if not tg:
+            raise HTTPException(503)
+        await tg.login()
+        return tg.status()
+
+    @app.get("/api/auth/image")
+    async def image(generation: int):
+        if not tg or not tg.qr or tg.generation != generation:
+            raise HTTPException(409)
+        return Response(tg.qr, media_type="image/png")
+
+    @app.post("/api/auth/password")
+    async def password(request: Request):
+        if not tg:
+            raise HTTPException(503)
+        await tg.login(await value(request, "password"))
+        return tg.status()
+
+    def reader():
+        if not tg or tg.state != "ready":
+            raise HTTPException(409)
+        return tg.reader_state
+
+    @app.get("/api/chats")
+    async def directory(folder: str = "main"):
+        return reader().directory(folder)
+
+    @app.post("/api/open/{cid}")
+    async def switch(cid: int):
+        await reader().switch(cid)
+        return {"ok": True}
+
+    @app.get("/api/history/{cid}")
+    async def history(cid: int, anchor: int = 0, direction: str = "first"):
+        return await reader().history(cid, anchor, direction)
+
+    @app.post("/api/visible/{cid}/{mid}")
+    async def visible(cid: int, mid: int):
+        r = reader()
+        if r.opened != cid:
+            raise HTTPException(409)
+        await r.call(
+            "viewMessages",
+            chat_id=cid,
+            message_ids=[mid],
+            source={"@type": "messageSourceChatHistory"},
+            force_read=False,
+        )
+        return {"ok": True}
+
+    @app.get("/api/sponsors/{cid}")
+    async def sponsored(cid: int):
+        r = reader()
+        if r.opened != cid or not r.chats[cid]["channel"]:
+            raise HTTPException(409)
+        ads = await r.call("getChatSponsoredMessages", chat_id=cid)
+        return {
+            "ads": [
+                {
+                    "mid": str(a["message_id"]),
+                    "title": a["title"],
+                    "text": a["content"]["text"]["text"],
+                    "info": a.get("additional_info"),
+                    "url": a["sponsor"]["url"],
+                    "button": a["button_text"],
+                    "sponsor": a["sponsor"].get("info"),
+                    "recommended": a["is_recommended"],
+                }
+                for a in ads["messages"]
+                if a["content"]["@type"] == "messageText"
+            ],
+            "between": ads["messages_between"],
+        }
+
+    @app.post("/api/sponsor/{cid}/{mid}")
+    async def click(cid: int, mid: int):
+        r = reader()
+        if r.opened != cid:
+            raise HTTPException(409)
+        await r.call(
+            "clickChatSponsoredMessage",
+            chat_id=cid,
+            message_id=mid,
+            is_media_click=False,
+            from_fullscreen=False,
+        )
+        return {"ok": True}
+
+    @app.post("/worker/examples")
+    async def examples(known: list[str]):
+        if len(known) > 256:
+            raise HTTPException(400)
+        return await reader().examples(set(known))
+
+    @app.get("/media/{cid}/{mid}")
+    async def attachment(request: Request, cid: int, mid: int):
+        r = reader()
+        if r.opened != cid and cid not in r.active:
+            raise HTTPException(403)
+        m = await r.message(cid, mid)
+        target = media(m)
+        if not target:
+            raise HTTPException(404)
+        f, mime, _, _ = target
+        size = f.get("size") or f.get("expected_size")
+        if not size:
+            raise HTTPException(409)
+        raw = request.headers.get("range")
+        left, right = bounds(raw, size)
+        if not raw and size > BLOCK:
+            if mime == "image/jpeg" and size <= 8 * BLOCK:
+                pass
+            else:
+                right = BLOCK - 1
+        partial = bool(raw) or right != size - 1
+        chunk = await r.chunk(f["id"], left, right - left + 1)
+        headers = {"Accept-Ranges": "bytes", "Cross-Origin-Resource-Policy": "same-origin"}
+        if partial:
+            headers["Content-Range"] = f"bytes {left}-{right}/{size}"
+        return Response(chunk, 206 if partial else 200, headers, media_type=mime)

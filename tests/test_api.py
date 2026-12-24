@@ -58,6 +58,15 @@ class ApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_browser_grant(self):
+        self.request("/api/ticket", self.worker, 401, {})
+        grant = self.request("/api/ticket", self.ui, payload={})
+        session = self.request("/session", payload=grant)["session"]
+        self.request("/session", expected=401, payload=grant)
+        self.request("/api/ticket", session, 401, {})
+        self.request("/worker/claim", session, 401, {})
+        self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
+
     def test_roles_and_feed(self):
         self.assertEqual(self.request("/healthz")["revision"], "test")
         self.request("/api/status", expected=401)

@@ -1,11 +1,18 @@
 """Single-account storage. Only channel originals enter this boundary."""
 
+import os
 import secrets
+import shutil
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scans(source TEXT PRIMARY KEY REFERENCES sources(id),
+ cursor INTEGER NOT NULL DEFAULT 0, high INTEGER NOT NULL DEFAULT 0,
+ synced INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sources(
  id TEXT PRIMARY KEY, active INTEGER NOT NULL DEFAULT 0, read_until INTEGER,
  excluded INTEGER NOT NULL DEFAULT 0);
@@ -28,6 +35,45 @@ PRAGMA user_version=1;
 LABELS = {"like", "dislike", "topic", "repeat", "style"}
 
 
+def bind_owner(db, account):
+    db.execute("INSERT OR IGNORE INTO owner VALUES(1,?)", (account,))
+    return db.execute("SELECT account FROM owner").fetchone()[0] == account
+
+
+def compact(db, source):
+    """Keep scores/IDs where needed, never archive read material in a linked account."""
+    if not db.execute("SELECT 1 FROM owner").fetchone():
+        return
+    db.execute(
+        """DELETE FROM posts WHERE source=? AND mid<=
+        (SELECT read_until FROM sources WHERE id=?)
+        AND NOT EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)""",
+        (source, source),
+    )
+    db.execute(
+        """UPDATE posts SET body='' WHERE source=? AND body!='' AND
+        (seen OR EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid))""",
+        (source,),
+    )
+
+
+def limit_bytes():
+    return int(os.getenv("NEWS_HUB_DB_MIB", "512")) * 1024**2
+
+
+def room(db, path):
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    used = (
+        db.execute("PRAGMA page_count").fetchone()[0]
+        - db.execute("PRAGMA freelist_count").fetchone()[0]
+    )
+    free = shutil.disk_usage(Path(path).parent).free
+    return (
+        used * size < limit_bytes() * 0.9
+        and free > int(os.getenv("NEWS_HUB_RESERVE_GIB", "10")) * 1024**3
+    )
+
+
 def migrate(path):
     with closing(sqlite3.connect(path)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
@@ -40,16 +86,20 @@ def transaction(path):
     with closing(sqlite3.connect(path, timeout=8)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count={limit_bytes() // page}")
+        db.execute("PRAGMA journal_size_limit=8388608")
         db.execute("BEGIN IMMEDIATE")
         yield db
 
 
-def _enqueue(db, source):
+def _enqueue(db, source, mid=None):
     db.execute(
         """INSERT OR IGNORE INTO jobs(source,mid)
         SELECT p.source,p.mid FROM posts p JOIN sources s ON s.id=p.source
-        WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until""",
-        (source,),
+        WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until"""
+        + (" AND p.mid=?" if mid is not None else ""),
+        (source, mid) if mid is not None else (source,),
     )
 
 
@@ -69,21 +119,28 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
         if db.execute("SELECT 1 FROM ratings WHERE source=? AND mid=?", (source, mid)).fetchone():
             _refresh(db)
-        _enqueue(db, source)
+        _enqueue(db, source, mid)
 
 
 def read_to(db, source, boundary):
+    previous = db.execute("SELECT read_until FROM sources WHERE id=?", (source,)).fetchone()
+    if previous and previous[0] is not None and previous[0] >= boundary:
+        return
     db.execute(
         """INSERT INTO sources(id,read_until) VALUES(?,?)
         ON CONFLICT(id) DO UPDATE SET read_until=max(coalesce(read_until,0),excluded.read_until)""",
         (source, boundary),
     )
     db.execute("DELETE FROM jobs WHERE source=? AND mid<=?", (source, boundary))
-    _enqueue(db, source)
+    compact(db, source)
+    if not previous or previous[0] is None:
+        _enqueue(db, source)
 
 
 def mark(db, source, mid):
-    if not db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid)).rowcount:
+    if not db.execute(
+        "UPDATE posts SET seen=1,body='' WHERE source=? AND mid=?", (source, mid)
+    ).rowcount:
         raise KeyError("unknown original")
     db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
 
@@ -105,7 +162,9 @@ def rate(db, source, mid, label):
     state = db.execute("SELECT excluded FROM sources WHERE id=?", (source,)).fetchone()
     if state and state["excluded"]:
         raise ValueError("explicitly excluded channel")
-    mark(db, source, mid)
+    if not db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid)).rowcount:
+        raise KeyError("unknown original")
+    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
     if db.execute(
         """SELECT 1 FROM ratings JOIN posts USING(source,mid,revision)
                    WHERE source=? AND mid=? AND label=?""",
@@ -118,6 +177,7 @@ def rate(db, source, mid, label):
         (label, source, mid),
     )
     db.execute("UPDATE sources SET active=1 WHERE id=?", (source,))
+    compact(db, source)
     _refresh(db)
     _enqueue(db, source)
 
@@ -125,6 +185,12 @@ def rate(db, source, mid, label):
 def exclude(db, source):
     db.execute("UPDATE sources SET active=0,excluded=1 WHERE id=?", (source,))
     db.execute("DELETE FROM jobs WHERE source=?", (source,))
+    db.execute("DELETE FROM scans WHERE source=?", (source,))
+    db.execute(
+        """DELETE FROM posts WHERE source=? AND EXISTS(SELECT 1 FROM owner) AND NOT EXISTS(
+         SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)""",
+        (source,),
+    )
 
 
 def resume(db, source):
@@ -132,7 +198,7 @@ def resume(db, source):
     _enqueue(db, source)
 
 
-def claim(db, limit=64):
+def claim(db, limit=64, verified=None):
     now = int(time.time())
     db.execute("INSERT OR REPLACE INTO worker_state VALUES(1,?)", (now,))
     rows = db.execute(
@@ -140,8 +206,9 @@ def claim(db, limit=64):
         JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
         WHERE j.pending AND (j.lease IS NULL OR j.expires<=?)
           AND s.active AND NOT p.seen AND p.mid>s.read_until
+          AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))
         ORDER BY p.published,p.source,p.mid LIMIT ?""",
-        (now, limit),
+        (now, verified, verified, limit),
     ).fetchall()
     items = []
     for row in rows:
@@ -157,7 +224,7 @@ def claim(db, limit=64):
             dict(r)
             for r in db.execute("""SELECT p.body,r.label FROM ratings r
            JOIN posts p USING(source,mid,revision)
-           WHERE r.label IN ('like','dislike','topic') ORDER BY r.rowid DESC LIMIT 256""")
+           WHERE p.body!='' AND r.label IN ('like','dislike','topic') ORDER BY r.rowid DESC LIMIT 256""")
         ]
     return {"items": items, "examples": examples}
 
@@ -165,10 +232,12 @@ def claim(db, limit=64):
 def finish(db, lease, score, model):
     changed = db.execute(
         """UPDATE jobs SET score=?,model=?,pending=0,lease=NULL,expires=NULL
-        WHERE lease=? AND pending AND expires>?""",
+        WHERE lease=? AND pending AND expires>? RETURNING source,mid""",
         (score, model, lease, int(time.time())),
-    )
-    return bool(changed.rowcount)
+    ).fetchone()
+    if changed and score < 0.5 and db.execute("SELECT 1 FROM owner").fetchone():
+        db.execute("DELETE FROM posts WHERE source=? AND mid=?", tuple(changed))
+    return changed is not None
 
 
 def feed(db):

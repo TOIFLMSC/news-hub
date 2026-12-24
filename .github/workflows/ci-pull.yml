@@ -38,6 +38,8 @@ jobs:
         run: |
           cp requirements.lock dist/release/
           find news_hub -type f -name '*.py' -exec cp --parents -t dist/release/ {} +
+          cp --parents -t dist/release/ news_hub/web/{index.html,reader.js,reader.css}
+          node --check news_hub/web/reader.js
           python3.12 deploy/pull-cd/bundle.py dist/release "$GITHUB_SHA"
           export CHECK_DIR="$(mktemp -d)"
           umask 0007

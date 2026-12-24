@@ -1,7 +1,8 @@
 import hmac
+import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,6 +11,9 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import store
+from .http_reader import PUBLIC, Access, register
+from .reader import Reader, present
+from .telegram import Telegram, TelegramError, parameters
 
 
 class Result(BaseModel):
@@ -24,30 +28,68 @@ class Decision(BaseModel):
     label: Literal["like", "dislike", "topic", "repeat", "style", "remove", "seen"]
 
 
-def create_app(path, revision):
+def create_app(path, revision, telegram=None):
     with closing(sqlite3.connect(path)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] != 1:
             raise RuntimeError("migrate first")
         db.execute("PRAGMA journal_mode=WAL")
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    tg = telegram
+    if tg is None and os.getenv("NEWS_HUB_TELEGRAM_DIR"):
+        tg = Telegram(path, parameters())
+    if tg:
+        tg.reader_state = Reader(tg)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if tg:
+            await tg.start()
+        try:
+            yield
+        finally:
+            if tg:
+                await tg.close()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    access = Access()
+    register(app, tg, access)
     tokens = {k: os.getenv(f"NEWS_HUB_{k}_TOKEN", "") for k in ("UI", "WORKER")}
     if tokens["UI"] and tokens["UI"] == tokens["WORKER"]:
         raise RuntimeError("separate credentials required")
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next):
-        if request.url.path != "/healthz":
-            role = "WORKER" if request.url.path.startswith("/worker/") else "UI"
+        route = request.url.path
+        if request.headers.get("origin") not in (None, str(request.base_url).rstrip("/")):
+            return JSONResponse({"detail": "invalid origin"}, status_code=403)
+        if route not in PUBLIC:
+            role = "WORKER" if route.startswith("/worker/") else "UI"
             token = tokens[role]
             auth = request.headers.get("authorization", "")
-            if len(token) < 32 or not hmac.compare_digest(
+            master = len(token) >= 32 and hmac.compare_digest(
                 auth.encode(), ("Bearer " + token).encode()
+            )
+            session = auth[7:] if auth.startswith("Bearer ") else ""
+            if route.startswith("/media/"):
+                session = request.cookies.get("nh_media", "")
+            if not master and (
+                role == "WORKER"
+                or route == "/api/ticket"
+                or not access.valid(session, route.startswith("/media/"))
             ):
                 return JSONResponse({"detail": "unauthorized"}, status_code=401)
-            if request.headers.get("origin") not in (None, str(request.base_url).rstrip("/")):
-                return JSONResponse({"detail": "invalid origin"}, status_code=403)
+            if (
+                tg
+                and tg.state != "ready"
+                and not (route.startswith("/api/auth") or route in ("/api/ticket", "/api/status"))
+            ):
+                return JSONResponse({"detail": "not linked"}, 409)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -64,13 +106,46 @@ def create_app(path, revision):
             return store.status(db)
 
     @app.get("/api/feed")
-    def feed():
+    async def feed():
         with store.transaction(path) as db:
-            return store.feed(db)
+            rows = store.feed(db)
+        if not tg:
+            return rows
+        out = []
+        for row in rows:
+            cid = int(row["source"])
+            if cid not in tg.reader_state.checked:
+                continue
+            try:
+                msg = await tg.reader_state.message(cid, int(row["mid"]))
+            except TelegramError as exc:
+                if exc.code not in (403, 404):
+                    raise
+                with store.transaction(path) as db:
+                    db.execute(
+                        "DELETE FROM posts WHERE source=? AND mid=? AND seen=0",
+                        (str(cid), row["mid"]),
+                    )
+                continue
+            chat = tg.reader_state.chats.get(cid)
+            if not chat or chat.get("protected") or cid not in tg.reader_state.active:
+                continue
+            with store.transaction(path) as db:
+                if db.execute(
+                    "SELECT 1 FROM jobs WHERE source=? AND mid=? AND score>=0.5",
+                    (str(cid), row["mid"]),
+                ).fetchone():
+                    out.append(dict(present(msg), name=chat["name"]))
+            if len(out) >= 24:
+                break
+        return out
 
     @app.post("/api/decision")
-    def decide(item: Decision):
+    async def decide(item: Decision):
         try:
+            if tg and item.label not in ("remove", "seen"):
+                await tg.reader_state.decide(int(item.source), item.mid, item.label)
+                return status()
             with store.transaction(path) as db:
                 if item.label == "seen":
                     store.mark(db, item.source, item.mid)
@@ -85,21 +160,34 @@ def create_app(path, revision):
             raise HTTPException(409, "resume channel before rating") from None
 
     @app.post("/api/resume")
-    def resume(source: str):
+    async def resume(source: str):
         with store.transaction(path) as db:
             store.resume(db, source)
+            if (
+                tg
+                and db.execute("SELECT 1 FROM sources WHERE active AND id=?", (source,)).fetchone()
+            ):
+                tg.reader_state.active.add(int(source))
+                tg.reader_state.due[int(source)] = 0
             return store.status(db)
 
     @app.post("/api/exclude")
-    def exclude(source: str):
+    async def exclude(source: str):
         with store.transaction(path) as db:
+            if tg:
+                tg.reader_state.active.discard(int(source))
+                tg.reader_state.checked.discard(int(source))
+                tg.reader_state.due.pop(int(source), None)
             store.exclude(db, source)
             return store.status(db)
 
     @app.post("/worker/claim")
-    def claim():
+    async def claim():
+        checked = json.dumps([str(c) for c in tg.reader_state.checked]) if tg else None
+        if tg and tg.reader_state.active and not tg.reader_state.checked:
+            raise HTTPException(503)
         with store.transaction(path) as db:
-            return store.claim(db)
+            return store.claim(db, verified=checked)
 
     @app.post("/worker/results")
     def complete(items: list[Result]):

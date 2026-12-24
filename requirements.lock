@@ -20,8 +20,10 @@ pydantic==2.14.4
     # via fastapi
 pydantic-core==2.50.5
     # via pydantic
+segno==1.6.6
 starlette==1.11.2
     # via fastapi
+tdjson==1.8.72
 typing-extensions==4.16.0
     # via
     #   anyio
