@@ -258,10 +258,16 @@ header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe
 .tile.note video{width:100%;height:100%;position:absolute;inset:0;border-radius:50%;object-fit:cover;cursor:pointer}
 #posts .tile.note .noteSound,.tile.note .noteSound{position:absolute;top:7px;left:calc(50% - 18px);width:36px;height:36px;padding:8px;background:#07142196;color:white;border-radius:50%}
 .noteDuration{position:absolute;left:0;bottom:0;background:#071421b3;padding:1px 8px;color:#fff;border-radius:8px;font-size:14px;font-variant-numeric:tabular-nums;pointer-events:none}
-.bubble:has(.tile.note){width:min(82%,320px,53dvh);background:none}
+.bubble:has(.tile.note){width:min(82%,320px,53dvh)}
+#scroll #posts article:has(.tile.note){background:none;border:0;box-shadow:none}
+#posts article:has(.tile.note)>.by{
+  width:fit-content;max-width:100%;margin:0 0 5px;padding:1px 8px 1px 12px;
+  border-radius:20px;background:var(--panel);background:color-mix(in srgb,var(--panel) 92%,transparent)
+}
+#posts article.outgoing:has(.tile.note)>.by{margin-left:auto}
+#posts article:has(.tile.note)>.by time{padding-left:7px}
 .bubble .attachments:has(.tile.note){overflow:visible;margin:0}
 .bubble:has(.note) .reactions{padding:6px 0 0}
-.bubble:has(.note) .by{padding-left:2px}
 article:not(.bubble) .note,.preview .note{margin:6px auto}
 .bubble:has(.tile.gif){width:min(82%,420px)}
 .tile.gif video{cursor:pointer}
@@ -334,7 +340,6 @@ aside:has(.drilled){width:348px}
 [data-theme=mist] :is(.quote,.linkCard){background:#122c473d}
 [data-theme=mist] article a{color:#a5dfff}
 [data-theme=mist] #scroll[data-paper=default]{background:linear-gradient(155deg,#293f53,#1d3042)}
-[data-theme=mist] .bubble:has(.tile.note){background:#263b4d}
 body{color:var(--text)}
 #appearance{padding:8px;display:grid;place-items:center;color:var(--sub)}
 #appearance svg,.menuItem svg{width:21px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
@@ -361,8 +366,6 @@ body{color:var(--text)}
 :root:is([data-theme=day],[data-theme=glass]) #threads button:hover:not(.selected){background:var(--hover)}
 :root:is([data-theme=day],[data-theme=glass]) #threads .selected :is(small,time){color:var(--sub)}
 :root:is([data-theme=day],[data-theme=glass]) #posts .tile button:not(.expand,.noteSound){color:#bde3ff}
-:root:is([data-theme=day],[data-theme=glass]) .bubble:has(.note){background:#fff}
-:root:is([data-theme=day],[data-theme=glass]) .bubble:has(.note) .by{padding-left:10px}
 #scroll,[data-paper]{background-position:center;background-size:cover}
 [data-paper=plain]{background-color:var(--bg)}
 [data-paper=coast]{background-image:linear-gradient(138deg,#cfe5f5,#a9d9dc 52%,#e5f0d3)}

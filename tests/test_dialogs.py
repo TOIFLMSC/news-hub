@@ -222,7 +222,25 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             return [p for p in [msg(1), *messages] if p["id"] < start]
 
         r.page = page
+
+        async def properties(method, **kwargs):
+            mid = kwargs["message_id"]
+            if method == "getMessageProperties":
+                return {"can_be_saved": mid != 3, "can_get_link": mid == 2}
+            if method == "getMessageLink":
+                self.assertTrue(kwargs["for_album"])
+                return {"link": "https://t.me/example/2"}
+            self.assertEqual(method, "getMessageAvailableReactions")
+            return {"top_reactions": [{"type": {"@type": "reactionTypeEmoji", "emoji": "👍"}}]}
+
+        r.call = properties
         first, bundle = (await r.history(101, 0, "first"))["messages"]
+        self.assertTrue(first["menu"]["copy"])
+        self.assertFalse(bundle["menu"]["copy"])
+        self.assertEqual(bundle["menu"]["ids"], ["2", "3", "4"])
+        self.assertEqual(bundle["menu"]["stamp"], bundle["menuStamp"])
+        self.assertEqual(bundle["menu"]["link"], "https://t.me/example/2")
+        self.assertEqual(bundle["quick"], ["👍"])
         self.assertEqual(first["mid"], "1")
         self.assertEqual(bundle["album"], aid)
         self.assertEqual([p["mid"] for p in bundle["parts"]], ["2", "3", "4"])
@@ -238,6 +256,38 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.bundle([hidden])["forwarded"], {"person": True, "name": "Author"})
         self.assertTrue(r.bundle([hidden])["out"])
 
+    async def test_slow_menu_does_not_block_history(self):
+        self.r.page = AsyncMock(return_value=[msg(8), msg(9)])
+
+        async def slow(method, **kwargs):
+            if method == "getMessageProperties" and kwargs["message_id"] == 8:
+                return {"can_be_pinned": True}
+            await asyncio.sleep(10)
+            self.fail("late metadata")
+
+        self.r.call = slow
+        data = await asyncio.wait_for(self.r.history(101, 0, "first"), 1)
+        ready, pending = data["messages"]
+        self.assertTrue(ready["menu"]["pin"])
+        self.assertNotIn("menu", pending)
+        self.assertNotIn("quick", ready)
+
+    async def test_slow_properties_leave_quick_reactions_available(self):
+        self.r.page = AsyncMock(return_value=[msg(i) for i in range(1, 11)])
+
+        async def slow(method, **kwargs):
+            if method == "getMessageAvailableReactions":
+                return {"top_reactions": [{"type": {"@type": "reactionTypeEmoji", "emoji": "👍"}}]}
+            await asyncio.sleep(10)
+            self.fail("late properties")
+
+        self.r.call = slow
+        data = await asyncio.wait_for(self.r.history(101, 0, "first"), 1)
+        self.assertEqual(len(data["messages"]), 10)
+        for item in data["messages"]:
+            self.assertEqual(item["quick"], ["👍"])
+            self.assertNotIn("menu", item)
+
     async def test_slow_optional_history_does_not_block_available_text(self):
         async def page(cid, start, offset):
             if not start:
@@ -246,6 +296,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             self.fail("optional fill must be bounded")
 
         self.r.page = page
+        self.r.call.return_value = {}
         with patch("news_hub.reader.FIRST_FILL_SECONDS", 0.01):
             data = await asyncio.wait_for(self.r.history(101, 0, "first"), 1)
         self.assertEqual([x["mid"] for x in data["messages"]], ["8"])
@@ -306,6 +357,9 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         async def call(op, **args):
             if op == "getForumTopic":
                 return topic
+            if op in ("getMessageProperties", "getMessageAvailableReactions"):
+                self.assertEqual(args["message_id"], 4)
+                return {}
             self.assertEqual(op, "getForumTopicHistory")
             self.assertEqual(args["forum_topic_id"], 4)
             return {"messages": [dict(msg(i), topic_id={"forum_topic_id": i}) for i in [4, 6]]}
@@ -316,6 +370,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         out = await self.r.history(101, 0, "first", 4)
         self.assertEqual(out["boundary"], "9")
         self.assertEqual([m["mid"] for m in out["messages"]], ["4"])
+        self.assertEqual(out["messages"][0]["menu"]["ids"], ["4"])
 
     def test_edit_invalidates_album_lease(self):
         self.r.active.add(101)

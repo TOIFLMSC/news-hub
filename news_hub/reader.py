@@ -640,6 +640,7 @@ class Reader:
             result.update(
                 interactions.summary(target, self.dialogs), interactionId=str(target["id"])
             )
+            result["pinned"] = bool(parts[0].get("is_pinned"))
             result["parts"] = [present(x) for x in parts]
             result["body"] = combined(parts)
             result["rateable"] = all(eligible(x) for x in parts)
@@ -714,6 +715,11 @@ class Reader:
             )
             blocked = db.execute("SELECT excluded FROM sources WHERE id=?", (str(cid),)).fetchone()
         index = {(x["chat_id"], x["id"]): x for x in msgs}
+        messages = [
+            dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"])) for parts in groups
+        ]
+        if direction != "inspect":
+            await self.interactions.prepare(groups, messages, topic, revision)
         return {
             "revision": revision,
             "replyMarkup": c.get("replyMarkup"),
@@ -721,10 +727,7 @@ class Reader:
             and c["unread"] > 0
             and not c["boundary"]
             and len(msgs) < c["unread"],
-            "messages": [
-                dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"]))
-                for parts in groups
-            ],
+            "messages": messages,
             "excluded": bool(blocked and blocked[0]),
             "boundary": str(c["boundary"] or 0),
         }

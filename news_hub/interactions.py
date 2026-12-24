@@ -11,6 +11,8 @@ from .dialogs import forum_id
 from .forward import fingerprint
 from .telegram import TelegramError
 
+MENU_BUDGET = 0.12
+
 
 class Reaction(BaseModel):
     key: str = Field(min_length=1, max_length=128)
@@ -176,6 +178,13 @@ class Interactions:
         before = self.revision
         msg = await self.current(cid, mid)
         parts = await self.r.parts(msg) if int(msg.get("media_album_id") or 0) else [msg]
+        rights = await self.describe(msg, parts, topic, before, with_link)
+        if known and known != rights["stamp"]:
+            return {"changed": self.r.bundle(parts)}
+        return rights
+
+    async def describe(self, msg, parts, topic, before, with_link=True):
+        cid, mid = msg["chat_id"], msg["id"]
         actual_topic = forum_id(msg) or 0
         if not 1 <= len(parts) <= 10 or any(
             m["chat_id"] != cid or (forum_id(m) or 0) != actual_topic for m in parts
@@ -214,8 +223,6 @@ class Interactions:
             return all(x.get(field, False) for x in props)
 
         stamp = message_stamp(parts)
-        if known and known != stamp:
-            return {"changed": self.r.bundle(parts)}
         return {
             "ids": list(map(str, ids)),
             "stamp": stamp,
@@ -230,6 +237,40 @@ class Interactions:
             "self": not chat.get("supergroup") and all_can("can_be_deleted_only_for_self"),
             "everyone": all_can("can_be_deleted_for_all_users"),
         }
+
+    async def prepare(self, groups, messages, topic, before):
+        """Use the page we already have. Never repeat history or wait on slow metadata."""
+        # An unavailable reaction list must not starve local property checks or vice versa.
+        properties = asyncio.Semaphore(6)
+        choices = asyncio.Semaphore(4)
+
+        async def load(parts, item, reactions):
+            cid = parts[0]["chat_id"]
+            async with choices if reactions else properties:
+                if (cid, topic) != (self.r.opened, self.r.topic):
+                    return
+                try:
+                    if reactions:
+                        mid = int(item.get("interactionId", item["mid"]))
+                        item["quick"] = list(await self.choices(cid, mid))[:6]
+                    else:
+                        item["menu"] = await self.describe(parts[0], parts, topic, before)
+                except (TelegramError, HTTPException):
+                    # The client retries missing metadata only near the viewport.
+                    pass
+
+        try:
+            async with asyncio.timeout(MENU_BUDGET):
+                await asyncio.gather(
+                    *(
+                        load(parts, item, reactions)
+                        for reactions in (False, True)
+                        for parts, item in zip(groups, messages, strict=True)
+                        if item.get("interactive")
+                    )
+                )
+        except TimeoutError:
+            pass
 
     async def apply(self, cid, mid, command):
         token = (cid, mid)
@@ -396,6 +437,7 @@ def register(app, reader):
         s = reader().interactions
         s.scope(cid)
         return {
+            "protected": s.r.chats[cid].get("protected", False),
             "replyMarkup": s.r.chats[cid].get("replyMarkup"),
             "revision": s.revision,
             "ids": [
@@ -406,8 +448,14 @@ def register(app, reader):
     @app.get("/api/updated/{cid}/{mid}")
     async def updated(cid: int, mid: int):
         s = reader().interactions
+        before = s.revision
         m = await s.current(cid, mid)
-        return s.r.bundle([m])
+        parts = await s.r.parts(m) if int(m.get("media_album_id") or 0) else [m]
+        s.scope(cid)
+        item = s.r.bundle(parts)
+        if cid == s.r.opened:
+            await s.prepare([parts], [item], s.r.topic, before)
+        return item
 
     @app.get("/api/emoji")
     async def emoji():

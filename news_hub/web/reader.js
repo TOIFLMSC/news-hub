@@ -838,6 +838,7 @@ function portrait(c){
   return el;
 }
 function clearPhotos(parent){
+  for(const node of parent.querySelectorAll(".messageMenu")){menuLoader.unobserve(node);menuQueue.delete(node)}
   for(const node of parent.querySelectorAll(".quote")){replyLoader.unobserve(node);replyQueue.delete(node)}
   for(const img of parent.querySelectorAll("[data-photo]")){photoLoader.unobserve(img);iconQueue.delete(img)}
 }
@@ -1423,16 +1424,20 @@ async function pickReaction(el,m){
 }
 async function updateArticle(el,m){
   if(!el.isConnected)return;
-  const fresh=await api("/api/updated/"+ref(m));
-  if(!el.isConnected||el.reacting||fresh.mid!==(m.interactionId||m.mid)||fresh.source!==m.source)return;
-  updatePin(el,m,fresh.pinned);
-  if(!m.parts&&(m.menuStamp!==fresh.menuStamp||(m.kind==="messageText"&&
+  const fresh=await api("/api/updated/"+m.source+"/"+(m.first||m.mid));
+  if(!el.isConnected||el.reacting||fresh.source!==m.source||
+     (m.parts?fresh.album!==m.album:fresh.mid!==m.mid))return;
+  if(m.menuStamp!==fresh.menuStamp||m.interactionId!==fresh.interactionId||(m.kind==="messageText"&&
      (m.body!==fresh.body||JSON.stringify(m.entities)!==JSON.stringify(fresh.entities)||
      JSON.stringify(m.link)!==JSON.stringify(fresh.link)))||
-     m.keyboard?.revision!==fresh.keyboard?.revision)){
-    const node=article({...m,...fresh,link:fresh.link});
+     m.keyboard?.revision!==fresh.keyboard?.revision){
+    const node=article({...fresh,label:m.label});
     clearPhotos(el);el.replaceWith(node);preload();return;
   }
+  m.menu=fresh.menu;m.quick=fresh.quick;
+  updatePin(el,m,fresh.menu?.pinned??fresh.pinned);
+  const trigger=el.querySelector(".messageMenu");
+  if(trigger&&(!menuRights(m)||!m.quick))menuLoader.observe(trigger);
   m.reactions=fresh.reactions;renderInteractions(el,m);
 }
 setInterval(async()=>{
@@ -1441,10 +1446,17 @@ setInterval(async()=>{
   try{
     const data=await api("/api/changes/"+chat.id+"?after="+revision);
     if(id!==epoch||!data.ids)return;
+    if(data.protected!=null&&!!chat.protected!==data.protected){
+      chat.protected=data.protected;
+      for(const trigger of posts.querySelectorAll(".messageMenu")){
+        trigger.closest("article").message.menu=null;
+        menuLoader.observe(trigger);
+      }
+    }
     setKeyboard(data.replyMarkup);
     const ids=new Set(data.ids);
     const affected=[...posts.querySelectorAll("article[data-mid]")].filter(el=>{
-      const m=el.message;return m?.interactive&&ids.has(m.interactionId||m.mid);
+      const m=el.message;return m?.interactive&&(m.parts||[m]).some(p=>ids.has(p.mid));
     });
     for(let i=0;i<affected.length&&id===epoch;i+=4){
       await Promise.all(affected.slice(i,i+4).map(el=>updateArticle(el,el.message).catch(()=>{})));
@@ -1699,6 +1711,7 @@ const menuIcons={
 function updatePin(el,m,pinned){
   if(pinned==null)return;
   m.pinned=pinned;
+  if(m.menu)m.menu.pinned=pinned;
   const by=el.querySelector(".by");
   if(!pinned)by.querySelector(".pinMark")?.remove();
   else if(!by.querySelector(".pinMark")){
@@ -1708,13 +1721,62 @@ function updatePin(el,m,pinned){
     by.insertBefore(mark,by.querySelector("time"));
   }
 }
+function menuRights(m){
+  if(m.menuStamp&&m.menu?.stamp===m.menuStamp&&
+     m.menu.ids?.join()===(m.parts||[m]).map(p=>p.mid).join())return m.menu;
+}
+async function refreshRights(el){
+  const m=el.message,id=epoch,tid=topic?.id||0;
+  const data=await api("/api/menu/"+m.source+"/"+(m.first||m.mid)+"?topic="+tid+"&known="+m.menuStamp);
+  if(!el.isConnected||id!==epoch||chat?.id!==m.source||(topic?.id||0)!==tid)return;
+  if(data.changed){
+    clearPhotos(el);el.replaceWith(article({...data.changed,label:m.label}));preload();return;
+  }
+  m.menu=data;
+  if(menuRights(m))updatePin(el,m,data.pinned);
+  return menuRights(m);
+}
+// Only a partial page (timeout, album merge or failed TDLib lookup) needs a retry.
+// Keep it outside openMenu so an open menu never shifts under the pointer.
+function loadMenu(el){
+  if(el.loadingMenu)return el.loadingMenu;
+  const m=el.message,id=epoch,tid=topic?.id||0;
+  const current=()=>el.isConnected&&id===epoch&&!news&&chat?.id===m.source&&(topic?.id||0)===tid;
+  if(!current())return;
+  const jobs=[];
+  if(!menuRights(m))jobs.push(refreshRights(el));
+  if(!m.quick)jobs.push(api("/api/reactions/"+ref(m)).then(data=>{
+    if(current())m.quick=data.options?.slice(0,6);
+  }));
+  el.loadingMenu=Promise.allSettled(jobs).finally(()=>{delete el.loadingMenu});
+  return el.loadingMenu;
+}
+const menuQueue=new Set();
+let menuRequests=0;
+function drainMenus(){
+  while(menuRequests<2&&menuQueue.size){
+    const trigger=menuQueue.values().next().value;
+    menuQueue.delete(trigger);
+    if(!trigger.isConnected)continue;
+    menuLoader.unobserve(trigger);
+    menuRequests++;
+    Promise.resolve(loadMenu(trigger.closest("article"))).finally(()=>{menuRequests--;drainMenus()});
+  }
+}
+const menuLoader=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries){
+    if(isIntersecting)menuQueue.add(target);else menuQueue.delete(target);
+  }
+  drainMenus();
+},{root:sc,rootMargin:"300px"});
 function messageControls(el,by,m){
-  updatePin(el,m,m.pinned);
+  updatePin(el,m,menuRights(m)?.pinned??m.pinned);
   const trigger=button("",()=>openMenu(el,m,trigger),"messageMenu");
   trigger.setAttribute("aria-haspopup","menu");
   trigger.title="Действия с сообщением";trigger.setAttribute("aria-label",trigger.title);
   trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
   by.append(trigger);
+  if(!menuRights(m)||!m.quick)menuLoader.observe(trigger);
   el.oncontextmenu=e=>{
     if(e.shiftKey||e.target.closest("a,input,textarea,video,audio"))return;
     e.preventDefault();openMenu(el,m,trigger,e.clientX||e.clientY?e:null);
@@ -1804,60 +1866,52 @@ function openMenu(el,m,trigger,event){
     contextBox.style.top=Math.max(8,Math.min(y,innerHeight-rect.height-8))+"px";
   }
   const reactions=create("div",null,"quickReactions"),actions=create("div",null,"menuItems");
-  const notice=create("small","Проверяем доступные действия…","menuNote");
-  menu.replaceChildren(reactions,actions,notice);
+  menu.replaceChildren(reactions,actions);
   function row(key,label,fn){
     const b=button("",()=>{const ok=live();closeMenu();if(ok)return fn()},"menuItem "+key);
     b.setAttribute("role","menuitem");
     b.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+menuIcons[key]+'"/></svg>';
-    b.append(label);actions.append(b);return b;
+    b.append(label);actions.append(b);
   }
-  const reply=!composer.hidden&&sendContext?row("reply","Ответить",()=>chooseReply(m)):null;
-  const copy=m.body&&row("copy","Копировать текст",()=>copyValue(m.body));
-  const link=row("link","Копировать ссылку",()=>copyValue(rights.link));
-  const pin=row("pin","Закрепить",()=>confirmMenu(el,m,rights,false));
-  const forward=row("forward","Переслать",()=>forwardFrom(m));
-  const select=row("select","Выделить",()=>forwardFrom(m,false,true));
-  const remove=row("delete","Удалить",()=>confirmMenu(el,m,rights,true));
-  let rights;
-  for(const b of [copy,link,pin,forward,select,remove])if(b)b.disabled=true;
+  const rights=menuRights(m);
+  if(!composer.hidden&&sendContext&&rights?.reply)row("reply","Ответить",()=>chooseReply(m));
+  if(m.body&&rights?.copy&&!chat.protected)row("copy","Копировать текст",async()=>{
+    const now=await refreshRights(el);
+    if(now?.copy&&!chat?.protected)return copyValue(m.body);
+    if(run+1===contextRun)toast("Текст изменился или копирование недоступно.");
+  });
+  if(rights?.link)row("link","Копировать ссылку",()=>copyValue(rights.link));
+  if(rights?.pin)row("pin",rights.pinned?"Открепить":"Закрепить",()=>confirmMenu(el,m,rights,false));
+  if(rights?.forward&&!chat.protected){
+    row("forward","Переслать",()=>forwardFrom(m));
+    row("select","Выделить",()=>forwardFrom(m,false,true));
+  }
+  if(rights?.self||rights?.everyone)row("delete","Удалить",()=>confirmMenu(el,m,rights,true));
+  const chosen=new Set((m.reactions||[]).filter(r=>r.chosen&&r.key!=="paid").map(r=>r.key));
+  const keys=[...new Set([...chosen,...(m.quick||[])])];
+  for(const key of keys.slice(0,5)){
+    const b=button("",()=>{const ok=live();closeMenu();if(ok)return setReaction(el,m,key,!chosen.has(key))});
+    b.append(emojiLabel(key));b.setAttribute("role","menuitemcheckbox");
+    b.setAttribute("aria-checked",String(chosen.has(key)));reactions.append(b);
+  }
+  if(keys.length>5||!m.quick){
+    const more=button(keys.length?"+":"Реакции",()=>{const ok=live();closeMenu();if(ok)return pickReaction(el,m)});
+    more.setAttribute("role","menuitem");more.setAttribute("aria-label","Ещё реакции");
+    (keys.length?reactions:actions).append(more);
+  }
+  reactions.hidden=!keys.length;
+  if(!rights){
+    actions.append(button("Обновить действия",async()=>{
+      closeMenu();
+      await loadMenu(el);
+      if(el.isConnected&&menuRights(m))openMenu(el,m,trigger,event);
+      else if(el.isConnected)toast("Не удалось получить действия сообщения.");
+    }));
+  }else if(!keys.length&&!actions.children.length){
+    actions.append(create("small","Действия недоступны","menuNote"));
+  }
   if(event)trigger.focus({preventScroll:true});
   contextBox.showModal();place();pauseVideos();
-  api("/api/menu/"+m.source+"/"+(m.first||m.mid)+"?topic="+tid+"&known="+m.menuStamp).then(data=>{
-    if(!live())return;
-    if(data.changed){
-      closeMenu();clearPhotos(el);
-      el.replaceWith(article({...data.changed,label:m.label}));preload();
-      toast("Сообщение изменилось. Открой меню заново.");return;
-    }
-    if(!m.menuStamp||data.stamp!==m.menuStamp||data.ids?.join()!==(m.parts||[m]).map(p=>p.mid).join())throw Error();
-    rights=data;
-    const enable=(b,allowed)=>{if(b){b.hidden=!allowed;b.disabled=!allowed}};
-    enable(reply,rights.reply);enable(copy,rights.copy);enable(link,rights.link);
-    enable(pin,rights.pin);enable(forward,rights.forward);enable(select,rights.forward);
-    enable(remove,rights.self||rights.everyone);
-    if(rights.pinned)pin.lastChild.textContent="Открепить";
-    updatePin(el,m,rights.pinned);
-    if(!actions.querySelector("button:enabled"))notice.textContent="Другие действия недоступны";
-    else notice.hidden=true;
-    if(!menu.contains(document.activeElement))menu.querySelector("button:enabled")?.focus();
-    place();
-  }).catch(()=>{if(live())notice.textContent="Не удалось проверить права. Открой меню заново."});
-  api("/api/reactions/"+ref(m)).then(data=>{
-    if(!live())return;
-    const chosen=new Set(data.reactions.filter(r=>r.chosen&&r.key!=="paid").map(r=>r.key));
-    const keys=[...new Set([...chosen,...data.options])];
-    for(const key of keys.slice(0,5)){
-      const b=button("",()=>{const ok=live();closeMenu();if(ok)return setReaction(el,m,key,!chosen.has(key))});
-      b.append(emojiLabel(key));b.setAttribute("role","menuitemcheckbox");
-      b.setAttribute("aria-checked",String(chosen.has(key)));reactions.append(b);
-    }
-    if(keys.length>5){
-      const more=button("+",()=>{closeMenu();return pickReaction(el,m)});
-      more.setAttribute("role","menuitem");more.setAttribute("aria-label","Ещё реакции");reactions.append(more);
-    }
-    reactions.hidden=!keys.length;place();
-  }).catch(()=>{if(live()){reactions.hidden=true;place()}});
 }
 window.addEventListener("resize",closeMenu);
 boot().catch(error);

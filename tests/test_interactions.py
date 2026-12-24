@@ -130,6 +130,32 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
         await self.s.apply(42, 8, action)
         self.call.assert_awaited_with("deleteMessages", chat_id=42, message_ids=[8, 9], revoke=True)
 
+    async def test_updated_album_pins_first_and_reacts_on_second(self):
+        from fastapi import FastAPI
+
+        from news_hub.interactions import register
+
+        self.m.update(media_album_id="22", is_pinned=True)
+        target = dict(self.m, id=9, is_pinned=False, reply_markup=self.keys)
+        self.r.parts = AsyncMock(return_value=[self.m, target])
+        self.call.return_value = {"can_be_saved": True}
+        app = FastAPI()
+        register(app, lambda: self.r)
+        endpoints = {r.name: r.endpoint for r in app.routes}
+        item = await endpoints["updated"](42, 8)
+        self.assertEqual(item["interactionId"], "9")
+        self.assertTrue(item["pinned"])
+        self.assertTrue(item["menu"]["pinned"])
+        self.assertTrue(item["menu"]["copy"])
+        self.call.assert_any_await(
+            "getMessageAvailableReactions", chat_id=42, message_id=9, row_size=8
+        )
+        self.r.update(
+            {"@type": "updateChatHasProtectedContent", "chat_id": 42, "has_protected_content": True}
+        )
+        self.assertTrue((await endpoints["changes"](42))["protected"])
+        self.assertFalse((await self.s.menu(42, 8, 0, known=item["menuStamp"]))["copy"])
+
     async def test_select_and_remove_allowed_reaction(self):
         self.call.return_value = {
             "top_reactions": [
