@@ -13,6 +13,8 @@ from . import albums, store
 from .dialogs import Dialogs, forum_id, topic_summary
 from .telegram import TelegramError
 
+FIRST_FILL_SECONDS = 0.65
+
 
 def channel(chat):
     return bool(chat["type"].get("is_channel"))
@@ -469,7 +471,18 @@ class Reader:
                 if not msgs or len(msgs) >= 18:
                     break
                 low = min(m["id"] for m in msgs)
-                extra = [m for m in await page(low, 0) if m["id"] < low]
+                if direction == "first":
+                    # Extra history is optional. Do not hold back an available
+                    # message for the entire network timeout. Album edges are
+                    # still resolved below before presenting the result.
+                    try:
+                        async with asyncio.timeout(FIRST_FILL_SECONDS):
+                            older = await page(low, 0)
+                    except TimeoutError:
+                        break
+                else:
+                    older = await page(low, 0)
+                extra = [m for m in older if m["id"] < low]
                 if not extra:
                     break
                 msgs.extend(extra)

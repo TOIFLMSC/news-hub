@@ -210,8 +210,17 @@ async function page(dir){
   const anchor=(dir==="before"?old[0]?.dataset.first:old[old.length-1]?.dataset.mid)||0;
   try{
     const tid=topic?.id||0;
-    const data=dir==="first"?await api("/api/open/"+c.id+"?topic="+tid+"&first=true",{}):
-        await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
+    let data;
+    if(dir==="first"){
+      const url="/api/open/"+c.id+"?topic="+tid+"&first=true";
+      try{data=await api(url,{})}
+      catch(err){
+        if(id!==epoch)return;
+        if(err.status!==504)throw err;
+        empty("Telegram отвечает дольше обычного. Повторяем запрос…");
+        data=await api(url,{});
+      }
+    }else data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
     if(id!==epoch)return;
     if(dir==="first"||data.messages.length)posts.querySelectorAll(":scope > .empty").forEach(n=>n.remove());
     if(data.gap){

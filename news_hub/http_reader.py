@@ -1,5 +1,6 @@
 """Loopback reader, private one-time browser launch, and bounded media transfer."""
 
+import asyncio
 import re
 import secrets
 import time
@@ -15,6 +16,7 @@ from .telegram import TelegramError
 WEB = Path(__file__).parent / "web"
 PUBLIC = {"/", "/reader.js", "/reader.css", "/healthz", "/session"}
 BLOCK = 1024 * 1024
+FIRST_PAGE_SECONDS = 4
 
 
 class Access:
@@ -171,9 +173,13 @@ def register(app, tg, access):
     @app.post("/api/open/{cid}")
     async def switch(cid: int, topic: int = 0, first: bool = False):
         r = reader()
-        info = await r.switch(cid, topic)
-        if first and cid:
-            return await r.history(cid, 0, "first", topic, info)
+        try:
+            async with asyncio.timeout(FIRST_PAGE_SECONDS if first else None):
+                info = await r.switch(cid, topic)
+                if first and cid:
+                    return await r.history(cid, 0, "first", topic, info)
+        except TimeoutError:
+            raise TelegramError(504) from None
         return {"ok": True}
 
     @app.get("/api/gallery/{cid}/{mid}")

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI, HTTPException
 
@@ -81,6 +81,34 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.bundle([hidden])["forwarded"], {"person": True, "name": "Author"})
         self.assertTrue(r.bundle([hidden])["out"])
+
+    async def test_slow_optional_history_does_not_block_available_text(self):
+        async def page(cid, start, offset):
+            if not start:
+                return [msg(8)]
+            await asyncio.sleep(10)
+            self.fail("optional fill must be bounded")
+
+        self.r.page = page
+        with patch("news_hub.reader.FIRST_FILL_SECONDS", 0.01):
+            data = await asyncio.wait_for(self.r.history(101, 0, "first"), 1)
+        self.assertEqual([x["mid"] for x in data["messages"]], ["8"])
+
+    async def test_slow_initial_open_has_a_deadline(self):
+        app = FastAPI()
+        register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())
+        endpoint = next(route.endpoint for route in app.routes if route.name == "switch")
+
+        async def blocked(*args):
+            await asyncio.sleep(10)
+
+        self.r.history = blocked
+        with (
+            patch("news_hub.http_reader.FIRST_PAGE_SECONDS", 0.01),
+            self.assertRaises(TelegramError) as ctx,
+        ):
+            await asyncio.wait_for(endpoint(101, 0, True), 1)
+        self.assertEqual(ctx.exception.code, 504)
 
     async def test_link_loads_missing_original_first(self):
         app = FastAPI()
