@@ -23,12 +23,32 @@
 </section>
 </main>
 <main id="workspace" hidden>
-<aside><div id="folders"></div><div id="list"><input type="search" id="search" placeholder="Поиск чатов" aria-label="Поиск чатов"><div id="chats"></div></div></aside>
+<aside><div id="folders"></div><div id="list"><input type="search" id="search" placeholder="Поиск чатов" aria-label="Поиск чатов"><div id="chats"></div>
+<section hidden id="threadPanel" aria-label="Темы группы">
+<div class="threadTitle"><button id="threadBack" aria-label="К списку чатов">←</button><b id="forumName"></b></div>
+<input type="search" id="threadSearch" placeholder="Поиск по темам" aria-label="Поиск по темам">
+<div id="threads" class="choices"></div></section></div></aside>
 <section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="topics" hidden>Темы</button><button id="toggle" hidden></button></div>
 <div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
+<form id="composer" hidden>
+<small><span id="senderName"></span> <span id="sendInfo" role="status"></span></small>
+<div><textarea id="messageText" rows="1" placeholder="Сообщение…" aria-label="Текст сообщения"></textarea>
+<button id="sendText" aria-label="Отправить" title="Отправить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 2l21 10L2 22l2-8 12-2-12-2z"/></svg></button></div>
+</form>
 </section>
 </main>
 <div id="toast" role="status" hidden></div>
+<dialog id="viewer" aria-label="Просмотр медиа">
+<div id="canvas"></div>
+<button id="exitMedia" aria-label="Закрыть" autofocus>×</button>
+<button id="prevMedia" aria-label="Предыдущее вложение"><svg viewBox="0 0 24 24"><path d="M16 3l-9 9 9 9"/></svg></button>
+<button id="nextMedia" aria-label="Следующее вложение"><svg viewBox="0 0 24 24"><path d="M8 3l9 9-9 9"/></svg></button>
+<div id="mediaStatus" role="status"></div>
+<div id="mediaBar"><div id="mediaMeta" aria-live="polite"></div>
+<div id="caption"></div>
+<div id="mediaActions"><a id="saveMedia" aria-label="Скачать" title="Скачать" download><svg viewBox="0 0 24 24"><path d="M12 3v13m-6-6 6 6 6-6M4 20h16"/></svg></a>
+<button id="shareMedia" aria-label="Переслать вложение" title="Переслать вложение"><svg viewBox="0 0 24 24"><path d="M3 20Q4 8 14 8V3l8 8-8 8v-5Q7 14 3 20Z"/></svg></button></div></div>
+</dialog>
 <dialog id="picker" aria-labelledby="dialogTitle">
 <div class="dialogBar"><button id="goBack" aria-label="Назад">‹</button><b id="dialogTitle"></b><button id="close" aria-label="Закрыть">×</button></div>
 <div id="pickerBody"></div>

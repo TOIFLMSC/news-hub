@@ -13,11 +13,21 @@ from .dialogs import user_name
 from .telegram import TelegramError
 
 
-class Draft(BaseModel):
-    source: int
+class Target(BaseModel):
     target: int
-    mids: list[int] = Field(min_length=1, max_length=100)
     topic: int = Field(default=0, ge=0, lt=2**31)
+
+
+class TextMessage(Target):
+    text: str = Field(min_length=1, max_length=16384)
+    stamp: str
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class Draft(Target):
+    source: int
+    mids: list[int] = Field(min_length=1, max_length=100)
+    single: bool = False
 
 
 class Confirmation(BaseModel):
@@ -71,6 +81,7 @@ class Forwards:
         self.tickets = {}
         self.events = {}
         self.pending = {}
+        self.text_limit = None
 
     def prune(self):
         now = time.monotonic()
@@ -90,9 +101,11 @@ class Forwards:
             ids = set(event.get("message_ids", [event.get("message_id")]))
             for entry in self.tickets.values():
                 d = entry["draft"]
-                if (d.source == event["chat_id"] and ids.intersection(d.mids)) or (
-                    kind == "updateChatMessageSender" and d.target == event["chat_id"]
-                ):
+                if (
+                    isinstance(d, Draft)
+                    and d.source == event["chat_id"]
+                    and ids.intersection(d.mids)
+                ) or (kind == "updateChatMessageSender" and d.target == event["chat_id"]):
                     entry["changed"] = True
             return
         if kind not in ("updateMessageSendSucceeded", "updateMessageSendFailed"):
@@ -202,8 +215,14 @@ class Forwards:
                 reject("Telegram не разрешает пересылку этого сообщения.")
             msgs.append(m)
         complete = albums.groups(msgs)
+        if draft.single and (
+            len(msgs) != 1
+            or msgs[0]["content"]["@type"]
+            not in ("messagePhoto", "messageVideo", "messageAnimation", "messageVideoNote")
+        ):
+            reject("Выбери одно фото или видео.")
         for group in complete:
-            if albums.key(group[0]):
+            if albums.key(group[0]) and not draft.single:
                 expected = await self.r.parts(group[0])
                 if [x["id"] for x in expected] != [x["id"] for x in group]:
                     reject("Состав альбома изменился. Открой публикацию заново.")
@@ -228,7 +247,7 @@ class Forwards:
 
     async def preview(self, draft, who):
         self.prune()
-        if len(self.tickets) >= 128:
+        if sum(isinstance(t["draft"], Draft) for t in self.tickets.values()) >= 128:
             reject("Слишком много предпросмотров. Повтори позже.")
         draft.mids = sorted(set(draft.mids))
         stamp, summary = await self.check(draft)
@@ -252,6 +271,54 @@ class Forwards:
         entry = self.entry(key, who)
         return {"states": entry.get("states", [])}
 
+    def active(self, d):
+        if (self.r.opened, self.r.topic) != (d.target, d.topic):
+            reject("Чат изменился. Открой диалог заново.")
+
+    async def compose(self, d):
+        self.active(d)
+        dest = await self.destination(d, [{"content": {"@type": "messageText"}}])
+        if self.text_limit is None:
+            opt = await self.r.call("getOption", name="message_text_length_max")
+            self.text_limit = int(opt["value"])
+        return dict(dest, limit=self.text_limit, stamp=fingerprint([d.target, d.topic, dest]).hex())
+
+    async def send(self, message, who):
+        self.prune()
+        key = "text-" + message.request_id
+        digest = fingerprint(message.model_dump())
+        if key in self.tickets:
+            entry = self.entry(key, who)
+            if entry["digest"] != digest:
+                reject("Изменился текст или получатель.")
+            return dict(self.status(key, who), ticket=key)
+        if (
+            not message.text.strip()
+            or sum(not isinstance(t["draft"], Draft) for t in self.tickets.values()) >= 256
+        ):
+            reject("Проверь текст или повтори позже.")
+        d = Target(target=message.target, topic=message.topic)
+        entry = {
+            "owner": who,
+            "expires": time.monotonic() + 600,
+            "draft": d,
+            "digest": digest,
+            "states": ["checking"],
+        }
+        self.tickets[key] = entry
+        try:
+            dest = await self.compose(d)
+            self.active(d)
+            if entry.get("changed") or message.stamp != dest["stamp"]:
+                reject("Отправитель или адресат изменился. Проверь чат заново.")
+            if len(message.text) > dest["limit"]:
+                reject("Слишком длинное сообщение.")
+        except Exception:
+            self.tickets.pop(key, None)
+            raise
+        result = await self.dispatch(key, who, entry, message.text)
+        return dict(result, ticket=key)
+
     async def confirm(self, key, who):
         entry = self.entry(key, who)
         d = entry["draft"]
@@ -269,34 +336,59 @@ class Forwards:
         except Exception:
             self.tickets.pop(key, None)
             raise
-        entry.update(
-            expires=time.monotonic() + 600, dispatching=True, states=["unknown"] * len(d.mids)
-        )
+        return await self.dispatch(key, who, entry)
+
+    async def dispatch(self, key, who, entry, text=None):
+        d = entry["draft"]
+        count = len(entry["states"])
+        entry.update(expires=time.monotonic() + 600, dispatching=True, states=["unknown"] * count)
+        args = {
+            "chat_id": d.target,
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": d.topic}
+            if d.topic
+            else None,
+            "options": {
+                "@type": "messageSendOptions",
+                "sending_id": secrets.randbelow(2**31 - 1) + 1,
+                "allow_paid_broadcast": False,
+                "paid_message_star_count": 0,
+            },
+        }
         try:
-            reply = await self.r.call(
-                "forwardMessages",
-                chat_id=d.target,
-                topic_id={"@type": "messageTopicForum", "forum_topic_id": d.topic}
-                if d.topic
-                else None,
-                from_chat_id=d.source,
-                message_ids=d.mids,
-                send_copy=False,
-                remove_caption=False,
-                options={
-                    "@type": "messageSendOptions",
-                    "sending_id": secrets.randbelow(2**31 - 1) + 1,
-                    "allow_paid_broadcast": False,
-                    "paid_message_star_count": 0,
-                },
-            )
+            if text is not None:
+                msg = await self.r.call(
+                    "sendMessage",
+                    **args,
+                    reply_to=None,
+                    reply_markup=None,
+                    input_message_content={
+                        "@type": "inputMessageText",
+                        "text": {"@type": "formattedText", "text": text, "entities": []},
+                        "link_preview_options": {
+                            "@type": "linkPreviewOptions",
+                            "is_disabled": True,
+                        },
+                        "clear_draft": False,
+                    },
+                )
+                messages = [msg]
+            else:
+                reply = await self.r.call(
+                    "forwardMessages",
+                    **args,
+                    from_chat_id=d.source,
+                    message_ids=d.mids,
+                    send_copy=False,
+                    remove_caption=False,
+                )
+                messages = reply["messages"]
         except TelegramError as exc:
             if exc.code in (400, 403, 404, 429):
-                entry["states"] = ["failed"] * len(d.mids)
+                entry["states"] = ["failed"] * count
             return self.status(key, who)
         finally:
             entry["dispatching"] = False
-        for index, m in enumerate(reply["messages"][: len(d.mids)]):
+        for index, m in enumerate(messages[:count]):
             state = "failed"
             if m:
                 ref = (d.target, m["id"])
@@ -313,6 +405,14 @@ class Forwards:
 
 
 def routes(app, reader):
+    @app.post("/api/compose")
+    async def compose(target: Target):
+        return await reader().forwards.compose(target)
+
+    @app.post("/api/send")
+    async def send(request: Request, message: TextMessage):
+        return await reader().forwards.send(message, owner(request))
+
     @app.post("/api/forward/preview")
     async def preview(request: Request, draft: Draft):
         return await reader().forwards.preview(draft, owner(request))

@@ -18,6 +18,7 @@ def topic_summary(t):
         "pinned": t["is_pinned"],
         "unread": t["unread_count"],
         "boundary": str(t["last_read_inbox_message_id"]),
+        "date": (t.get("last_message") or {}).get("date", 0),
     }
 
 
@@ -145,7 +146,10 @@ class Dialogs:
             offset_forum_topic_id=offsets[2],
             limit=50,
         )
-        rows = [topic_summary(t) for t in result["topics"]]
+        rows = [
+            dict(topic_summary(t), preview=self.r.preview(t.get("last_message"), True))
+            for t in result["topics"]
+        ]
         seq = tuple(result["next_offset_" + k] for k in ("date", "message_id", "forum_topic_id"))
         more = rows and any(seq) and seq != offsets
         return {"topics": rows, "next": ",".join(map(str, seq)) if more else None}

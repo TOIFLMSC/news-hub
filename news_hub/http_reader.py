@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from . import gallery
 from .reader import media
 from .telegram import TelegramError
 
@@ -168,9 +169,22 @@ def register(app, tg, access):
         return reader().directory(folder)
 
     @app.post("/api/open/{cid}")
-    async def switch(cid: int, topic: int = 0):
-        await reader().switch(cid, topic)
+    async def switch(cid: int, topic: int = 0, first: bool = False):
+        r = reader()
+        info = await r.switch(cid, topic)
+        if first and cid:
+            return await r.history(cid, 0, "first", topic, info)
         return {"ok": True}
+
+    @app.get("/api/gallery/{cid}/{mid}")
+    async def neighbors(
+        cid: int, mid: int, newer: bool = False, topic: int = 0, inclusive: bool = False
+    ):
+        return await gallery.neighbors(reader(), cid, mid, newer, topic, inclusive)
+
+    @app.get("/media/download/{cid}/{mid}")
+    async def download(cid: int, mid: int, topic: int = 0):
+        return await gallery.download(reader(), cid, mid, topic, BLOCK)
 
     @app.get("/api/history/{cid}")
     async def history(cid: int, anchor: int = 0, direction: str = "first", topic: int = 0):

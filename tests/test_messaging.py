@@ -1,0 +1,191 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from fastapi import HTTPException
+
+from news_hub import gallery
+from news_hub.forward import Draft, Target, TextMessage
+from news_hub.reader import Reader
+from news_hub.telegram import TelegramError
+
+
+def photo(mid, topic=0):
+    return {
+        "chat_id": 7,
+        "id": mid,
+        "date": 1,
+        "can_be_saved": True,
+        "media_album_id": "321",
+        "topic_id": {"forum_topic_id": topic},
+        "content": {
+            "@type": "messagePhoto",
+            "photo": {
+                "sizes": [{"type": "w", "width": 20, "height": 10, "photo": {"id": 22, "size": 9}}]
+            },
+        },
+    }
+
+
+class Messaging(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.sent = []
+        self.forum = False
+        self.allowed = True
+        self.closed = False
+        self.channel = False
+        self.name = "User"
+        self.r = Reader(SimpleNamespace(me=9, call=self.call, path=None))
+        self.r.opened = 7
+        self.r.chats[7] = {"avatar": None}
+        self.fw = self.r.forwards
+
+    async def call(self, op, **args):
+        if op == "getChat":
+            return {
+                "id": 7,
+                "title": "Chat",
+                "unread_count": 0,
+                "type": {
+                    "@type": "chatTypeSupergroup",
+                    "supergroup_id": 88,
+                    "is_channel": self.channel,
+                },
+                "permissions": {"can_send_basic_messages": self.allowed, "can_send_photos": True},
+            }
+        if op == "getSupergroup":
+            return {"is_forum": self.forum, "status": {"@type": "chatMemberStatusMember"}}
+        if op == "getForumTopic":
+            return {
+                "info": {
+                    "chat_id": 7,
+                    "forum_topic_id": args["forum_topic_id"],
+                    "name": "Tests",
+                    "is_hidden": False,
+                    "is_closed": self.closed,
+                    "is_outgoing": False,
+                }
+            }
+        if op == "getUser":
+            return {"first_name": self.name}
+        if op == "getOption":
+            return {"value": 4096}
+        if op == "getMessageProperties":
+            return {"can_be_saved": self.allowed, "can_be_forwarded": self.allowed}
+        if op == "getMessage":
+            return photo(args["message_id"])
+        if op == "sendMessage":
+            self.sent.append(args)
+            await asyncio.sleep(0)
+            return {"id": 100, "sending_state": {"@type": "messageSendingStatePending"}}
+        self.fail(op)
+
+    async def draft(self, **changes):
+        target = Target(target=7, topic=self.r.topic)
+        stamp = (await self.fw.compose(target))["stamp"]
+        data = {
+            "target": 7,
+            "topic": self.r.topic,
+            "stamp": stamp,
+            "request_id": "f" * 32,
+            "text": "text\nsecond",
+        }
+        return TextMessage(**(data | changes))
+
+    async def test_topic_send_once(self):
+        self.forum = True
+        self.r.topic = 2
+        d = await self.draft()
+        self.assertEqual(self.sent, [])
+        a, b = await asyncio.gather(self.fw.send(d, b"me"), self.fw.send(d, b"me"))
+        self.assertEqual(a["ticket"], b["ticket"])
+        (msg,) = self.sent
+        self.assertEqual(msg["topic_id"]["forum_topic_id"], 2)
+        self.assertEqual(msg["options"]["paid_message_star_count"], 0)
+        self.assertEqual(msg["input_message_content"]["text"]["text"], d.text)
+        self.assertFalse(msg["input_message_content"]["clear_draft"])
+        self.fw.update(
+            {
+                "@type": "updateMessageSendSucceeded",
+                "message": {"chat_id": 7},
+                "old_message_id": 100,
+            }
+        )
+        self.assertEqual((await self.fw.send(d, b"me"))["states"], ["sent"])
+        self.assertEqual(len(self.sent), 1)
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d, b"other")
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d.model_copy(update={"text": "other"}), b"me")
+
+    async def test_denied_or_changed_target(self):
+        d = await self.draft()
+        self.name = "Someone else"
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d, b"a")
+        d = await self.draft()
+        self.allowed = False
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d, b"a")
+        self.allowed = True
+        self.channel = True
+        with self.assertRaises(HTTPException):
+            await self.draft()
+        self.channel = False
+        for text in ("  ", "x" * 4097):
+            with self.assertRaises(HTTPException):
+                await self.fw.send(await self.draft(text=text), b"a")
+        self.r.topic = 2
+        self.forum = True
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d, b"a")
+        d = await self.draft()
+        self.closed = True
+        with self.assertRaises(HTTPException):
+            await self.fw.send(d, b"a")
+        self.assertEqual(self.sent, [])
+
+    async def test_single_forward_is_explicit(self):
+        self.r.parts = AsyncMock(return_value=[photo(1), photo(2)])
+        with self.assertRaises(HTTPException):
+            await self.fw.preview(Draft(source=7, target=7, mids=[1]), b"me")
+        result = await self.fw.preview(Draft(source=7, target=7, mids=[1], single=True), b"me")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["items"][0]["mid"], "1")
+        self.assertEqual(self.sent, [])
+
+    async def test_gallery_topic_boundaries_and_fallback(self):
+        self.r.topic = 4
+        batch = [photo(i, 4) for i in (6, 5, 4, 3)] + [photo(8, 5)]
+        self.r.call = AsyncMock(return_value={"messages": batch})
+        for newer, expected in [(True, ["5", "6"]), (False, ["3"])]:
+            result = await gallery.neighbors(self.r, 7, 4, newer, 4)
+            self.assertEqual([x["mid"] for x in result["items"]], expected)
+            self.assertEqual(self.r.call.await_args.kwargs["topic_id"]["forum_topic_id"], 4)
+        with self.assertRaises(HTTPException):
+            await gallery.neighbors(self.r, 7, 4, True, 5)
+        self.r.call = AsyncMock(side_effect=[TelegramError(400), {"messages": [photo(3, 4)]}])
+        self.assertEqual((await gallery.neighbors(self.r, 7, 4, False, 4))["cursor"], "3")
+        self.assertEqual(self.r.call.await_args.args[0], "getForumTopicHistory")
+
+    async def test_empty_search_continuation_and_restrictions(self):
+        hidden = dict(photo(9), restriction_info={"has_sensitive_content": True})
+        self.r.call = AsyncMock(
+            side_effect=[
+                {"messages": [], "next_from_message_id": 9},
+                {"messages": [hidden, photo(8)]},
+            ]
+        )
+        result = await gallery.neighbors(self.r, 7, 10, False, 0)
+        self.assertEqual(self.r.call.await_args.kwargs["from_message_id"], 9)
+        self.assertEqual([m["mid"] for m in result["items"]], ["8"])
+
+    async def test_download_range_and_permissions(self):
+        self.r.chunk = AsyncMock(side_effect=lambda f, s, n: b"x" * n)
+        resp = await gallery.download(self.r, 7, 2, 0, 4)
+        self.assertEqual([len(x) async for x in resp.body_iterator], [4, 4, 1])
+        self.assertEqual(resp.headers["content-length"], "9")
+        self.allowed = False
+        with self.assertRaises(HTTPException):
+            await gallery.download(self.r, 7, 2, 0, 4)

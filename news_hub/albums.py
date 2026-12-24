@@ -1,5 +1,7 @@
 """TDLib emits one message per album item. Keep identifiers as decimal strings."""
 
+import asyncio
+
 
 def key(m):
     aid = str(m.get("media_album_id") or 0)
@@ -13,13 +15,13 @@ def groups(messages):
     return [list(items.values()) for items in output.values()]
 
 
-async def around(msg, fetch):
+async def around(msg, fetch, directions=(False, True)):
     """Extend both edges, including when TDLib first returns only its last cached item."""
     target = key(msg)
     if not target:
         return [msg]
     found = {msg["id"]: msg}
-    for newer in (False, True):
+    for newer in directions:
         for _ in range(10):
             edge = max(found) if newer else min(found)
             rows = await fetch(edge, -10 if newer else 0)
@@ -45,10 +47,10 @@ async def complete_edges(messages, fetch):
     if not messages:
         return []
     merged = {m["id"]: m for m in messages}
-    checked = set()
-    for m in (merged[min(merged)], merged[max(merged)]):
-        if key(m) and key(m) not in checked:
-            checked.add(key(m))
-            for other in await around(m, fetch):
-                merged[other["id"]] = other
+    edges = [(merged[min(merged)], False), (merged[max(merged)], True)]
+    for extra in await asyncio.gather(
+        *(around(m, fetch, (newer,)) for m, newer in edges if key(m))
+    ):
+        for other in extra:
+            merged[other["id"]] = other
     return [merged[mid] for mid in sorted(merged, reverse=True)]

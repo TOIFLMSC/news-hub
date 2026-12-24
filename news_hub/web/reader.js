@@ -112,7 +112,7 @@ function renderDirectory(){
   const items=directory.chats.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(filter));
   pagedList(ui("chats"),items,c=>{
     const b=button("",()=>openChat(c),chat?.id===c.id?"selected":"");
-    b.dataset.cid=c.id;
+    b.dataset.cid=c.id;b.title=chatName(c);b.setAttribute("aria-label",chatName(c));
     b.append(portrait(c),create("b",chatName(c)),
       create("small",c.forum?"Темы · "+(c.preview||"Обсуждения"):c.preview||(c.channel?"Канал":"Чат")));
     if(c.unread)b.append(create("em",c.unread));return b;
@@ -126,7 +126,7 @@ async function refresh(){
   directory=d;
   const choices=[["active","На разбор · "+d.total],["main","Все чаты"],...Object.entries(d.folders),["archive","Архив"]];
   ui("folders").replaceChildren(...choices.map(([key,name])=>button(name,()=>{
-    folder=key;ui("search").value="";return refresh();
+    hideTopics();folder=key;ui("search").value="";return refresh();
   },folder===key?"selected":"")));
   renderDirectory();
   if(d.paused)ui("connection").textContent="Сбор приостановлен · мало места";
@@ -135,6 +135,7 @@ async function refresh(){
 ui("search").oninput=renderDirectory;
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  firstReady=false;composer.hidden=true;sendContext=null;
   topic=null;topicButton.hidden=true;heading(null);clearPhotos(posts);
   ui("readHere")?.remove();
   epoch++;loading=false;topEnd=end=gap=false;lastSeen.clear();marked.clear();
@@ -145,6 +146,7 @@ function reset(){
   ui("toggle").hidden=true;ui("desc").textContent="";
 }
 async function switchView(feed){
+  hideTopics();
   reset();news=feed;chat=null;const id=epoch;
   ui("workspace").classList.toggle("opened",feed);
   ui("workspace").classList.toggle("feed",feed);
@@ -167,9 +169,16 @@ async function switchView(feed){
   }else{empty("Выбери чат слева");await refresh()}
 }
 ui("news").onclick=()=>switchView(true).catch(error);
-ui("tg").onclick=ui("back").onclick=()=>switchView(false).catch(error);
+ui("tg").onclick=()=>switchView(false).catch(error);
+ui("back").onclick=()=>{
+  if(chat?.forum&&forum?.id===chat.id){
+    ui("workspace").classList.remove("opened");ui("threadBack").focus();
+  }else switchView(false).catch(error);
+};
+let firstReady=false;
 async function openChat(c,t=null,chosen=false){
   if(c.forum&&!chosen){browseTopics(c);return}
+  if(!c.forum)hideTopics();
   reset();const id=epoch;chat=c;topic=t;
   topicButton.hidden=!c.forum;heading(c);
   ui("workspace").classList.add("opened");
@@ -177,7 +186,7 @@ async function openChat(c,t=null,chosen=false){
   ui("desc").textContent=t?c.name:c.channel?"Канал · оценки видны только тебе":c.forum?"Все сообщения":c.group?"Группа":"Чат";
   for(const row of ui("chats").children)row.classList.toggle("selected",row.dataset.cid===c.id);
   empty("Загружаем сообщения…");
-  await api("/api/open/"+c.id+"?topic="+(t?.id||0),{});
+  selectTopic();
   if(id===epoch)await page("first");
 }
 function channelControl(excluded){
@@ -194,15 +203,17 @@ function channelControl(excluded){
   for(const f of posts.querySelectorAll(".votes"))f.hidden=!b.hidden&&!chat.active;
 }
 async function page(dir){
-  if(loading||!chat)return;
+  if(loading||!chat||(!firstReady&&dir!=="first"))return;
   loading=true;
   const id=epoch,c=chat;
   const old=posts.querySelectorAll("article[data-mid]");
   const anchor=(dir==="before"?old[0]?.dataset.first:old[old.length-1]?.dataset.mid)||0;
   try{
-    const data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+(topic?.id||0));
+    const tid=topic?.id||0;
+    const data=dir==="first"?await api("/api/open/"+c.id+"?topic="+tid+"&first=true",{}):
+        await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
     if(id!==epoch)return;
-    if(dir==="first")posts.replaceChildren();
+    if(dir==="first"||data.messages.length)posts.querySelectorAll(":scope > .empty").forEach(n=>n.remove());
     if(data.gap){
       gap=true;ui("desc").textContent="Есть более ранние непрочитанные";
       const read=button("Читать с этого места",b=>{
@@ -245,9 +256,14 @@ async function page(dir){
       }
     }
     channelControl(data.excluded);
+    if(dir==="first"){
+      firstReady=true;
+      prepareComposer(id,c,tid);
+    }
     if(nodes.length||(dir==="after"&&!topEnd&&sc.scrollTop<135))schedule();
   }catch(e){
-    if(id===epoch&&dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>page("first")))}
+    if(id!==epoch)return;
+    if(dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>openChat(c,topic,true)))}
     throw e;
   }finally{if(epoch===id)loading=false}
 }
@@ -298,7 +314,7 @@ function mountMedia(host,m,preview=false){
         player.alt="Фотография";
         if(!preview){
           player.tabIndex=0;player.setAttribute("role","button");
-          const expand=()=>lightbox(items,items.indexOf(item));
+          const expand=()=>lightbox(item,m);
           player.onclick=expand;
           player.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();expand()}};
         }
@@ -309,20 +325,13 @@ function mountMedia(host,m,preview=false){
       }
       player.onerror=()=>{if(player.hasAttribute("src"))player.replaceWith(button("Загрузить ещё раз",()=>{add();if(!preview)preload()}))};
       slot.replaceChildren(player);
+      if(tag==="video"&&!preview){
+        const expand=button("⛶",()=>{player.pause();lightbox(item,m)},"expand");
+        expand.setAttribute("aria-label","Открыть видео в галерее");slot.append(expand);
+      }
       if(preview)player.src=url;else player.dataset.url=url;
     }
     if(item.media.spoiler)slot.append(button("Показать вложение",()=>{add();if(!preview)preload()}));else add();
-  }
-}
-function lightbox(items,index){
-  dialog("Вложение "+(index+1)+" из "+items.length);
-  picker.classList.add("viewer");
-  mountMedia(pickerBody,items[index],true);
-  if(items.length>1){
-    const row=create("div",null,"arrows");
-    row.append(button("‹ Назад",()=>lightbox(items,(index+items.length-1)%items.length)),
-               button("Вперёд ›",()=>lightbox(items,(index+1)%items.length)));
-    pickerBody.append(row);
   }
 }
 function forwardLabel(el,origin){
@@ -363,6 +372,7 @@ function article(m){
   if(m.album&&m.album!=="0")el.dataset.album=m.album;
   const by=create("div",null,"by"),bubble=!news&&!chat?.channel;
   if(news&&m.name)by.append(portrait({id:m.source,name:m.name,avatar:m.avatar}),create("b",m.name));
+  if(!news&&chat?.channel)by.append(create("b",chatName(chat)));
   if(bubble){
     el.classList.add("bubble",m.out?"outgoing":"incoming");
     const author=m.author||(m.out?{name:"Вы"}:chat?.group?{name:"Участник"}:chat);
@@ -430,10 +440,13 @@ function unload(el){
   else el.removeAttribute("src");
 }
 function preload(){
+  if(!sc.clientHeight||!sc.clientWidth||viewer.open||picker.open)return;
   const area=sc.getBoundingClientRect(),h=area.height;
   let videos=0;
-  for(const el of posts.querySelectorAll("[data-url]")){
-    const r=el.getBoundingClientRect(),photo=el.tagName==="IMG";
+  const elements=[...posts.querySelectorAll("[data-url]")].map(el=>({el,r:el.getBoundingClientRect()}));
+  const distance=r=>Math.max(0,r.top-area.bottom,area.top-r.bottom);
+  for(const {el,r} of elements.sort((a,b)=>distance(a.r)-distance(b.r))){
+    const photo=el.tagName==="IMG";
     const ahead=r.top-area.bottom,behind=area.top-r.bottom;
     if(behind>h||ahead>2*h){if(photo||el.paused)unload(el);continue}
     if(!photo&&behind>0&&el.paused)continue;
@@ -442,14 +455,17 @@ function preload(){
     if(!el.hasAttribute("src"))el.src=el.dataset.url;
   }
 }
+function canRead(){
+  return !document.hidden&&sc.clientWidth>0&&sc.clientHeight>0&&!picker.open&&!viewer.open&&(news||firstReady);
+}
 function record(){
-  if(document.hidden||!document.hasFocus()||picker.open)return;
+  if(!canRead()||!document.hasFocus())return;
   const r=sc.getBoundingClientRect();
   for(const el of posts.querySelectorAll("article")){
     const b=el.getBoundingClientRect(),visible=Math.min(b.bottom,r.bottom)-Math.max(b.top,r.top);
     const mid=el.dataset.mid||el.dataset.sponsor;
     const key=el.dataset.source+"/"+mid;
-    if(visible<(el.dataset.sponsor?b.height:Math.min(b.height,r.height)*.6)||b.bottom>r.bottom+12)continue;
+    if(visible<=0||visible<(el.dataset.sponsor?b.height:Math.min(b.height,r.height)*.6)||b.bottom>r.bottom+12)continue;
     if(chat&&!gap&&(el.dataset.sponsor||el.dataset.source===chat.id)&&!lastSeen.has(key)){
       lastSeen.add(key);
       api("/api/visible/"+chat.id+"/"+mid+"?topic="+(topic?.id||0)+(el.message?.parts?"&parts="+el.message.parts.map(x=>x.mid).join(","):""),{}).catch(()=>lastSeen.delete(key));
@@ -462,11 +478,11 @@ function record(){
 }
 function schedule(){
   clearTimeout(settle);clearTimeout(viewTimer);clearTimeout(loadTimer);
-  if(document.hidden||picker.open)return;
+  if(!canRead())return;
   settle=setTimeout(preload,85);
   viewTimer=setTimeout(record,1500);
   loadTimer=setTimeout(()=>{
-    if(!chat||loading)return;
+    if(!chat||loading||!canRead())return;
     if(!end&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<240)page("after").catch(error);
     else if(!topEnd&&sc.scrollTop<135)page("before").catch(error);
   },180);
@@ -477,9 +493,9 @@ window.addEventListener("focus",schedule);
 window.addEventListener("blur",()=>clearTimeout(viewTimer));
 document.addEventListener("visibilitychange",schedule);
 setInterval(()=>{
-  if(!entered||document.hidden||news||picker.open)return;
+  if(!entered||document.hidden||news||picker.open||viewer.open)return;
   refresh().catch(()=>{});
-  if(chat&&end&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
+  if(chat&&end&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
 },30000);
 const picker=ui("picker"),pickerBody=ui("pickerBody"),topicButton=ui("topics");
 let topic=null,dialogRun=0;
@@ -559,43 +575,81 @@ function searchBox(label){
   const input=create("input");input.type="search";input.placeholder=label;input.setAttribute("aria-label",label);
   pickerBody.append(input);input.focus();return input;
 }
+let forum=null,threadRun=0;
+function hideTopics(){
+  threadRun++;forum=null;ui("threadPanel").hidden=true;ui("list").classList.remove("drilled");
+  if(sendContext)composer.hidden=false;
+  ui("search").hidden=false;
+}
+function selectTopic(){
+  for(const b of ui("threads").querySelectorAll("[data-topic]")){
+    b.classList.toggle("selected",forum?.id===chat?.id&&Number(b.dataset.topic)===(topic?.id||0));
+  }
+}
 function topics(c,choose,back,browse=false){
-  const id=dialog("Темы · "+chatName(c),back);
-  const input=searchBox("Поиск по темам");
-  const list=create("div",null,"choices");pickerBody.append(list);
+  const id=browse?++threadRun:dialog("Темы · "+chatName(c),back);
+  const current=()=>id===(browse?threadRun:dialogRun);
+  const input=browse?ui("threadSearch"):searchBox("Поиск по темам");
+  const list=browse?ui("threads"):create("div",null,"choices");
+  if(!browse)pickerBody.append(list);
+  input.value="";
   let cursor="",timer,request=0;
   async function load(fresh){
-    if(id!==dialogRun)return;
+    if(!current())return;
     const stamp=++request;
     if(fresh){
       cursor="";list.replaceChildren();
-      if(browse)list.append(button("Все сообщения группы",()=>choose(null),"allTopics"));
+      if(browse){
+        const all=button("Все сообщения группы",()=>choose(null),"allTopics");
+        all.dataset.topic="0";list.append(all);
+      }
     }
     const more=button("Загружаем темы…",()=>{more.remove();load(false)});more.disabled=true;
     list.append(more);
     try{
       const page=await api("/api/topics/"+c.id+"?query="+encodeURIComponent(input.value)+"&cursor="+cursor);
-      if(id!==dialogRun||stamp!==request)return;
+      if(!current()||stamp!==request)return;
       more.remove();
       for(const t of page.topics){
         if(list.querySelector('[data-topic="'+t.id+'"]'))continue;
         const row=button("",()=>choose(t),"choice");row.dataset.topic=t.id;
-        row.append(create("span",t.general?"#":"◇","avatar"),create("b",t.name),
-                  create("small",t.hidden?"Скрытая":t.closed?"Закрыта":t.unread?t.unread+" непрочитанных":t.general?"Общая":"Тема"));
+        const title=create("b",t.name),text=create("small",t.preview||(t.general?"Общая":"Тема"));
+        const status=t.hidden?"Скрытая":t.closed?"Закрыта":"";
+        if(status)text.textContent=status+(t.preview?" · "+t.preview:"");
+        row.append(create("span",t.general?"#":Array.from(t.name)[0],"avatar"),title,text);
+        if(browse){
+          if(t.date)row.append(create("time",new Date(t.date*1000).toLocaleTimeString("ru",{hour:"2-digit",minute:"2-digit"})));
+          if(t.unread)row.append(create("em",t.unread));
+        }
         if(!browse&&t.hidden)row.disabled=true;
         list.append(row);
       }
       cursor=page.next;
       if(cursor){more.disabled=false;more.textContent="Ещё темы";list.append(more)}
-      if(!list.querySelector("[data-topic]")&&!cursor)list.append(create("p","Темы не найдены","empty"));
-    }catch(e){if(id===dialogRun){more.remove();warn(e)}}
+      if(!list.querySelector('[data-topic]:not([data-topic="0"])')&&!cursor)list.append(create("p","Темы не найдены","empty"));
+      if(browse)selectTopic();
+    }catch(e){if(current()&&stamp===request){
+      if(browse){more.textContent="Не удалось загрузить темы · Повторить";more.disabled=false}
+      else{more.remove();warn(e)}
+    }}
   }
   input.oninput=()=>{request++;clearTimeout(timer);timer=setTimeout(()=>load(true),220)};
   load(true);
 }
 function browseTopics(c){
-  topics(c,t=>{picker.close();return openChat(c,t,true)},null,true);
+  forum=c;
+  if(c.id!==chat?.id)composer.hidden=true;
+  ui("forumName").textContent=c.name;
+  ui("list").classList.add("drilled");ui("search").hidden=true;ui("threadPanel").hidden=false;
+  if(matchMedia("(max-width:760px)").matches)ui("workspace").classList.remove("opened");
+  ui("threadBack").focus();
+  topics(c,t=>openChat(c,t,true),null,true);
 }
+ui("threadBack").onclick=()=>{
+  const row=ui("chats").querySelector('[data-cid="'+forum?.id+'"]');
+  hideTopics();row?.focus({preventScroll:true});
+};
+ui("threadPanel").onkeydown=e=>{if(e.key==="Escape"&&!ui("threadSearch").value)ui("threadBack").click()};
 topicButton.onclick=()=>browseTopics(chat);
 function formatted(m){
   const p=create("p"),text=m.body||"",tokens=m.entities||[];
@@ -630,8 +684,8 @@ function formatted(m){
   }
   return p;
 }
-function forwardFrom(m){
-  const related=[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source);
+function forwardFrom(m,single=false){
+  const related=single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source);
   const selected=new Set([m.mid]);
   function selectMore(){
     dialog("Выбери сообщения",()=>destinations());
@@ -675,6 +729,7 @@ function forwardFrom(m){
   async function preview(c,t){
     const id=dialog("Предпросмотр",()=>c.forum?topics(c,x=>preview(c,x),destinations):destinations());
     const payload={source:m.source,mids:related.filter(item=>selected.has(item.mid)).flatMap(item=>(item.parts||[item]).map(x=>x.mid)),target:c.id,topic:t?.id||0};
+    if(single)payload.single=true;
     pickerBody.append(create("p","Проверяем права и оригиналы…","empty"));
     try{
       const data=await api("/api/forward/preview",payload);
@@ -720,4 +775,188 @@ function forwardFrom(m){
   return destinations();
 }
 
+const composer=ui("composer"),inputText=ui("messageText"),sendText=ui("sendText");
+const drafts=new Map();
+let sendContext=null;
+function resizeText(){
+  inputText.style.height="auto";
+  inputText.style.height=Math.min(inputText.scrollHeight,160)+"px";
+  sendText.disabled=!sendContext||sendContext.draft.busy||!inputText.value.trim();
+}
+async function prepareComposer(id,c,tid){
+  if(c.forum&&!tid)return;
+  const address={target:c.id,topic:tid};
+  const key=c.id+"/"+tid;
+  try{
+    const data=await api("/api/compose",address);
+    if(epoch!==id||!data.stamp)return;
+    const draft=drafts.get(key)||{text:""};
+    sendContext={address,key,draft,data,id};
+    const atBottom=sc.scrollHeight-sc.scrollTop-sc.clientHeight<8;
+    composer.hidden=!!forum&&forum.id!==c.id;
+    inputText.value=draft.text;
+    inputText.readOnly=!!draft.busy;
+    inputText.placeholder=c.channel?"Публикация…":"Сообщение…";
+    ui("senderName").textContent="Отправитель · "+data.sender+" → "+[data.target||chatName(c),data.topic].filter(Boolean).join(" / ");
+    ui("sendInfo").textContent=draft.notice||"";
+    resizeText();if(atBottom)sc.scrollTop=sc.scrollHeight;
+  }catch(e){
+    if(epoch!==id)return;
+    if(e.status===409){ui("desc").textContent=e.message;return}
+    composer.hidden=false;inputText.readOnly=true;inputText.value="";sendText.disabled=true;ui("senderName").textContent="";
+    ui("sendInfo").replaceChildren(button("Повторить проверку прав",()=>prepareComposer(id,c,tid)));
+  }
+}
+inputText.oninput=()=>{
+  if(!sendContext)return;
+  const {key,draft}=sendContext;
+  draft.text=inputText.value;draft.request=null;draft.notice="";
+  ui("sendInfo").textContent="";
+  if(draft.text)drafts.set(key,draft);else drafts.delete(key);
+  resizeText();
+};
+inputText.onkeydown=e=>{
+  if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!sendText.disabled&&!e.repeat)composer.requestSubmit()}
+};
+composer.onsubmit=async e=>{
+  e.preventDefault();
+  const ctx=sendContext;
+  if(!ctx||composer.hidden||ctx.draft.busy||!ctx.draft.text.trim())return;
+  const {draft,key,address,data}=ctx;
+  if(Array.from(draft.text).length>data.limit){ui("sendInfo").textContent="Лимит сообщения · "+data.limit;return}
+  draft.busy=true;inputText.readOnly=true;sendText.disabled=true;
+  ui("sendInfo").textContent="Отправляем…";
+  draft.request??=crypto.randomUUID().replaceAll("-","");
+  let success=false;
+  try{
+    let result=await api("/api/send",{...address,stamp:data.stamp,text:draft.text,request_id:draft.request});
+    const ticket=result.ticket;
+    for(let i=0;i<12&&["pending","checking"].includes(result.states[0]);i++){
+      await new Promise(r=>setTimeout(r,800));
+      result=await api("/api/forward/status",{ticket});
+    }
+    success=result.states[0]==="sent";
+    if(success){
+      draft.text="";draft.request=null;draft.notice="";drafts.delete(key);
+    }else if(result.states[0]==="failed"){
+      draft.request=null;draft.notice="Telegram отклонил отправку. Текст сохранён.";
+    }else draft.notice="Нет подтверждения. Проверь чат перед повтором.";
+  }catch(e){
+    draft.notice=e.status===409?e.message:"Нет подтверждения. Проверь чат перед повтором.";
+  }finally{
+    draft.busy=false;
+    if(sendContext?.draft===draft){
+      ui("sendInfo").textContent=draft.notice||"✓ Отправлено";
+      inputText.readOnly=false;inputText.value=draft.text;resizeText();inputText.focus();
+      if(success&&sc.scrollHeight-sc.scrollTop-sc.clientHeight<200&&!loading){
+        const current=epoch;
+        page("after").then(()=>{if(epoch===current)sc.scrollTop=sc.scrollHeight}).catch(error);
+      }
+    }
+  }
+};
+const viewer=ui("viewer"),canvas=ui("canvas");
+let gallery=null;
+function lightbox(item,post){
+  clearTimeout(viewTimer);
+  const context=new Map(),items=new Map();
+  for(const node of posts.querySelectorAll("article[data-mid]")){
+    const m=node.message;
+    if(m?.source!==item.source)continue;
+    for(const part of m.parts||[m]){
+      if(!/^(image|video)\//.test(part.media?.mime))continue;
+      context.set(part.mid,m);
+      if(!news||m===post)items.set(part.mid,part);
+    }
+  }
+  const keys=[...items.keys()];
+  gallery={context,items,source:item.source,tid:topic?.id||0,edge:[keys[0],keys.at(-1)],done:[false,false],revealed:new Set([item.mid])};
+  viewer.showModal();showMedia(item);
+}
+function showMedia(item){
+  const g=gallery;
+  g.item=item;
+  ui("mediaStatus").textContent="";
+  const m=g.context.get(item.mid)||item;
+  const video=item.media.mime.startsWith("video");
+  const show=()=>{
+    g.revealed.add(item.mid);
+    const el=create(video?"video":"img");
+    if(video){el.controls=true;el.playsInline=true;el.preload="metadata"}
+    else el.alt="Фотография";
+    el.onerror=()=>{if(el.isConnected)canvas.replaceChildren(button("Загрузить ещё раз",show))};
+    el.src="/media/"+item.source+"/"+item.mid;
+    canvas.replaceChildren(el);
+  };
+  canvas.querySelector("video")?.pause();
+  if(item.media.spoiler&&!g.revealed.has(item.mid))canvas.replaceChildren(button("Показать вложение",show));else show();
+  const name=m.forwarded?.name||m.name||(chat?.channel?chat.name:m.author?.name)||(m.out?"Вы":chat?.name);
+  const date=new Date(item.published*1000).toLocaleString("ru",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+  const group=m.parts?.length?" · "+(m.parts.findIndex(p=>p.mid===item.mid)+1)+" из "+m.parts.length:"";
+  ui("mediaMeta").replaceChildren(create("b",(video?"Видео":"Фотография")+group),create("small",[name,date].filter(Boolean).join(" · ")));
+  const caption=item.body?item:(m.parts||[m]).find(p=>p.body);
+  ui("caption").replaceChildren(...(caption?[formatted(caption)]:[]));
+  const save=ui("saveMedia");
+  save.hidden=!!chat?.protected||!item.saveable;
+  save.href="/media/download/"+item.source+"/"+item.mid+"?topic="+g.tid;
+  ui("shareMedia").hidden=!!chat?.protected;
+  updateArrows(g);
+}
+function adjacent(g,side){
+  const ids=[...g.items.keys()].sort((a,b)=>Number(a)-Number(b));
+  return g.items.get(ids[ids.indexOf(g.item.mid)+(side?1:-1)]);
+}
+function updateArrows(g){
+  [ui("prevMedia"),ui("nextMedia")].forEach((el,i)=>{
+    el.disabled=!!g.busy||!!(g.done[i]&&!adjacent(g,i));
+  });
+}
+async function moveMedia(side){
+  const g=gallery;
+  if(!g||g.busy)return;
+  g.busy=true;updateArrows(g);
+  try{
+    let next=adjacent(g,side);
+    for(let page=0;page<5&&!next&&!g.done[side];page++){
+      const anchor=g.edge[side];
+      ui("mediaStatus").textContent="Поиск вложений…";
+      const data=await api("/api/gallery/"+g.source+"/"+anchor+"?newer="+side+"&topic="+g.tid+(!side&&g.inclusive?"&inclusive=true":""));
+      if(g!==gallery)return;
+      if(!side)g.inclusive=data.inclusive;
+      for(const x of data.items)if(!g.items.has(x.mid))g.items.set(x.mid,x);
+      const cursor=data.cursor;
+      if(!cursor||(side?Number(cursor)<=Number(anchor):Number(cursor)>=Number(anchor)))g.done[side]=true;
+      else g.edge[side]=cursor;
+      next=adjacent(g,side);
+    }
+    if(next)showMedia(next);
+    else if(!g.done[side])ui("mediaStatus").textContent="Нажми стрелку ещё раз, чтобы продолжить поиск";
+    else ui("mediaStatus").textContent=side?"Последнее вложение":"Первое вложение";
+  }catch{
+    if(g===gallery)ui("mediaStatus").textContent="Не удалось загрузить. Повтори попытку.";
+  }finally{g.busy=false;if(g===gallery)updateArrows(g)}
+}
+ui("prevMedia").onclick=()=>moveMedia(0);
+ui("nextMedia").onclick=()=>moveMedia(1);
+ui("exitMedia").onclick=()=>viewer.close();
+ui("shareMedia").onclick=()=>{
+  const item=gallery.item;
+  viewer.close();forwardFrom(item,true).catch(error);
+};
+viewer.onclose=()=>{
+  if(viewer.open)return;
+  gallery=null;canvas.querySelector("video")?.pause();canvas.replaceChildren();schedule();
+};
+viewer.onkeydown=e=>{
+  if(e.target.tagName==="VIDEO")return;
+  if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();moveMedia(e.key==="ArrowRight"?1:0)}
+};
+let touch;
+canvas.ontouchstart=e=>{touch=e.touches.length===1?e.touches[0]:null};
+canvas.ontouchend=e=>{
+  if(!touch)return;
+  const point=e.changedTouches[0],dx=point.clientX-touch.clientX,dy=point.clientY-touch.clientY;
+  if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy)*1.6)moveMedia(dx<0?1:0);
+  touch=null;
+};
 boot().catch(error);

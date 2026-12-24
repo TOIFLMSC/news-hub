@@ -7,6 +7,7 @@ import shutil
 import time
 from contextlib import suppress
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from . import albums, store
 from .dialogs import Dialogs, forum_id, topic_summary
@@ -28,6 +29,8 @@ def eligible(m):
 
 
 def body(msg):
+    if msg.get("restriction_info"):
+        return "Содержимое ограничено Telegram"
     data = msg.get("content", {})
     field = data.get("text") or data.get("caption") or {}
     if isinstance(field, dict) and field.get("text"):
@@ -44,7 +47,7 @@ def body(msg):
 
 def media(msg):
     c = msg["content"]
-    if c.get("is_secret") or msg.get("self_destruct_type"):
+    if c.get("is_secret") or msg.get("self_destruct_type") or msg.get("restriction_info"):
         return None
     if c["@type"] == "messagePhoto":
         sizes = [s for s in c["photo"]["sizes"] if s["type"] not in ("i", "t")]
@@ -84,10 +87,12 @@ def present(msg):
         "kind": data["@type"],
         "album": str(msg.get("media_album_id", "0")),
         "out": msg.get("is_outgoing", False),
+        "saveable": bool(msg.get("can_be_saved") and not msg.get("restriction_info")),
         "rateable": bool(eligible(msg)),
         "topic": forum_id(msg),
         "entities": (data.get("text") or data.get("caption") or {}).get("entities", [])
-        if isinstance(data.get("text") or data.get("caption"), dict)
+        if not msg.get("restriction_info")
+        and isinstance(data.get("text") or data.get("caption"), dict)
         else [],
     }
     media_info = media(msg)
@@ -162,7 +167,8 @@ class Reader:
         self.tg = tg
         self.path = tg.path
         self.call = tg.call
-        self.file_lock = asyncio.Lock()
+        self.file_locks = WeakValueDictionary()
+        self.file_slots = asyncio.Semaphore(3)
         self.chat_lock = asyncio.Lock()
         self.clear()
 
@@ -369,10 +375,10 @@ class Reader:
 
     async def switch(self, cid, topic=0):
         async with self.chat_lock:
-            if topic:
-                await self.dialogs.topic(cid, topic)
+            info = await self.dialogs.topic(cid, topic) if topic else None
             await self._switch(cid)
             self.topic = topic
+            return info
 
     async def _switch(self, cid):
         if self.opened and self.opened != cid:
@@ -430,14 +436,14 @@ class Reader:
             result["rateable"] = all(eligible(x) for x in parts)
         return result
 
-    async def history(self, cid, anchor, direction, topic=0):
+    async def history(self, cid, anchor, direction, topic=0, topic_info=None):
         if direction != "inspect" and (cid != self.opened or self.topic != topic):
             raise TelegramError(409)
         if cid not in self.chats:
             raise TelegramError(404)
         c = dict(self.chats[cid])
         if topic:
-            info = topic_summary(await self.dialogs.topic(cid, topic))
+            info = topic_summary(topic_info or await self.dialogs.topic(cid, topic))
             c.update(boundary=int(info["boundary"]), unread=info["unread"])
         if not anchor and direction == "first" and c["unread"]:
             anchor = c["boundary"] or 0
@@ -459,7 +465,7 @@ class Reader:
         msgs = await page(anchor, -39 if newer else (-20 if anchor and direction == "first" else 0))
         if not newer:
             # TDLib may initially return just the one cached last message.
-            for _ in range(3):
+            for _ in range(1 if direction == "first" else 3):
                 if not msgs or len(msgs) >= 18:
                     break
                 low = min(m["id"] for m in msgs)
@@ -608,7 +614,8 @@ class Reader:
         return {"labels": keys, "texts": fresh}
 
     async def chunk(self, file_id, start, count, avatar=False):
-        async with asyncio.Lock() if avatar else self.file_lock:
+        lock = self.file_locks.setdefault(file_id, asyncio.Lock())
+        async with lock, asyncio.Lock() if avatar else self.file_slots:
             if shutil.disk_usage(Path(self.tg.config["files_directory"])).free < 16 * 1024**2:
                 raise TelegramError(507)
             try:

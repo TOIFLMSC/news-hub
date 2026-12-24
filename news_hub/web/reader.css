@@ -120,7 +120,10 @@ aside{width:100%}#folders{width:82px}
 blockquote{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:inherit}
 article a{color:#79caff;text-decoration:none}article a:hover{text-decoration:underline}
 article code{background:#0e16218f;border-radius:4px;white-space:pre-wrap;padding:1px 4px}
-#posts button.spoiler{color:transparent;background:#71869b;padding:0 3px;user-select:none;font:inherit}
+#posts button.spoiler,#viewer #caption button.spoiler,.preview button.spoiler{display:inline;min-width:0;height:auto;color:transparent;background:#71869b;padding:0 3px;user-select:none;font:inherit;border-radius:3px;text-shadow:none}
+button.spoiler *{visibility:hidden}
+#caption p{margin:0;white-space:pre-wrap}
+#caption a{color:#94d4ff!important;display:inline!important;background:none!important;padding:0!important}
 .votes{display:flex;flex-wrap:wrap;gap:3px}
 #posts footer button.forward{margin-left:auto;display:grid;place-items:center;min-width:36px;height:34px}
 /* Conversation messages */
@@ -156,4 +159,75 @@ article.bubble{max-width:89%}
 .votes{max-width:calc(100% - 44px)}
 #posts .votes button{font-size:12px}
 #picker{max-height:94dvh}
+}
+/* Group topics share the dialog column */
+#list{position:relative;overflow:hidden}
+#list.drilled #chats{width:68px;overflow-x:hidden}
+#list.drilled #chats button{padding-inline:10px;position:relative}
+#list.drilled #chats :is(b,small){display:none}
+#list.drilled #chats em{position:absolute;grid-area:auto;right:4px;bottom:4px;max-width:calc(100% - 5px);overflow:hidden;padding:0 5px;border:1px solid var(--panel)}
+#threadPanel{display:flex;flex-direction:column;position:absolute;inset:0 0 0 68px;background:var(--panel);border-left:1px solid var(--line);animation:drill .18s ease-out}
+@keyframes drill{from{transform:translateX(100%)}}
+@media(prefers-reduced-motion:reduce){#threadPanel{animation:none}}
+.threadTitle{display:flex;align-items:center;gap:5px;min-height:54px;padding-right:10px}
+.threadTitle b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#threadBack{font-size:22px;color:var(--sub)}
+#threadSearch{margin:0 10px 6px;border-radius:20px}
+#threads{padding:0}
+#threads button{width:100%;border-radius:0}
+#threads .choice{grid-template-columns:30px minmax(0,1fr) auto;gap:2px 8px;padding:10px 8px}
+#threads .avatar{height:30px;width:30px;font-size:15px;background:#365c76}
+#threads .choice:nth-child(3n) .avatar{background:#32695e}
+#threads .choice:nth-child(3n+1) .avatar{background:#655080}
+#threads time{grid-column:3;grid-row:1}
+#threads em{grid-column:3;grid-row:2;font:600 12px/18px "Segoe UI",sans-serif;background:var(--blue);color:#102332;justify-self:end;border-radius:15px;min-width:18px;padding:0 4px;text-align:center}
+#threads button:hover:not(.selected){background:#1b2a3a}
+#threads .selected{background:var(--sel);box-shadow:inset 3px 0 var(--blue)}
+#threads .selected small,#threads .selected time{color:#dfedfa}
+#threads .choice:not(:has(em)) small{grid-column:2/4}
+#threads .choice:not(:has(time)) b{grid-column:2/4}
+@media(min-width:761px){aside:has(.drilled){width:clamp(410px,36%,490px)}}
+@media(max-width:540px){aside:has(.drilled) #folders{display:none}#list.drilled #chats{width:58px}#list.drilled #chats button{padding:10px 5px}#threadPanel{left:58px}#threads .choice{gap:2px 6px}}
+/* Channel and original appear together */
+.origin{flex-direction:row;align-items:center;flex-wrap:wrap;gap:0 5px;padding:0 14px;margin:0 0 7px;background:none;border:none}
+.by:has(+.origin){padding-bottom:0}
+.bubble .origin{padding-inline:12px;margin-top:2px}
+.origin button,.origin b{text-align:left}
+#workspace:not(.feed) #bar{min-height:58px}
+#bar #desc{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#composer{background:var(--panel);border-top:1px solid var(--line);padding:6px 12px max(7px,env(safe-area-inset-bottom))}
+#composer>div,#composer>small{max-width:860px;margin:auto}
+#composer>div{display:flex;gap:8px;align-items:flex-end}
+#composer>small{display:block;color:var(--sub);font-size:12px;padding:0 8px;overflow-wrap:anywhere}
+#messageText{resize:none;font:inherit;color:inherit;flex:1;min-width:0;border:0;background:transparent;padding:10px 8px;min-height:44px;max-height:min(160px,28dvh)}
+#sendText{width:44px;height:44px;padding:9px}
+#sendText:disabled{opacity:.45;cursor:default}
+.tile{position:relative}
+#posts .tile .expand{position:absolute;right:6px;top:6px;background:#061421ae;color:white;font-size:22px;line-height:1;padding:8px}
+/* Full screen viewer */
+#viewer{margin:0;border:none;background:#05080be8;color:#fff;padding:0;width:100%;height:100%;max-height:none;max-width:none;overflow:hidden}
+#viewer::backdrop{background:transparent}
+#canvas{position:absolute;inset:0;display:grid;place-items:center}
+#canvas img,#canvas video{max-height:100dvh;max-width:100vw;object-fit:contain}
+#canvas video{max-height:calc(100dvh - 100px);margin-bottom:74px}
+#viewer button,#viewer a{color:white;display:grid;place-items:center;min-width:44px;height:44px;cursor:pointer;padding:6px;border-radius:50%;background:#0003;text-shadow:0 1px 4px black}
+#viewer :is(button,a):hover{background:#0009}
+#viewer button:disabled{opacity:.2;cursor:default}
+#viewer svg{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;width:26px;filter:drop-shadow(0 1px 2px #000)}
+#viewer>button{position:absolute;top:calc(50% - 22px)}
+#viewer #exitMedia{right:15px;top:15px;font-size:31px;line-height:1}
+#prevMedia{left:16px}#nextMedia{right:16px}
+#mediaBar{position:absolute;inset:auto 0 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr);gap:10px;align-items:end;padding:34px 18px 14px;background:linear-gradient(transparent,#000b);pointer-events:none}
+#mediaMeta small{display:block;color:#e3e9f3}
+#mediaMeta>*{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;display:block;text-shadow:0 1px 3px black}
+#caption:not(:empty){padding:6px 12px;background:#0009;justify-self:center;border-radius:6px;max-height:15dvh;overflow:auto;overflow-wrap:anywhere;pointer-events:auto}
+#mediaActions{display:flex;gap:6px;justify-self:end;pointer-events:auto}
+#mediaStatus:not(:empty){position:absolute;top:15px;left:12px;right:70px;font-size:14px;text-shadow:0 1px 3px black}
+@media(max-width:760px){
+#mediaBar{grid-template-columns:minmax(0,1fr) auto;padding:28px 8px 10px;font-size:14px}
+#caption{grid-column:1/3;grid-row:1}
+#prevMedia{left:4px}#nextMedia{right:4px}
+#mediaMeta small{font-size:12px}
+#canvas:has(video)~#mediaBar #caption{display:none}
+#bar>.avatar{flex-shrink:0}
 }
