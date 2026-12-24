@@ -67,5 +67,6 @@ footer svg{width:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-line
 aside{width:100%}#folders{width:82px}
 #workspace:not(.opened) #reader,#workspace.opened aside{display:none}
 #back{display:block;font-size:28px;padding:0 9px;color:var(--blue)}#bar{padding:0 8px;height:58px}#toggle{font-size:12px;max-width:110px;padding:2px}
+.feed #title{display:none}.feed #bar{height:32px;padding:0 14px}.feed #desc{font-size:13px}
 #posts{padding:10px 7px 40px}article p{padding:10px 12px}#posts footer button{font-size:13px}
 }

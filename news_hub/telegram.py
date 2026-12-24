@@ -103,6 +103,11 @@ class Telegram:
         self.reader = asyncio.create_task(self.receive())
         self.send("getOption", name="version")
         self.send("getOption", name="commit_hash")
+        self.send(
+            "setOption",
+            name="store_all_files_in_files_directory",
+            value={"@type": "optionValueBoolean", "value": True},
+        )
 
     async def close(self):
         self.stopping = True
@@ -140,7 +145,7 @@ class Telegram:
                         )
                 elif event.get("@extra") in (1, 2) and event["@type"] == "optionValueString":
                     setattr(self, "version" if event["@extra"] == 1 else "commit", event["value"])
-                elif self.reader_state:
+                elif self.reader_state and event.get("@type", "").startswith("update"):
                     self.reader_state.update(event)
         finally:
             self.state = "closed"

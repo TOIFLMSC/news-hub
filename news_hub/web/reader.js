@@ -142,6 +142,7 @@ function reset(){
 async function switchView(feed){
   reset();news=feed;chat=null;const id=epoch;
   ui("workspace").classList.toggle("opened",feed);
+  ui("workspace").classList.toggle("feed",feed);
   $("aside").hidden=feed;
   ui("back").hidden=feed;
   ui("news").classList.toggle("selected",feed);ui("tg").classList.toggle("selected",!feed);
@@ -152,7 +153,7 @@ async function switchView(feed){
     empty("Собираем непрочитанное…");
     const [rows,status]=await Promise.all([api("/api/feed"),api("/api/status")]);
     if(id!==epoch)return;
-    ui("desc").textContent=status.sources+" в разборе · "+status.queued+" в очереди";
+    ui("desc").textContent="На разбор · "+status.sources+(status.queued?"  ·  В очереди "+status.queued:"");
     if(rows.length){
       posts.replaceChildren(...rows.map(article));
       posts.append(button("Обновить ленту",()=>switchView(true)));
@@ -241,7 +242,7 @@ function article(m){
   const el=create("article");
   el.dataset.mid=m.mid;el.dataset.source=m.source;
   const by=create("div",null,"by");
-  if(m.name)by.append(create("b",m.name));
+  if(news&&m.name)by.append(create("b",m.name));
   by.append(create("time",new Date(m.published*1000).toLocaleString("ru",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})));
   el.append(by);
   if(m.media){
@@ -259,7 +260,7 @@ function article(m){
   }
   if(m.body)el.append(create("p",m.body));
   else if(!m.media)el.append(create("p","Вложение доступно в Telegram","empty"));
-  if((news||chat?.channel)&&!m.out)actions(el,m);
+  if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(el,m);
   return el;
 }
 function actions(el,m){

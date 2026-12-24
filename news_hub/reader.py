@@ -74,6 +74,7 @@ def present(msg):
         "kind": data["@type"],
         "album": str(msg.get("media_album_id", "0")),
         "out": msg.get("is_outgoing", False),
+        "rateable": bool(eligible(msg)),
     }
     media_info = media(msg)
     if media_info:
@@ -157,9 +158,11 @@ class Reader:
             self.folders = {str(f["id"]): f["name"]["text"]["text"] for f in e["chat_folders"]}
         if typ == "updateNewChat":
             self.remember(e["chat"])
-        cid = e.get("chat_id") or e.get("message", {}).get("chat_id")
+        cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if typ == "updateChatHasProtectedContent":
+                c["protected"] = e["has_protected_content"]
             if typ == "updateChatPosition":
                 p = e["position"]
                 c["positions"][folder_key(p["list"])] = int(p["order"])
@@ -435,6 +438,10 @@ class Reader:
                 if len(data) != count:
                     raise TelegramError(502)
                 return data
+            except (TelegramError, asyncio.CancelledError):
+                with suppress(TelegramError):
+                    await self.call("cancelDownloadFile", file_id=file_id, only_if_pending=False)
+                raise
             finally:
                 with suppress(TelegramError):
                     await self.call("deleteFile", file_id=file_id)
