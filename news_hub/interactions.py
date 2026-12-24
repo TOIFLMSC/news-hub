@@ -1,6 +1,8 @@
 """Telegram reactions and message buttons, independent of private feed ratings."""
 
+import asyncio
 from collections import OrderedDict
+from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -15,10 +17,30 @@ class Reaction(BaseModel):
     selected: bool
 
 
+class MenuAction(BaseModel):
+    refund_warning_accepted: bool = False
+    action: Literal["pin", "pinSelf", "unpin", "deleteSelf", "deleteAll"]
+    stamp: str = Field(pattern="^[a-f0-9]{64}$")
+    topic: int = Field(default=0, ge=0, lt=2**31)
+
+
 class Click(BaseModel):
     row: int = Field(ge=0, lt=256)
     column: int = Field(ge=0, lt=64)
     revision: str = Field(max_length=64)
+
+
+def paid_post(m):
+    return bool(m.get("is_paid_star_suggested_post") or m.get("is_paid_gram_suggested_post"))
+
+
+def message_stamp(parts):
+    return fingerprint(
+        [
+            (m["chat_id"], m["id"], forum_id(m), m.get("edit_date"), paid_post(m), m["content"])
+            for m in parts
+        ]
+    ).hex()
 
 
 def key(t):
@@ -82,6 +104,7 @@ def summary(msg, dialogs):
     return {
         "reactions": reactions,
         "tags": bool(info.get("are_tags")),
+        "pinned": bool(msg.get("is_pinned")),
         "keyboard": keyboard(msg),
         "interactive": not msg.get("sending_state") and not msg.get("scheduling_state"),
     }
@@ -92,6 +115,8 @@ class Interactions:
         self.r = r
         self.emoji = []
         self.changes = OrderedDict()
+        self.edits = OrderedDict()
+        self.edit_floor = 0
         self.revision = 0
         self.busy = set()
 
@@ -99,7 +124,24 @@ class Interactions:
         typ = event["@type"]
         if typ == "updateActiveEmojiReactions":
             self.emoji = event["emojis"]
-        if typ in ("updateMessageInteractionInfo", "updateMessageEdited", "updateMessageContent"):
+        if typ in ("updateMessageEdited", "updateMessageContent", "updateMessageIsPinned") or (
+            typ == "updateDeleteMessages" and not event.get("from_cache")
+        ):
+            self.revision += 1
+            for mid in (
+                event["message_ids"] if typ == "updateDeleteMessages" else [event["message_id"]]
+            ):
+                pair = (event["chat_id"], mid)
+                self.edits[pair] = self.revision
+                self.edits.move_to_end(pair)
+                if len(self.edits) > 1024:
+                    _, self.edit_floor = self.edits.popitem(last=False)
+        if typ in (
+            "updateMessageInteractionInfo",
+            "updateMessageEdited",
+            "updateMessageContent",
+            "updateMessageIsPinned",
+        ):
             self.revision += 1
             pair = (event["chat_id"], event["message_id"])
             self.changes[pair] = self.revision
@@ -124,6 +166,113 @@ class Interactions:
         if not summary(m, self.r.dialogs).get("interactive"):
             raise HTTPException(403)
         return m
+
+    def check_open(self, cid, topic):
+        if (self.r.opened, self.r.topic) != (cid, topic):
+            raise HTTPException(409, "Чат или тема изменились.")
+
+    async def menu(self, cid, mid, topic, with_link=True, known=""):
+        self.check_open(cid, topic)
+        before = self.revision
+        msg = await self.current(cid, mid)
+        parts = await self.r.parts(msg) if int(msg.get("media_album_id") or 0) else [msg]
+        actual_topic = forum_id(msg) or 0
+        if not 1 <= len(parts) <= 10 or any(
+            m["chat_id"] != cid or (forum_id(m) or 0) != actual_topic for m in parts
+        ):
+            raise HTTPException(409, "Проверь тему сообщения.")
+        ids = [m["id"] for m in parts]
+        props = await asyncio.gather(
+            *(self.r.call("getMessageProperties", chat_id=cid, message_id=i) for i in ids)
+        )
+        p = props[ids.index(mid)]
+        link = None
+        if with_link and p.get("can_get_link"):
+            try:
+                res = await self.r.call(
+                    "getMessageLink",
+                    chat_id=cid,
+                    message_id=mid,
+                    media_timestamp=0,
+                    checklist_task_id=0,
+                    poll_option_id="",
+                    for_album=len(parts) > 1,
+                    in_message_thread=bool(
+                        actual_topic or (msg.get("topic_id") or {}).get("message_thread_id")
+                    ),
+                )
+                if res["link"].startswith("https://t.me/"):
+                    link = res["link"]
+            except TelegramError:
+                pass
+        self.check_open(cid, topic)
+        if before < self.edit_floor or any(self.edits.get((cid, i), 0) > before for i in ids):
+            raise HTTPException(409, "Сообщение изменилось во время проверки.")
+        chat = self.r.chats[cid]
+
+        def all_can(field):
+            return all(x.get(field, False) for x in props)
+
+        stamp = message_stamp(parts)
+        if known and known != stamp:
+            return {"changed": self.r.bundle(parts)}
+        return {
+            "ids": list(map(str, ids)),
+            "stamp": stamp,
+            "paid": any(paid_post(m) for m in parts),
+            "link": link,
+            "reply": p.get("can_be_replied", False),
+            "copy": not chat.get("protected") and all_can("can_be_saved"),
+            "forward": not chat.get("protected") and all_can("can_be_forwarded"),
+            "pin": p.get("can_be_pinned", False),
+            "pinned": msg.get("is_pinned", False),
+            "private": chat.get("private", False),
+            "self": not chat.get("supergroup") and all_can("can_be_deleted_only_for_self"),
+            "everyone": all_can("can_be_deleted_for_all_users"),
+        }
+
+    async def apply(self, cid, mid, command):
+        token = (cid, mid)
+        if token in self.busy:
+            raise HTTPException(409, "Действие уже выполняется.")
+        self.busy.add(token)
+        try:
+            rights = await self.menu(cid, mid, command.topic, False)
+            action = command.action
+            if rights["stamp"] != command.stamp:
+                raise HTTPException(409, "Сообщение изменилось. Открой меню заново.")
+            if action in ("deleteAll", "deleteSelf"):
+                if rights["paid"] and not command.refund_warning_accepted:
+                    raise HTTPException(409, "Подтверди предупреждение о возврате оплаты.")
+                revoke = action == "deleteAll"
+                if not rights["everyone" if revoke else "self"]:
+                    raise HTTPException(403)
+                await self.r.call(
+                    "deleteMessages",
+                    chat_id=cid,
+                    message_ids=list(map(int, rights["ids"])),
+                    revoke=revoke,
+                )
+            else:
+                if (
+                    not rights["pin"]
+                    or rights["pinned"] != (action == "unpin")
+                    or (action == "pinSelf" and not rights["private"])
+                ):
+                    raise HTTPException(409, "Закрепление изменилось или недоступно.")
+                if action == "unpin":
+                    await self.r.call("unpinChatMessage", chat_id=cid, message_id=mid)
+                else:
+                    await self.r.call(
+                        "pinChatMessage",
+                        chat_id=cid,
+                        message_id=mid,
+                        disable_notification=True,
+                        only_for_self=action == "pinSelf",
+                    )
+            return {"ok": True}
+        finally:
+            self.busy.discard(token)
 
     async def choices(self, cid, mid):
         res = await self.r.call(
@@ -216,6 +365,14 @@ class Interactions:
 
 
 def register(app, reader):
+    @app.get("/api/menu/{cid}/{mid}")
+    async def menu_info(cid: int, mid: int, topic: int = 0, known: str = ""):
+        return await reader().interactions.menu(cid, mid, topic, known=known)
+
+    @app.post("/api/menu/{cid}/{mid}")
+    async def menu_apply(cid: int, mid: int, command: MenuAction):
+        return await reader().interactions.apply(cid, mid, command)
+
     @app.get("/api/keyboard/{cid}")
     async def active_keyboard(cid: int):
         return {"keyboard": await reader().interactions.reply_keyboard(cid)}

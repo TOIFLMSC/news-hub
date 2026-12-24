@@ -56,7 +56,7 @@ async function poll(){
       ui("connection").textContent=a.connection==="Ready"?"":"Обновление…";
       if(!entered){
         entered=true;authState("Telegram подключён","");
-        ui("auth").hidden=true;ui("workspace").hidden=$("nav").hidden=false;
+        ui("auth").hidden=true;ui("workspace").hidden=$("nav").hidden=ui("appearance").hidden=false;
         await switchView(false);
       }
     }else{
@@ -175,8 +175,7 @@ async function refresh(){
   const d=await api("/api/chats?folder="+folder);
   if(id!==redraw||news)return;
   directory=d;
-  const choices=[["active","На разбор"],["main","Все чаты"],...Object.entries(d.folders),["archive","Архив"]];
-  ui("folders").replaceChildren(...choices.map(([key,name])=>folderButton(key,name)));
+  if(!drag)renderFolders();
   folderCounts(d.counts);watchUnread();
   renderDirectory();
   if(d.paused)ui("connection").textContent="Сбор приостановлен · мало места";
@@ -185,6 +184,7 @@ async function refresh(){
 ui("search").oninput=renderDirectory;
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  closeMenu();
   revision=0;
   replyMarkup=null;ui("botKeys").replaceChildren();ui("botKeys").hidden=true;
   firstReady=false;composer.hidden=true;sendContext=null;
@@ -201,6 +201,7 @@ function reset(){
 async function switchView(feed){
   hideTopics();
   reset();news=feed;chat=null;const id=epoch;
+  applyWallpaper();
   ui("workspace").classList.toggle("opened",feed);
   ui("workspace").classList.toggle("feed",feed);
   $("aside").hidden=feed;
@@ -234,6 +235,7 @@ async function openChat(c,t=null,chosen=false){
   if(c.forum&&!chosen){browseTopics(c);return}
   if(!c.forum)hideTopics();
   reset();const id=epoch;chat=c;topic=t;
+  applyWallpaper();
   topicButton.hidden=!c.forum;heading(c);
   ui("workspace").classList.add("opened");
   ui("title").textContent=t?t.name:chatName(c);
@@ -326,6 +328,7 @@ async function page(dir){
       prepareComposer(id,c,tid);
     }
     if(nodes.length||(dir==="after"&&!topEnd&&sc.scrollTop<135))schedule();
+    if(dir==="first"&&nodes.length)preload();
   }catch(e){
     if(id!==epoch)return;
     if(dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>openChat(c,topic,true)))}
@@ -640,6 +643,7 @@ function article(m){
     by.insertBefore(reply,by.querySelector(".react"));
   }
   if(!footer.children.length)footer.remove();
+  if(!news&&m.interactive)messageControls(el,by,m);
   return el;
 }
 
@@ -695,6 +699,7 @@ function preload(){
     if(!photo&&behind>0&&el.paused)continue;
     if(!photo&&videos++>0&&ahead>0){if(el.paused)unload(el);continue}
     if(!photo)el.preload="auto";
+    else el.fetchPriority=fraction>0?"high":"low";
     if(!el.hasAttribute("src"))el.src=el.dataset.url;
     if(el.tagName!=="VIDEO")continue;
     if(!el.controls&&fraction>0)playVisible(el);
@@ -708,7 +713,7 @@ function preload(){
   if(best)playVisible(best);
 }
 function canRead(){
-  return !document.hidden&&sc.clientWidth>0&&sc.clientHeight>0&&!picker.open&&!viewer.open&&(news||firstReady);
+  return !document.hidden&&sc.clientWidth>0&&sc.clientHeight>0&&!picker.open&&!viewer.open&&!contextBox.open&&(news||firstReady);
 }
 // Keep both scroll extremes between batches, even during a quick reversal.
 // A history prepend, resize or jump starts a new interval.
@@ -780,22 +785,24 @@ document.addEventListener("visibilitychange",()=>{
   schedule();
 });
 setInterval(()=>{
-  if(!entered||document.hidden||news||picker.open||viewer.open)return;
+  if(!entered||document.hidden||news||picker.open||viewer.open||contextBox.open||drag)return;
   refresh().catch(()=>{});
   if(chat&&end&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
 },30000);
 const picker=ui("picker"),pickerBody=ui("pickerBody"),topicButton=ui("topics");
 let topic=null,dialogRun=0;
-const icons=new Map(),pendingIcons=new Map();
-const photoLoader=new IntersectionObserver(entries=>{
-  for(const {target:img,isIntersecting} of entries){
-    if(!isIntersecting||!img.isConnected)continue;
+const icons=new Map(),pendingIcons=new Map(),iconQueue=new Set();
+function fillIcons(){
+  for(const img of iconQueue){
+    if(pendingIcons.size>=2)break;
+    iconQueue.delete(img);
+    if(!img.isConnected)continue;
     photoLoader.unobserve(img);
     const path=img.dataset.photo;
     if(!pendingIcons.has(path)){
       const hit=icons.get(path);
       if(hit)img.src=hit;
-      else pendingIcons.set(path,fetch(path,{cache:"no-store"}).then(async r=>{
+      else pendingIcons.set(path,fetch(path,{cache:"no-store",priority:"low"}).then(async r=>{
         if(!r.ok)throw Error();
         const url=URL.createObjectURL(await r.blob());
         icons.set(path,url);
@@ -804,11 +811,20 @@ const photoLoader=new IntersectionObserver(entries=>{
           URL.revokeObjectURL(icons.get(k));icons.delete(k);
         }
         return url;
-      }).finally(()=>pendingIcons.delete(path)));
+      }).finally(()=>{pendingIcons.delete(path);fillIcons()}));
     }
     pendingIcons.get(path)?.then(url=>{if(img.isConnected)img.src=url}).catch(()=>img.remove());
   }
-},{rootMargin:"100px"});
+}
+const photoLoader=new IntersectionObserver(entries=>{
+  for(const {target:img,isIntersecting} of entries){
+    if(!isIntersecting||!img.isConnected){iconQueue.delete(img);continue}
+    const hit=icons.get(img.dataset.photo);
+    if(hit){img.src=hit;photoLoader.unobserve(img)}
+    else iconQueue.add(img);
+  }
+  fillIcons();
+},{rootMargin:"60px"});
 function portrait(c){
   const el=create("span",c.saved?"★":Array.from(c.name||"?")[0],"avatar");
   el.setAttribute("aria-hidden","true");
@@ -823,7 +839,7 @@ function portrait(c){
 }
 function clearPhotos(parent){
   for(const node of parent.querySelectorAll(".quote")){replyLoader.unobserve(node);replyQueue.delete(node)}
-  for(const img of parent.querySelectorAll("[data-photo]"))photoLoader.unobserve(img);
+  for(const img of parent.querySelectorAll("[data-photo]")){photoLoader.unobserve(img);iconQueue.delete(img)}
 }
 function heading(c){
   const old=ui("bar").querySelector(".avatar");
@@ -974,7 +990,7 @@ function formatted(m){
   }
   return p;
 }
-function forwardFrom(m,single=false){
+function forwardFrom(m,single=false,select=false){
   const related=single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source);
   const selected=new Set([m.mid]);
   function selectMore(){
@@ -1062,7 +1078,7 @@ function forwardFrom(m,single=false){
       pickerBody.replaceChildren(target,list,send);
     }catch(e){if(id===dialogRun){pickerBody.replaceChildren();warn(e)}}
   }
-  return destinations();
+  return select?selectMore():destinations();
 }
 
 const composer=ui("composer"),inputText=ui("messageText"),sendText=ui("sendText");
@@ -1409,7 +1425,8 @@ async function updateArticle(el,m){
   if(!el.isConnected)return;
   const fresh=await api("/api/updated/"+ref(m));
   if(!el.isConnected||el.reacting||fresh.mid!==(m.interactionId||m.mid)||fresh.source!==m.source)return;
-  if(!m.parts&&((m.kind==="messageText"&&
+  updatePin(el,m,fresh.pinned);
+  if(!m.parts&&(m.menuStamp!==fresh.menuStamp||(m.kind==="messageText"&&
      (m.body!==fresh.body||JSON.stringify(m.entities)!==JSON.stringify(fresh.entities)||
      JSON.stringify(m.link)!==JSON.stringify(fresh.link)))||
      m.keyboard?.revision!==fresh.keyboard?.revision)){
@@ -1496,4 +1513,351 @@ async function setKeyboard(mid){
     box.hidden=false;
   }catch{if(id===epoch)replyMarkup=null}
 }
+// Folder order is local to this browser. Keep Telegram's order for new folders.
+const rail=ui("folders");
+let drag=null;
+function preference(key,fallback){
+  try{return JSON.parse(localStorage.getItem("hub."+key))??fallback}catch{return fallback}
+}
+function remember(key,value){
+  try{localStorage.setItem("hub."+key,JSON.stringify(value));return true}
+  catch{toast("Браузер не сохранил настройку");return false}
+}
+function renderFolders(){
+  const names={...directory.folders,active:"На разбор",main:"Все чаты",archive:"Архив"};
+  const initial=["active",...(directory.order||["main",...Object.keys(directory.folders)]),"archive"];
+  const order=[...new Set([...preference("folders",[]),...initial])].filter(k=>Object.hasOwn(names,k));
+  const top=rail.scrollTop;
+  rail.replaceChildren(...order.map(key=>folderButton(key,names[key])));
+  rail.scrollTop=top;
+  folderCounts(directory.counts);
+}
+function saveFolders(){
+  remember("folders",[...rail.children].map(b=>b.dataset.folder));
+}
+rail.addEventListener("keydown",e=>{
+  const row=e.target.closest("button");
+  if(!row||!e.altKey||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  e.preventDefault();
+  if(e.key==="ArrowUp")row.previousElementSibling?.before(row);
+  else row.nextElementSibling?.after(row);
+  row.focus();saveFolders();
+});
+rail.addEventListener("pointerdown",e=>{
+  const row=e.target.closest("button");
+  if(!row||e.button||!e.isPrimary||drag)return;
+  if(e.pointerType==="touch"&&!e.target.closest(".folderIcon"))return;
+  const d=drag={row,pointer:e.pointerId,start:e.clientY,y:e.clientY};
+  row.setPointerCapture(d.pointer);
+  d.timer=setTimeout(beginDrag,260);
+});
+function beginDrag(){
+  const d=drag;
+  if(!d||d.ghost)return;
+  d.ghost=d.row.cloneNode(true);d.ghost.className="folderGhost";
+  d.ghost.disabled=true;d.ghost.setAttribute("aria-hidden","true");
+  d.ghost.removeAttribute("data-folder");
+  const rect=d.row.getBoundingClientRect();
+  Object.assign(d.ghost.style,{left:rect.left+"px",width:rect.width+"px",height:rect.height+"px"});
+  document.body.append(d.ghost);
+  d.row.classList.add("moving");d.offset=d.start-rect.top;
+  function move(){
+    if(d!==drag)return;
+    d.ghost.style.top=d.y-d.offset+"px";
+    const area=rail.getBoundingClientRect();
+    if(d.y<area.top+35)rail.scrollTop-=9;
+    else if(d.y>area.bottom-35)rail.scrollTop+=9;
+    const rows=[...rail.children].filter(row=>row!==d.row);
+    const before=rows.find(row=>{const r=row.firstElementChild.getBoundingClientRect();return d.y<r.top+r.height/2});
+    if(d.row.nextElementSibling!==(before||null)){
+      rail.insertBefore(d.row,before||null);
+      rail.setPointerCapture(d.pointer);
+    }
+    d.frame=requestAnimationFrame(move);
+  }
+  move();
+}
+rail.addEventListener("pointermove",e=>{
+  if(!drag||drag.pointer!==e.pointerId)return;
+  drag.y=e.clientY;
+  if(Math.abs(drag.y-drag.start)>6)beginDrag();
+});
+let ignoreDrop=false;
+function endDrag(cancel){
+  const d=drag;if(!d)return;
+  drag=null;clearTimeout(d.timer);
+  if(!d.ghost)return;
+  cancelAnimationFrame(d.frame);d.ghost.remove();d.row.classList.remove("moving");
+  if(cancel)renderFolders();else saveFolders();
+  ignoreDrop=true;setTimeout(()=>ignoreDrop=false,300);
+}
+window.addEventListener("pointerup",e=>{if(drag?.pointer===e.pointerId)endDrag(false)},true);
+window.addEventListener("pointercancel",e=>{if(drag?.pointer===e.pointerId)endDrag(true)},true);
+window.addEventListener("blur",()=>endDrag(true));
+document.addEventListener("keydown",e=>{if(e.key==="Escape")endDrag(true)});
+rail.addEventListener("click",e=>{if(ignoreDrop&&e.detail){e.stopPropagation();ignoreDrop=false}},true);
+rail.oncontextmenu=e=>{if(drag)e.preventDefault()};
+const themes={mist:"Дымка",day:"День",night:"Ночь",glass:"Liquid Glass"};
+const papers={plain:"Без узора",coast:"Прибой",lilac:"Сирень",dawn:"Рассвет",sky:"Сумерки"};
+let theme=preference("theme","mist"),wallRun=0,wallURL;
+if(!Object.hasOwn(themes,theme))theme="mist";
+document.documentElement.dataset.theme=theme;
+function paperOf(cid){
+  return preference("wall."+cid,"default");
+}
+function localImage(cid,file){
+  return new Promise((resolve,reject)=>{
+    const open=indexedDB.open("hub.wallpapers",1);
+    open.onupgradeneeded=()=>open.result.createObjectStore("images");
+    open.onerror=()=>reject(open.error);
+    open.onsuccess=()=>{
+      const db=open.result,tx=db.transaction("images",file===undefined?"readonly":"readwrite");
+      const store=tx.objectStore("images");
+      const req=file===undefined?store.get(cid):file?store.put(file,cid):store.delete(cid);
+      tx.oncomplete=()=>{db.close();resolve(req.result)};
+      tx.onabort=()=>{db.close();reject(tx.error)};
+    };
+  });
+}
+async function applyWallpaper(){
+  const id=++wallRun;
+  if(wallURL)URL.revokeObjectURL(wallURL);
+  sc.style.backgroundImage="";sc.dataset.paper="default";
+  if(!chat||news)return;
+  const key=paperOf(chat.id);
+  if(Object.hasOwn(papers,key))sc.dataset.paper=key;
+  if(key!=="file")return;
+  try{
+    const file=await localImage(chat.id);
+    if(id!==wallRun||!file)return;
+    wallURL=URL.createObjectURL(file);sc.dataset.paper="file";
+    sc.style.backgroundImage='url("'+wallURL+'")';
+  }catch{if(id===wallRun)toast("Не удалось открыть фон")}
+}
+ui("appearance").onclick=()=>{
+  const run=dialog("Оформление"),wrap=create("div",null,"appearanceBody");
+  pickerBody.append(wrap);
+  const choices=create("div",null,"themes");
+  wrap.append(create("b","Тема приложения"),choices);
+  function mark(parent,key){
+    for(const btn of parent.children)btn.setAttribute("aria-pressed",String(btn.dataset.key===key));
+  }
+  for(const [key,label] of Object.entries(themes)){
+    const b=button("",()=>{
+      theme=key;remember("theme",key);document.documentElement.dataset.theme=key;
+      mark(choices,key);applyWallpaper();
+    });
+    b.dataset.key=key;
+    const sample=create("span",null,"sample");
+    sample.append(create("i"),create("i"));b.append(sample,label);choices.append(b);
+  }
+  mark(choices,theme);
+  if(chat&&!news){
+    const cid=chat.id,swatches=create("div",null,"swatches");
+    wrap.append(create("b","Фон · "+chatName(chat)),swatches);
+    for(const [key,label] of Object.entries({default:"По теме",...papers})){
+      const b=button("",()=>{
+        if(paperOf(cid)==="file")localImage(cid,null).catch(()=>{});
+        remember("wall."+cid,key);mark(swatches,key);applyWallpaper();
+        upload.textContent="Выбрать изображение…";
+      });
+      b.dataset.key=key;
+      const sw=create("span");sw.dataset.paper=key;
+      b.append(sw,label);swatches.append(b);
+    }
+    mark(swatches,paperOf(cid));
+    const file=create("input");file.type="file";file.hidden=true;file.accept="image/jpeg,image/png,image/webp";
+    const upload=button(paperOf(cid)==="file"?"Заменить изображение…":"Выбрать изображение…",()=>file.click(),"prefLink");
+    file.onchange=async()=>{
+      const image=file.files[0];if(!image)return;
+      try{
+        if(!["image/jpeg","image/png","image/webp"].includes(image.type)||image.size>8*1024**2)throw Error();
+        const bitmap=await createImageBitmap(image);bitmap.close();
+        if(dialogRun!==run||!picker.open)return;
+        await localImage(cid,image);remember("wall."+cid,"file");
+        mark(swatches,"file");applyWallpaper();upload.textContent="Заменить изображение…";
+        ui("problem").textContent="";
+      }catch{ui("problem").textContent="Выбери JPG, PNG или WebP до 8 МБ и проверь доступ к памяти браузера."}
+    };
+    wrap.append(file,upload);
+  }else wrap.append(create("small","Открой чат или канал, чтобы выбрать для него фон."));
+  wrap.append(create("b","Папки"),create("small","Перетащи значок папки или используй Alt + ↑ / ↓."),
+    button("Вернуть порядок Telegram",()=>{remember("folders",[]);renderFolders();picker.close()},"prefLink"),
+    create("small","Оформление и порядок папок сохраняются только в этом браузере."));
+};
+const contextBox=ui("context"),menu=ui("menu");
+let contextRun=0;
+const menuIcons={
+  reply:"M19 19Q19 9 10 9V4L2 12l8 8v-5q6 0 9 4Z",
+  copy:"M9 9h12v12H9z M15 6V3H3v12h3",
+  link:"M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2",
+  pin:"M15 3l6 6-4 1-4 5-1 5-8-8 5-1 5-4z M8 16l-6 6",
+  forward:"M3 19Q3 9 14 9V4l8 8-8 8v-5q-7 0-11 4Z",
+  select:"M21 11v7q0 3-3 3H6q-3 0-3-3V6q0-3 3-3h10 M8 11l4 4L22 4",
+  delete:"M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7"
+};
+function updatePin(el,m,pinned){
+  if(pinned==null)return;
+  m.pinned=pinned;
+  const by=el.querySelector(".by");
+  if(!pinned)by.querySelector(".pinMark")?.remove();
+  else if(!by.querySelector(".pinMark")){
+    const mark=create("span",null,"pinMark");mark.title="Закреплено";
+    mark.setAttribute("aria-label",mark.title);mark.setAttribute("role","img");
+    mark.innerHTML='<svg viewBox="0 0 24 24"><path d="'+menuIcons.pin+'"/></svg>';
+    by.insertBefore(mark,by.querySelector("time"));
+  }
+}
+function messageControls(el,by,m){
+  updatePin(el,m,m.pinned);
+  const trigger=button("",()=>openMenu(el,m,trigger),"messageMenu");
+  trigger.setAttribute("aria-haspopup","menu");
+  trigger.title="Действия с сообщением";trigger.setAttribute("aria-label",trigger.title);
+  trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+  by.append(trigger);
+  el.oncontextmenu=e=>{
+    if(e.shiftKey||e.target.closest("a,input,textarea,video,audio"))return;
+    e.preventDefault();openMenu(el,m,trigger,e.clientX||e.clientY?e:null);
+  };
+  el.onkeydown=e=>{
+    if(e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10")){
+      e.preventDefault();openMenu(el,m,trigger);
+    }
+  };
+}
+function closeMenu(){
+  contextRun++;
+  if(contextBox.open)contextBox.close();
+}
+contextBox.onclose=()=>{if(!contextBox.open){menu.replaceChildren();schedule()}};
+contextBox.onclick=e=>{if(e.target===contextBox)closeMenu()};
+contextBox.onkeydown=e=>{
+  const list=[...menu.querySelectorAll("button:not([disabled])")],i=list.indexOf(document.activeElement);
+  if(!list.length)return;
+  const index={ArrowDown:i+1,ArrowRight:i+1,ArrowUp:i-1,ArrowLeft:i-1,Home:0,End:list.length-1}[e.key];
+  if(typeof index==="number"){e.preventDefault();list[(index+list.length)%list.length].focus()}
+};
+async function copyValue(value){
+  try{await navigator.clipboard.writeText(value);toast("Скопировано")}
+  catch{dialog("Скопировать");const box=create("textarea");box.readOnly=true;box.value=value;pickerBody.append(box);box.select()}
+}
+function confirmMenu(el,m,rights,remove){
+  const id=dialog(remove?"Удалить сообщение?":rights.pinned?"Открепить сообщение?":"Закрепить сообщение?");
+  const text=m.body?.slice(0,120)||"Вложение";
+  pickerBody.append(create("p",chatName(chat)+" · "+text,"actionSummary"));
+  if(m.parts)pickerBody.append(create("small",remove?"Будет удалён весь альбом · "+m.parts.length:"Закрепляется первое сообщение альбома.","actionSummary"));
+  if(remove)pickerBody.append(create("small","Отменить удаление нельзя.","actionSummary"));
+  const consent=create("input");consent.type="checkbox";
+  if(remove&&rights.paid){
+    const label=create("label",null,"actionSummary");
+    label.append(consent," Это оплаченный пост. При досрочном удалении Telegram может вернуть оплату заказчику. Подтверждаю удаление.");
+    pickerBody.append(label);
+    consent.onchange=()=>pickerBody.querySelectorAll(".dangerOption").forEach(b=>b.disabled=!consent.checked);
+  }
+  const topicId=topic?.id||0;
+  function option(label,action){
+    const b=button(label,async()=>{
+      if(!el.isConnected||id!==dialogRun)return;
+      const buttons=pickerBody.querySelectorAll("button");
+      buttons.forEach(x=>x.disabled=true);
+      try{
+        consent.disabled=true;
+        await api("/api/menu/"+m.source+"/"+(m.first||m.mid),{topic:topicId,stamp:m.menuStamp,action,refund_warning_accepted:consent.checked});
+        if(el.isConnected){
+          if(remove){
+            if(sendContext?.draft.reply?.mid===(m.first||m.mid))chooseReply(null);
+            const day=el.previousElementSibling;
+            clearPhotos(el);el.remove();
+            if(day?.classList.contains("day")&&!day.nextElementSibling?.classList.contains("bubble"))day.remove();
+            dateBreaks();
+            if(!posts.querySelector("article"))empty("Нет сообщений.");
+          }else updatePin(el,m,!rights.pinned);
+        }
+        if(dialogRun===id)picker.close();
+        toast(remove?"Сообщение удалено":rights.pinned?"Сообщение откреплено":"Сообщение закреплено");
+      }catch(e){
+        if(id===dialogRun)ui("problem").textContent=e.status===409?e.message:"Нет подтверждения Telegram. Проверь состояние сообщения.";
+      }
+    },remove?"dangerOption":"pinOption");
+    if(remove&&rights.paid)b.disabled=true;
+    pickerBody.append(b);
+  }
+  if(remove){
+    if(rights.self)option("Удалить у меня","deleteSelf");
+    if(rights.everyone)option("Удалить у всех","deleteAll");
+  }else if(rights.pinned)option("Открепить","unpin");
+  else{
+    if(rights.private)option("Закрепить у меня","pinSelf");
+    option(rights.private?"Закрепить для обоих":"Закрепить без уведомления","pin");
+  }
+  pickerBody.append(button("Отмена",()=>picker.close(),"cancelOption"));
+}
+function openMenu(el,m,trigger,event){
+  if(!el.isConnected||news||chat?.id!==m.source||picker.open||contextBox.open)return;
+  const run=++contextRun,tid=topic?.id||0;
+  const live=()=>contextBox.open&&run===contextRun&&el.isConnected&&chat?.id===m.source&&(topic?.id||0)===tid;
+  const point=trigger.getBoundingClientRect();
+  const x=event?.clientX??point.left,y=event?.clientY??point.bottom;
+  function place(){
+    const rect=contextBox.getBoundingClientRect();
+    contextBox.style.left=Math.max(8,Math.min(x,innerWidth-rect.width-8))+"px";
+    contextBox.style.top=Math.max(8,Math.min(y,innerHeight-rect.height-8))+"px";
+  }
+  const reactions=create("div",null,"quickReactions"),actions=create("div",null,"menuItems");
+  const notice=create("small","Проверяем доступные действия…","menuNote");
+  menu.replaceChildren(reactions,actions,notice);
+  function row(key,label,fn){
+    const b=button("",()=>{const ok=live();closeMenu();if(ok)return fn()},"menuItem "+key);
+    b.setAttribute("role","menuitem");
+    b.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+menuIcons[key]+'"/></svg>';
+    b.append(label);actions.append(b);return b;
+  }
+  const reply=!composer.hidden&&sendContext?row("reply","Ответить",()=>chooseReply(m)):null;
+  const copy=m.body&&row("copy","Копировать текст",()=>copyValue(m.body));
+  const link=row("link","Копировать ссылку",()=>copyValue(rights.link));
+  const pin=row("pin","Закрепить",()=>confirmMenu(el,m,rights,false));
+  const forward=row("forward","Переслать",()=>forwardFrom(m));
+  const select=row("select","Выделить",()=>forwardFrom(m,false,true));
+  const remove=row("delete","Удалить",()=>confirmMenu(el,m,rights,true));
+  let rights;
+  for(const b of [copy,link,pin,forward,select,remove])if(b)b.disabled=true;
+  if(event)trigger.focus({preventScroll:true});
+  contextBox.showModal();place();pauseVideos();
+  api("/api/menu/"+m.source+"/"+(m.first||m.mid)+"?topic="+tid+"&known="+m.menuStamp).then(data=>{
+    if(!live())return;
+    if(data.changed){
+      closeMenu();clearPhotos(el);
+      el.replaceWith(article({...data.changed,label:m.label}));preload();
+      toast("Сообщение изменилось. Открой меню заново.");return;
+    }
+    if(!m.menuStamp||data.stamp!==m.menuStamp||data.ids?.join()!==(m.parts||[m]).map(p=>p.mid).join())throw Error();
+    rights=data;
+    const enable=(b,allowed)=>{if(b){b.hidden=!allowed;b.disabled=!allowed}};
+    enable(reply,rights.reply);enable(copy,rights.copy);enable(link,rights.link);
+    enable(pin,rights.pin);enable(forward,rights.forward);enable(select,rights.forward);
+    enable(remove,rights.self||rights.everyone);
+    if(rights.pinned)pin.lastChild.textContent="Открепить";
+    updatePin(el,m,rights.pinned);
+    if(!actions.querySelector("button:enabled"))notice.textContent="Другие действия недоступны";
+    else notice.hidden=true;
+    if(!menu.contains(document.activeElement))menu.querySelector("button:enabled")?.focus();
+    place();
+  }).catch(()=>{if(live())notice.textContent="Не удалось проверить права. Открой меню заново."});
+  api("/api/reactions/"+ref(m)).then(data=>{
+    if(!live())return;
+    const chosen=new Set(data.reactions.filter(r=>r.chosen&&r.key!=="paid").map(r=>r.key));
+    const keys=[...new Set([...chosen,...data.options])];
+    for(const key of keys.slice(0,5)){
+      const b=button("",()=>{const ok=live();closeMenu();if(ok)return setReaction(el,m,key,!chosen.has(key))});
+      b.append(emojiLabel(key));b.setAttribute("role","menuitemcheckbox");
+      b.setAttribute("aria-checked",String(chosen.has(key)));reactions.append(b);
+    }
+    if(keys.length>5){
+      const more=button("+",()=>{closeMenu();return pickReaction(el,m)});
+      more.setAttribute("role","menuitem");more.setAttribute("aria-label","Ещё реакции");reactions.append(more);
+    }
+    reactions.hidden=!keys.length;place();
+  }).catch(()=>{if(live()){reactions.hidden=true;place()}});
+}
+window.addEventListener("resize",closeMenu);
 boot().catch(error);

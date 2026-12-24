@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import os
@@ -111,11 +112,11 @@ def create_app(path, revision, telegram=None):
             rows = store.feed(db)
         if not tg:
             return rows
-        out = []
-        for row in rows:
+
+        async def resolve(row):
             cid = int(row["source"])
             if cid not in tg.reader_state.checked:
-                continue
+                return None
             try:
                 msg = await tg.reader_state.message(cid, int(row["mid"]))
                 parts = await tg.reader_state.parts(msg)
@@ -127,28 +128,34 @@ def create_app(path, revision, telegram=None):
                         "DELETE FROM posts WHERE source=? AND mid=? AND seen=0",
                         (str(cid), row["mid"]),
                     )
-                continue
+                return None
             chat = tg.reader_state.chats.get(cid)
             if not chat or chat.get("protected") or cid not in tg.reader_state.active:
-                continue
+                return None
             if parts[-1]["id"] != int(row["mid"]):
                 tg.reader_state.due[cid] = 0
+                return None
+            return dict(tg.reader_state.bundle(parts), name=chat["name"], avatar=chat.get("avatar"))
+
+        # Resolve a bounded window concurrently. gather retains publication order.
+        out = []
+        for start in range(0, len(rows), 4):
+            batch = await asyncio.gather(*(resolve(row) for row in rows[start : start + 4]))
+            out.extend(m for m in batch if m)
+            if len(out) < 24 and start + 4 < len(rows):
                 continue
             with store.transaction(path) as db:
-                if db.execute(
-                    "SELECT 1 FROM jobs WHERE source=? AND mid=? AND score>=0.5",
-                    (str(cid), row["mid"]),
-                ).fetchone():
-                    out.append(
-                        dict(
-                            tg.reader_state.bundle(parts),
-                            name=chat["name"],
-                            avatar=chat.get("avatar"),
-                        )
-                    )
+                eligible = {(row["source"], row["mid"]) for row in store.feed(db)}
+            out = [
+                m
+                for m in out
+                if (m["source"], m["mid"]) in eligible
+                and int(m["source"]) in tg.reader_state.checked
+                and not tg.reader_state.chats.get(int(m["source"]), {}).get("protected", True)
+            ]
             if len(out) >= 24:
                 break
-        return out
+        return out[:24]
 
     @app.post("/api/decision")
     async def decide(item: Decision):

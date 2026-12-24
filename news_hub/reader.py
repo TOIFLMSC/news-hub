@@ -243,6 +243,7 @@ class Reader:
         self.interactions = interactions.Interactions(self)
         self.topic = 0
         self.folders = {}
+        self.main_position = 0
         self.read_revision = 0
         self.read_changes = {}
         self.read_event = asyncio.Event()
@@ -356,6 +357,8 @@ class Reader:
             "id": str(cid),
             "name": c["title"],
             "channel": channel(c),
+            "private": c["type"]["@type"] == "chatTypePrivate",
+            "supergroup": c["type"]["@type"] == "chatTypeSupergroup",
             "protected": c.get("has_protected_content", False),
             "saved": self.tg.me is not None and c["type"].get("user_id") == self.tg.me,
             "unread": c["unread_count"],
@@ -379,6 +382,7 @@ class Reader:
         self.dialogs.update(e)
         typ = e["@type"]
         if typ == "updateChatFolders":
+            self.main_position = e.get("main_chat_list_position", 0)
             self.folders = {str(f["id"]): f["name"]["text"]["text"] for f in e["chat_folders"]}
             self.full.intersection_update({"main", "archive", *self.folders})
             self.warm_folders()
@@ -505,8 +509,11 @@ class Reader:
                 continue
             rows.append(dict(c, active=cid in self.active))
         rows.sort(key=lambda c: (c["positions"].get(key, 0), int(c["id"])), reverse=True)
+        order = list(self.folders)
+        order.insert(self.main_position, "main")
         return {
             "chats": rows,
+            "order": order,
             "folders": self.folders,
             "counts": self.folder_counts(),
             "readRevision": self.read_revision,
@@ -613,6 +620,7 @@ class Reader:
         result = dict(
             present(m),
             **interactions.summary(m, self.dialogs),
+            menuStamp=interactions.message_stamp(parts),
             author=author,
             forwarded=forward,
             reply=(reply or {}).get("text", ""),
@@ -689,11 +697,21 @@ class Reader:
         msgs = await albums.complete_edges(msgs, page)
         if direction in ("after", "before"):
             msgs = [m for m in msgs if (m["id"] > anchor if newer else m["id"] < anchor)]
+        groups = albums.groups(msgs)
+        mids = [parts[-1]["id"] for parts in groups]
+        placeholders = ",".join("?" for _ in mids)
         with store.transaction(self.path) as db:
-            ratings = {
-                r["mid"]: r["label"]
-                for r in db.execute("SELECT mid,label FROM ratings WHERE source=?", (str(cid),))
-            }
+            ratings = (
+                {
+                    r["mid"]: r["label"]
+                    for r in db.execute(
+                        f"SELECT mid,label FROM ratings WHERE source=? AND mid IN ({placeholders})",
+                        (str(cid), *mids),
+                    )
+                }
+                if mids
+                else {}
+            )
             blocked = db.execute("SELECT excluded FROM sources WHERE id=?", (str(cid),)).fetchone()
         index = {(x["chat_id"], x["id"]): x for x in msgs}
         return {
@@ -705,7 +723,7 @@ class Reader:
             and len(msgs) < c["unread"],
             "messages": [
                 dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"]))
-                for parts in albums.groups(msgs)
+                for parts in groups
             ],
             "excluded": bool(blocked and blocked[0]),
             "boundary": str(c["boundary"] or 0),

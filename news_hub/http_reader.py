@@ -1,6 +1,7 @@
 """Loopback reader, private one-time browser launch, and bounded media transfer."""
 
 import asyncio
+import gzip
 import re
 import secrets
 import time
@@ -168,8 +169,18 @@ def register(app, tg, access):
         )
 
     @app.get("/api/chats")
-    async def directory(folder: str = "main"):
-        return reader().directory(folder)
+    async def directory(request: Request, folder: str = "main"):
+        response = JSONResponse(reader().directory(folder))
+        headers = {"Vary": "Accept-Encoding"}
+        if len(response.body) > 4096 and "gzip" in {
+            s.strip() for s in request.headers.get("accept-encoding", "").split(",")
+        }:
+            data = await asyncio.to_thread(gzip.compress, response.body, compresslevel=2)
+            return Response(
+                data, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"}
+            )
+        response.headers.update(headers)
+        return response
 
     @app.post("/api/open/{cid}")
     async def switch(cid: int, topic: int = 0, first: bool = False):

@@ -60,6 +60,76 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
+    async def test_menu_rights_and_explicit_scope(self):
+        from news_hub.interactions import MenuAction
+
+        self.call.return_value = {
+            "can_be_pinned": True,
+            "can_be_saved": True,
+            "can_be_deleted_only_for_self": True,
+        }
+        menu = await self.s.menu(42, 8, 0)
+        self.assertTrue(menu["copy"])
+        self.assertFalse(menu["everyone"])
+        action = MenuAction(action="deleteAll", stamp=menu["stamp"])
+        with self.assertRaises(HTTPException):
+            await self.s.apply(42, 8, action)
+        self.assertFalse(any(c.args[0] == "deleteMessages" for c in self.call.await_args_list))
+        action.action = "deleteSelf"
+        await self.s.apply(42, 8, action)
+        self.call.assert_awaited_with("deleteMessages", chat_id=42, message_ids=[8], revoke=False)
+
+    async def test_menu_revalidates_message_and_topic(self):
+        from news_hub.interactions import MenuAction
+
+        self.call.return_value = {"can_be_pinned": True, "can_be_saved": True}
+        self.r.chats[42]["protected"] = True
+        menu = await self.s.menu(42, 8, 0)
+        self.assertFalse(menu["copy"])
+        action = MenuAction(action="pin", stamp=menu["stamp"])
+        self.m["content"]["text"]["text"] = "edited"
+        with self.assertRaises(HTTPException):
+            await self.s.apply(42, 8, action)
+        self.r.topic = 2
+        with self.assertRaises(HTTPException):
+            await self.s.apply(42, 8, action)
+        self.assertFalse(any(c.args[0] == "pinChatMessage" for c in self.call.await_args_list))
+
+    async def test_menu_edit_during_validation(self):
+        from news_hub.interactions import MenuAction
+
+        self.call.return_value = {"can_be_deleted_for_all_users": True}
+        old = self.r.bundle([self.m])["menuStamp"]
+        self.m["content"]["text"]["text"] = "edited"
+        result = await self.s.menu(42, 8, 0, known=old)
+        self.assertEqual(result["changed"]["body"], "edited")
+        action = MenuAction(action="deleteAll", stamp=result["changed"]["menuStamp"])
+
+        async def update(op, **kwargs):
+            self.assertEqual(op, "getMessageProperties")
+            self.s.update({"@type": "updateMessageContent", "chat_id": 42, "message_id": 8})
+            return {"can_be_deleted_for_all_users": True}
+
+        self.call.side_effect = update
+        with self.assertRaises(HTTPException):
+            await self.s.apply(42, 8, action)
+
+    async def test_menu_paid_album_in_all_topics(self):
+        from news_hub.interactions import MenuAction
+
+        self.m.update(media_album_id="22", topic_id={"forum_topic_id": 5})
+        paid = dict(self.m, id=9, is_paid_star_suggested_post=True)
+        self.r.parts = AsyncMock(return_value=[self.m, paid])
+        self.call.return_value = {"can_be_deleted_for_all_users": True}
+        menu = await self.s.menu(42, 8, 0)
+        self.assertEqual(menu["ids"], ["8", "9"])
+        action = MenuAction(action="deleteAll", stamp=menu["stamp"])
+        with self.assertRaises(HTTPException):
+            await self.s.apply(42, 8, action)
+        action.refund_warning_accepted = True
+        await self.s.apply(42, 8, action)
+        self.call.assert_awaited_with("deleteMessages", chat_id=42, message_ids=[8, 9], revoke=True)
+
     async def test_select_and_remove_allowed_reaction(self):
         self.call.return_value = {
             "top_reactions": [

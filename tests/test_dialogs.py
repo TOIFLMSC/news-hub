@@ -1,13 +1,16 @@
 import asyncio
+import gzip
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from news_hub import albums, store
+from news_hub.api import create_app
 from news_hub.forward import Draft, fingerprint
 from news_hub.http_reader import Access, register
 from news_hub.reader import Reader, link_media, original, present
@@ -135,6 +138,68 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.r.call.assert_not_awaited()
         await endpoint(101, 30, 0, ",".join(map(str, range(1, 31))))
         self.assertEqual(self.r.call.await_args.kwargs["message_ids"], list(range(1, 31)))
+
+    async def test_compressed_directory_preserves_order(self):
+        r = self.r
+        r.folders = {"9": "One", "3": "Two"}
+        r.main_position = 1
+        r.full.add("main")
+        for i in range(200, 250):
+            r.remember(dict(chat(i), positions=[{"list": {"@type": "chatListMain"}, "order": i}]))
+        app = FastAPI()
+        register(app, SimpleNamespace(state="ready", reader_state=r), Access())
+        endpoint = next(route.endpoint for route in app.routes if route.name == "directory")
+        request = Request({"type": "http", "headers": [(b"accept-encoding", b"gzip, br")]})
+        response = await endpoint(request)
+        self.assertEqual(response.headers["content-encoding"], "gzip")
+        result = json.loads(gzip.decompress(response.body))
+        self.assertEqual(result["order"], ["9", "main", "3"])
+        self.assertEqual(result, r.directory("main"))
+
+    async def test_feed_resolves_in_parallel_and_rechecks_seen(self):
+        tg = self.r.tg
+        app = create_app(self.path, "test", tg)
+        r = tg.reader_state
+        r.checked.add(101)
+        r.active.add(101)
+        r.remember(chat(101))
+        with store.transaction(self.path) as db:
+            store.read_to(db, "101", 1)
+            for n in range(2, 10):
+                store.ingest(db, "101", n, n, "demo", 1, kind="channel")
+            store.rate(db, "101", 2, "like")
+            db.execute("UPDATE jobs SET score=1")
+        pending = peak = 0
+
+        async def message(cid, mid):
+            nonlocal pending, peak
+            pending += 1
+            peak = max(peak, pending)
+            await asyncio.sleep((10 - mid) * 0.001)
+            if mid == 9:
+                with store.transaction(self.path) as db:
+                    store.mark(db, "101", 4)
+            pending -= 1
+            return msg(mid)
+
+        r.message = message
+        endpoint = next(route.endpoint for route in app.routes if route.name == "feed")
+        rows = await endpoint()
+        self.assertEqual([row["mid"] for row in rows], ["3", "5", "6", "7", "8", "9"])
+        self.assertEqual(peak, 4)
+        with store.transaction(self.path) as db:
+            for n in range(10, 33):
+                store.ingest(db, "101", n, n, "demo", 1, kind="channel")
+            db.execute("UPDATE jobs SET score=1")
+
+        async def during_read(cid, mid):
+            if mid == 20:
+                with store.transaction(self.path) as db:
+                    store.read_to(db, "101", 27)
+            return msg(mid)
+
+        r.message = during_read
+        self.assertEqual([m["mid"] for m in await endpoint()], ["28", "29", "30", "31", "32"])
 
     async def test_album_edge_and_sender(self):
         r = self.r
