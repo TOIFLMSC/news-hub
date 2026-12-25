@@ -15,7 +15,7 @@ from .reader import link_media, media
 from .telegram import TelegramError
 
 WEB = Path(__file__).parent / "web"
-PUBLIC = {"/", "/reader.js", "/reader.css", "/healthz", "/session"}
+PUBLIC = {"/", "/reader.js", "/reader.css", "/favicon.svg", "/healthz", "/session"}
 BLOCK = 1024 * 1024
 FIRST_PAGE_SECONDS = 4
 
@@ -77,6 +77,10 @@ def register(app, tg, access):
     @app.get("/reader.css")
     def stylesheet():
         return FileResponse(WEB / "reader.css")
+
+    @app.get("/favicon.svg")
+    def favicon():
+        return FileResponse(WEB / "favicon.svg", media_type="image/svg+xml")
 
     @app.post("/api/ticket")
     def ticket():
