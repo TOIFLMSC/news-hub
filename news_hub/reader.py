@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 
 from . import albums, interactions, pilot, store
 from .dialogs import Dialogs, forum_id, topic_summary
+from .forum_reads import ForumReads
 from .telegram import TelegramError
 
 FIRST_FILL_SECONDS = 0.65
@@ -243,6 +244,7 @@ class Reader:
 
         self.forwards = Forwards(self)
         self.dialogs = Dialogs(self)
+        self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
         self.topic = 0
         self.folders = {}
@@ -274,6 +276,7 @@ class Reader:
         for key in ("main", "archive"):
             self.tg.background(self.load(key))
         self.warm_folders()
+        self.tg.background(self.forums.run())
         self.tg.background(self.sync())
 
     def warm_folders(self):
@@ -302,10 +305,13 @@ class Reader:
         self.read_changes[cid] = self.read_revision
         self.read_event.set()
 
+    def feed_revision(self):
+        return max((self.read_changes.get(cid, 0) for cid in self.active), default=0)
+
     def folder_counts(self):
         counts = dict.fromkeys(["main", "archive", "active", *self.folders], 0)
         for cid, c in self.chats.items():
-            if not (c.get("unread") or c.get("marked")):
+            if not (self.forums.badge(cid) or c.get("marked")):
                 continue
             counts["active"] += int(cid in self.active)
             for key, order in c["positions"].items():
@@ -313,7 +319,7 @@ class Reader:
                     counts[key] += 1
         return counts
 
-    async def unread(self, after):
+    async def unread(self, after, folder="main"):
         if after == self.read_revision:
             self.read_event.clear()
             try:
@@ -324,11 +330,28 @@ class Reader:
         await asyncio.sleep(0.06)
         return {
             "readRevision": self.read_revision,
+            "feedRevision": self.feed_revision(),
             "counts": self.folder_counts(),
+            "latest": {
+                str(cid): self.forums.last_message(cid)
+                for cid, rev in self.read_changes.items()
+                if rev > after
+                and cid in self.chats
+                and (
+                    cid in self.active
+                    if folder == "active"
+                    else self.chats[cid]["positions"].get(folder)
+                )
+            },
             "changed": {
-                str(cid): self.chats[cid]["unread"]
+                str(cid): self.forums.badge(cid)
                 for cid, rev in self.read_changes.items()
                 if rev > after and cid in self.chats
+            },
+            "topics": {
+                str(cid): counts
+                for cid, counts in self.forums.counts.items()
+                if self.read_changes.get(cid, 0) > after
             },
         }
 
@@ -374,11 +397,14 @@ class Reader:
             "boundary": c.get("last_read_inbox_message_id"),
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
             "preview": self.preview(c.get("last_message"), meta["group"]),
+            "date": (c.get("last_message") or {}).get("date", 0),
             "replyMarkup": str(c.get("reply_markup_message_id") or 0),
         }
         if (
             not previous
             or previous.get("unread") != c["unread_count"]
+            or previous.get("date") != self.chats[cid]["date"]
+            or previous.get("preview") != self.chats[cid]["preview"]
             or previous.get("positions") != self.chats[cid]["positions"]
             or previous.get("marked") != self.chats[cid]["marked"]
         ):
@@ -388,6 +414,7 @@ class Reader:
         self.interactions.update(e)
         self.forwards.update(e)
         self.dialogs.update(e)
+        self.forums.update(e)
         typ = e["@type"]
         if typ == "updateChatFolders":
             self.main_position = e.get("main_chat_list_position", 0)
@@ -402,11 +429,9 @@ class Reader:
             if typ == "updateChatIsMarkedAsUnread":
                 c["marked"] = e["is_marked_as_unread"]
                 self.read_changed(cid)
-            if typ in (
-                "updateChatPosition",
-                "updateChatDraftMessage",
-                "updateChatLastMessage",
-            ) and (c.get("unread") or c.get("marked")):
+            if typ in ("updateChatPosition", "updateChatDraftMessage") and (
+                c.get("unread") or c.get("marked") or c.get("forum")
+            ):
                 self.read_changed(cid)
             if typ == "updateChatReplyMarkup":
                 c["replyMarkup"] = str((e.get("reply_markup_message") or {}).get("id", 0))
@@ -419,7 +444,9 @@ class Reader:
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
             if typ == "updateChatLastMessage":
                 c["preview"] = self.preview(e.get("last_message"), c["group"])
+                c["date"] = (e.get("last_message") or {}).get("date", 0)
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
+                self.read_changed(cid)
             if typ == "updateChatTitle":
                 c["name"] = e["title"]
             if typ == "updateChatReadInbox":
@@ -544,9 +571,19 @@ class Reader:
         rows = []
         for cid, c in self.chats.items():
             pos = c["positions"].get(key, 0)
-            if not (cid in self.active if key == "active" else pos):
+            included = cid in self.active if key == "active" else bool(pos)
+            if c.get("forum") and (included or any(c["positions"].values())):
+                self.forums.watch(cid, background=not included)
+            if not included:
                 continue
-            rows.append(dict(c, active=cid in self.active))
+            row = dict(c, active=cid in self.active)
+            if c.get("forum"):
+                row.update(
+                    self.forums.last_message(cid),
+                    unread=self.forums.badge(cid),
+                    topicUnread=self.forums.counts.get(cid),
+                )
+            rows.append(row)
         rows.sort(key=lambda c: (c["positions"].get(key, 0), int(c["id"])), reverse=True)
         order = list(self.folders)
         order.insert(self.main_position, "main")
@@ -556,6 +593,7 @@ class Reader:
             "folders": self.folders,
             "counts": self.folder_counts(),
             "readRevision": self.read_revision,
+            "feedRevision": self.feed_revision(),
             "total": len(self.active),
             "paused": self.paused,
             "loading": key != "active" and key not in self.full,

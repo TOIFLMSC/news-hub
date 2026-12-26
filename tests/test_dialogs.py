@@ -156,6 +156,43 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["order"], ["9", "main", "3"])
         self.assertEqual(result, r.directory("main"))
 
+    async def test_warming_feed_does_not_remove_unavailable_posts(self):
+        tg = self.r.tg
+        tg.status = lambda: {"state": "ready"}
+        app = create_app(self.path, "test", tg)
+        r = tg.reader_state
+        auth = next(route.endpoint for route in app.routes if route.name == "auth")
+        self.assertEqual((await auth())["sources"], 0)
+        r.checked.add(101)
+        r.active.add(101)
+        r.remember(chat(101))
+        r.chats[101]["channel"] = True
+        self.assertEqual((await auth())["sources"], 1)
+        with store.transaction(self.path) as db:
+            store.read_to(db, "101", 1)
+            for n in range(2, 12):
+                store.ingest(db, "101", n, n, "demo", 1, kind="channel")
+            store.rate(db, "101", 2, "like")
+        timeline = next(route.endpoint for route in app.routes if route.name == "timeline")
+        pending = set()
+
+        async def missing(cid, mid):
+            pending.add(mid)
+            try:
+                await asyncio.sleep(0 if mid == 3 else 1)
+                raise TelegramError(404)
+            finally:
+                pending.remove(mid)
+
+        r.message = missing
+        with self.assertRaises(TelegramError):
+            await timeline(prefetch=True)
+        self.assertFalse(pending)
+        with store.transaction(self.path) as db:
+            self.assertEqual(store.status(db)["queued"], 9)
+        r.message = AsyncMock(side_effect=TelegramError(404))
+        self.assertEqual((await timeline())["queued"], 0)
+
     async def test_feed_resolves_in_parallel_and_rechecks_seen(self):
         tg = self.r.tg
         app = create_app(self.path, "test", tg)

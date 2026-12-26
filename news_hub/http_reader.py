@@ -109,7 +109,10 @@ def register(app, tg, access):
 
     @app.get("/api/auth")
     async def auth():
-        return tg.status() if tg else {"state": "disabled"}
+        status = tg.status() if tg else {"state": "disabled"}
+        if status["state"] == "ready":
+            status["sources"] = len(tg.reader_state.active)
+        return status
 
     @app.post("/api/auth/qr")
     async def login():
@@ -231,8 +234,8 @@ def register(app, tg, access):
         return preview
 
     @app.get("/api/unread")
-    async def unread(after: int):
-        return await reader().unread(after)
+    async def unread(after: int, folder: str = "main"):
+        return await reader().unread(after, folder)
 
     @app.post("/api/visible/{cid}/{mid}")
     async def visible(cid: int, mid: int, topic: int = 0, parts: str = ""):
@@ -256,6 +259,8 @@ def register(app, tg, access):
             },
             force_read=False,
         )
+        if topic:
+            r.forums.changed(cid, urgent=True)
         return {"ok": True}
 
     @app.get("/api/sponsors/{cid}")

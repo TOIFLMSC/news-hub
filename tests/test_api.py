@@ -97,7 +97,10 @@ class ApiTest(unittest.TestCase):
         }
         self.assertEqual(call("results", dict(current, items=[score]))["accepted"], 1)
         call("publish", dict(current, model="test", samples=1, elapsed=1, peak=0))
-        self.assertEqual(self.request("/api/timeline?mode=missed", self.ui)["items"][0]["mid"], "3")
+        early = self.request("/api/timeline?mode=missed&prefetch=true", self.ui)
+        self.assertEqual((early["sources"], early["queued"]), (1, 0))
+        self.assertEqual(early, self.request("/api/timeline?mode=missed", self.ui))
+        self.assertEqual(early["items"][0]["mid"], "3")
         self.assertNotIn("score", self.request("/api/timeline?mode=review", self.ui)["items"][0])
         self.request("/api/pilot/bookmark?source=a&mid=3&save=true", self.ui, payload={})
         self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})

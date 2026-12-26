@@ -237,7 +237,9 @@ def register(app, path, tg):
             return store.status(db)
 
     @app.get("/api/timeline")
-    async def timeline(mode: Mode = "all", category: Category = "all", cursor: str = ""):
+    async def timeline(
+        mode: Mode = "all", category: Category = "all", cursor: str = "", prefetch: bool = False
+    ):
         try:
             stamp, source, mid = json.loads(cursor) if cursor else (-1, "", -1)
             if not isinstance(source, str) or len(source) > 80:
@@ -269,7 +271,7 @@ def register(app, path, tg):
                     msg = await reader.message(cid, mid)
                     parts = await reader.parts(msg)
             except TelegramError as exc:
-                if exc.code not in (403, 404):
+                if prefetch or exc.code not in (403, 404):
                     raise
                 with store.transaction(path) as db:
                     db.execute(
@@ -281,6 +283,8 @@ def register(app, path, tg):
             if not chat or chat.get("protected") or not all(eligible(p) for p in parts):
                 return None
             if parts[-1]["id"] != mid:
+                if prefetch:
+                    raise HTTPException(409, "Обнови ленту")
                 reader.due[cid] = 0
                 return None
             if (
@@ -290,7 +294,16 @@ def register(app, path, tg):
                 return None
             return dict(reader.bundle(parts), name=chat["name"], avatar=chat.get("avatar"))
 
-        messages = await asyncio.gather(*(resolve(r) for r in rows))
+        tasks = [asyncio.create_task(resolve(r)) for r in rows]
+        try:
+            messages = await asyncio.gather(*tasks)
+        finally:
+            # Don't leave background lookups competing with a foreground retry.
+            pending = [t for t in tasks if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         output = []
         with store.transaction(path) as db:
             current = pilot.config(db)
@@ -333,4 +346,11 @@ def register(app, path, tg):
                 msg.update(story=row["story"], category=row["category"])
                 msg.update(score=row["score"], model=row["model"])
                 output.append(msg)
-            return {"items": output, "next": more, "threshold": current["threshold"]}
+            status = store.status(db)
+            return {
+                "items": output,
+                "next": more,
+                "threshold": current["threshold"],
+                "sources": status["sources"],
+                "queued": status["queued"],
+            }

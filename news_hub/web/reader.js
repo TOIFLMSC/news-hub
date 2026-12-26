@@ -51,8 +51,12 @@ async function poll(){
   if(polling)return;
   polling=true;clearTimeout(pollTimer);
   try{
+    const version=sourceVersion;
     const a=await api("/api/auth");
     if(a.state==="ready"){
+      if(version===sourceVersion&&!pendingWrites.size&&updateSources(a.sources)&&news){
+        switchView(true,true).catch(error);
+      }
       ui("connection").textContent=a.connection==="Ready"?"":"Обновление…";
       if(!entered){
         entered=true;authState("Telegram подключён","");
@@ -110,10 +114,12 @@ function setUnread(b,c){
   let counter=b.querySelector("em");
   if(!counter&&c.unread){counter=create("em");b.append(counter)}
   if(counter){
-    if(c.unread)counter.textContent=c.unread;
+    if(c.unread)setText(counter,String(c.unread));
     else counter.remove();
   }
-  b.setAttribute("aria-label",chatName(c)+(c.unread?", непрочитанных сообщений "+c.unread:""));
+  const when=b.querySelector("time")?.title;
+  const unit=c.forum?"тем":"сообщений";
+  b.setAttribute("aria-label",chatName(c)+(when?", "+when:"")+(c.unread?", непрочитанных "+unit+" "+c.unread:""));
 }
 function folderButton(key,name){
   const b=button("",()=>{
@@ -131,7 +137,7 @@ function folderCounts(counts){
   for(const b of ui("folders").children){
     const count=counts?.[b.dataset.folder]||0;
     const badge=b.querySelector(".folderCount");
-    badge.hidden=!count;badge.textContent=count||"";
+    badge.hidden=!count;setText(badge,count?String(count):"");
     b.setAttribute("aria-label",b.dataset.name+(count?", непрочитанных чатов "+count:""));
   }
 }
@@ -142,40 +148,115 @@ async function watchUnread(){
   let delay=50;
   try{
     const d=directory;
-    const delta=await api("/api/unread?after="+d.readRevision);
+    const delta=await api("/api/unread?after="+d.readRevision+"&folder="+encodeURIComponent(d.folder));
     if(d!==directory||news||delta.readRevision==null)return;
+    checkFeedRevision(d,delta);
     d.readRevision=delta.readRevision;
+    if(delta.feedRevision!=null)d.feedRevision=delta.feedRevision;
     if(!delta.counts)return;
+    d.counts=delta.counts;
     folderCounts(delta.counts);
     for(const c of d.chats){
-      if(delta.changed[c.id]==null)continue;
+      if(!Object.hasOwn(delta.changed,c.id))continue;
+      c.deltaRevision=d.readRevision;
       c.unread=delta.changed[c.id];
+      if(delta.latest?.[c.id])Object.assign(c,delta.latest[c.id]);
+      if(delta.topics?.[c.id]){
+        c.topicUnread=delta.topics[c.id];
+        syncTopics(c);
+      }
       if(chat?.id===c.id)chat.unread=c.unread;
       const b=ui("chats").querySelector('[data-cid="'+c.id+'"]');
-      if(b)setUnread(b,c);
+      if(b)chatRow(b,c);
     }
   }catch{delay=2200}
   finally{watching=false;setTimeout(watchUnread,delay)}
+}
+function setText(el,text){
+  if(el.textContent!==text)el.textContent=text;
+}
+const clockFormat=new Intl.DateTimeFormat("ru-RU",{hour:"2-digit",minute:"2-digit"});
+const shortDate=new Intl.DateTimeFormat("ru-RU",{day:"2-digit",month:"2-digit"});
+function lastMessageTime(b,stamp){
+  let el=b.querySelector("time");
+  if(!stamp){el?.remove();return}
+  if(!el){el=create("time");b.append(el)}
+  const date=new Date(stamp*1000);
+  const today=date.toDateString()===new Date().toDateString();
+  if(el.stamp===stamp&&el.today===today)return;
+  el.stamp=stamp;el.today=today;
+  el.dateTime=date.toISOString();
+  el.title=date.toLocaleString("ru-RU");
+  setText(el,(today?clockFormat:shortDate).format(date));
+}
+function chatRow(b,c){
+  if(!b){
+    b=button("",row=>openChat(row.chat));
+    b.dataset.cid=c.id;
+    b.append(portrait(c,true),create("b"),create("small"));
+  }else if(c.avatar!==b.chat.avatar||c.name!==b.chat.name||c.saved!==b.chat.saved||
+           (c.avatar&&!b.querySelector(".avatar img"))){
+    clearPhotos(b);
+    b.firstElementChild.replaceWith(portrait(c,true));
+  }
+  b.chat=c;
+  b.classList.toggle("selected",chat?.id===c.id);
+  b.title=chatName(c);
+  setText(b.querySelector("b"),chatName(c));
+  setText(b.querySelector("small"),c.forum?"Темы · "+(c.preview||"Обсуждения"):c.preview||(c.channel?"Канал":"Чат"));
+  lastMessageTime(b,c.date);
+  setUnread(b,c);
+  return b;
 }
 function renderDirectory(){
   if(!directory)return;
   const filter=ui("search").value.toLowerCase();
   const items=directory.chats.filter(c=>(chatName(c)+" "+c.name).toLowerCase().includes(filter));
-  pagedList(ui("chats"),items,c=>{
-    const b=button("",()=>openChat(c),chat?.id===c.id?"selected":"");
-    b.dataset.cid=c.id;b.title=chatName(c);b.setAttribute("aria-label",chatName(c));
-    b.append(portrait(c),create("b",chatName(c)),
-      create("small",c.forum?"Темы · "+(c.preview||"Обсуждения"):c.preview||(c.channel?"Канал":"Чат")));
-    setUnread(b,c);return b;
-  },JSON.stringify([folder,filter]));
-  if(!items.length)ui("chats").append(create("p",directory.loading?"Загружаем чаты…":folder==="active"?"Первая оценка добавит канал сюда.":"Чаты не найдены","empty"));
+  // Preserve loaded portraits, focus and scroll while the directory changes in the background.
+  const node=ui("chats"),key=JSON.stringify([folder,filter]);
+  const same=node.listKey===key,top=same?node.scrollTop:0;
+  node.listKey=key;
+  const prior=new Map([...node.children].map(b=>[b.dataset.cid,b]));
+  let count=Math.min(items.length,same?Math.max(60,prior.size):60);
+  let next=node.firstElementChild;
+  for(const c of items.slice(0,count)){
+    const b=chatRow(prior.get(c.id),c);
+    prior.delete(c.id);
+    if(b!==next)node.insertBefore(b,next);
+    next=b.nextElementSibling;
+  }
+  for(const b of prior.values()){clearPhotos(b);b.remove()}
+  if(!items.length)node.append(create("p",directory.loading?"Загружаем чаты…":folder==="active"?"Первая оценка добавит канал сюда.":"Чаты не найдены","empty"));
+  node.scrollTop=top;
+  node.onscroll=()=>{
+    if(count>=items.length||node.scrollHeight-node.scrollTop-node.clientHeight>=node.clientHeight*1.6)return;
+    const chunk=items.slice(count,count+60);
+    count+=chunk.length;
+    node.append(...chunk.map(c=>chatRow(null,c)));
+  };
 }
 async function refresh(){
-  const id=++redraw;
-  const d=await api("/api/chats?folder="+folder);
+  const id=++redraw,version=sourceVersion;
+  const key=folder;
+  const d=await api("/api/chats?folder="+key);
+  d.folder=key;
   if(id!==redraw||news)return;
+  if(version===sourceVersion&&!pendingWrites.size)updateSources(d.total);
+  if(directory&&directory.readRevision>d.readRevision){
+    // A long poll can finish while the compressed directory is still in transit.
+    // Merge newer counters and replay the delta for any newly visible chats.
+    d.counts=directory.counts;
+    const newer=new Map(directory.chats.filter(c=>c.deltaRevision>d.readRevision).map(c=>[c.id,c]));
+    for(const c of d.chats){
+      const live=newer.get(c.id);
+      if(live)Object.assign(c,{unread:live.unread,topicUnread:live.topicUnread,
+        date:live.date,preview:live.preview,deltaRevision:live.deltaRevision});
+    }
+  }
   const warmup=!d.loading&&(!directory||directory.loading);
+  if(directory)checkFeedRevision(directory,d);
   directory=d;
+  if(forum)syncTopics(d.chats.find(c=>c.id===forum.id));
   directoryVersion=id;
   if(warmup)prepareRecipients()?.catch(()=>{});
   if(!drag)renderFolders();
@@ -206,8 +287,13 @@ function reset(){
   posts.replaceChildren();sc.scrollTop=0;
   ui("toggle").hidden=true;ui("desc").textContent="";
 }
-async function switchView(feed){
+let closingChat=null;
+async function switchView(feed,force=false){
   hideTopics();
+  if(chat||!epoch){
+    // Close the TDLib chat in the background, but order the next open after it.
+    closingChat=api("/api/open/0",{}).catch(error);
+  }
   reset();news=feed;chat=null;const id=epoch;
   ui("feedBar").hidden=!feed;
   ui("bar").hidden=feed;
@@ -218,14 +304,18 @@ async function switchView(feed){
   ui("back").hidden=feed;
   ui("news").classList.toggle("selected",feed);ui("tg").classList.toggle("selected",!feed);
   ui("title").textContent=feed?"Лента":"Telegram";
-  await api("/api/open/0",{});
-  if(id!==epoch)return;
   if(feed){
-    await openTimeline(id);
-  }else{empty("Выбери чат слева");await refresh()}
+    await openTimeline(id,force);
+  }else{
+    ui("chats").querySelector(".selected")?.classList.remove("selected");
+    empty("Выбери чат слева");
+    watchUnread();
+    warmTimeline();
+    await refresh();
+  }
 }
-ui("news").onclick=()=>switchView(true).catch(error);
-ui("tg").onclick=()=>switchView(false).catch(error);
+ui("news").onclick=()=>{if(!news)switchView(true).catch(error)};
+ui("tg").onclick=()=>{if(news)switchView(false).catch(error)};
 ui("back").onclick=()=>{
   if(selection){endSelection();return}
   if(chat?.forum&&forum?.id===chat.id){
@@ -237,6 +327,7 @@ let firstReady=false;
 async function openChat(c,t=null,chosen=false){
   if(c.forum&&!chosen){browseTopics(c);return}
   if(!c.forum)hideTopics();
+  warmPage=null;
   reset();const id=epoch;chat=c;topic=t;
   applyWallpaper();
   topicButton.hidden=!c.forum;heading(c);
@@ -255,8 +346,11 @@ function channelControl(excluded){
   b.textContent=excluded?"Вернуть в разбор":"Исключить из разбора";
   b.onclick=async()=>{
     try{
-      await api("/api/"+(excluded?"resume":"exclude")+"?source="+chat.id,{});
-      chat.active=excluded;channelControl(!excluded);await refresh();
+      const current=chat;
+      await writeFeed("/api/"+(excluded?"resume":"exclude")+"?source="+current.id,{});
+      current.active=excluded;
+      if(chat===current)channelControl(!excluded);
+      if(!news)await refresh();
     }catch(e){error(e)}
   };
   for(const f of posts.querySelectorAll(".votes"))f.hidden=!b.hidden&&!chat.active;
@@ -272,6 +366,8 @@ async function page(dir){
     let data;
     if(dir==="first"){
       const url="/api/open/"+c.id+"?topic="+tid+"&first=true";
+      if(closingChat)await closingChat;
+      if(id!==epoch)return;
       try{data=await api(url,{})}
       catch(err){
         if(id!==epoch)return;
@@ -717,7 +813,7 @@ function actions(el,m){
   const reasons=[["topic","Не моя тема"],["repeat","Уже видел"],["style","Не нравится подача"]];
   async function vote(label,undo=true){
     const prev=m.label;
-    await api("/api/decision",{source:m.source,mid:m.mid,label:label||"remove"});
+    await writeFeed("/api/decision",{source:m.source,mid:m.mid,label:label||"remove"});
     m.label=label;draw();
     if(!news&&chat?.id===m.source&&label){chat.active=true;channelControl(false);refresh().catch(error)}
     if(undo)toast(prev||!label?"Оценка изменена":"Оценка сохранена · канал в разборе",()=>vote(prev,false));
@@ -814,7 +910,8 @@ function record(){
     }
     if(news&&!["review","saved"].includes(feedMode)&&!marked.has(key)){
       marked.add(key);
-      api("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>marked.delete(key));
+      const id=epoch;
+      writeFeed("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>{if(id===epoch)marked.delete(key)});
     }
   }
   while(batch.length){
@@ -824,7 +921,8 @@ function record(){
       size+=batch[0].ids.length;chunk.push(batch.shift());
     }
     const ids=chunk.flatMap(x=>x.ids);
-    api("/api/visible/"+chat.id+"/"+ids.at(-1)+"?topic="+(topic?.id||0)+"&parts="+ids.join(","),{})
+    const visible=chat.active?writeFeed:api;
+    visible("/api/visible/"+chat.id+"/"+ids.at(-1)+"?topic="+(topic?.id||0)+"&parts="+ids.join(","),{})
       .catch(()=>{if(epoch===id)for(const item of chunk)lastSeen.delete(item.key)});
   }
 }
@@ -849,6 +947,7 @@ window.addEventListener("resize",()=>{sweep=null;schedule()});
 window.addEventListener("focus",schedule);
 window.addEventListener("blur",()=>{sweep=null;clearTimeout(viewTimer);viewTimer=0});
 document.addEventListener("visibilitychange",()=>{
+  if(document.hidden)warmPage=null;
   if(!document.hidden)watchUnread();
   if(document.hidden)for(const v of document.querySelectorAll("video"))stopVideo(v);
   schedule();
@@ -861,48 +960,84 @@ setInterval(()=>{
 const picker=ui("picker"),pickerBody=ui("pickerBody"),topicButton=ui("topics");
 let topic=null,dialogRun=0;
 const icons=new Map(),pendingIcons=new Map(),iconQueue=new Set();
+let iconBytes=0,scrollDirection=1,lastTop=0,iconFrame=0;
+const chatList=ui("chats");
+chatList.addEventListener("scroll",()=>{
+  if(lastTop!==chatList.scrollTop)scrollDirection=chatList.scrollTop>lastTop?1:-1;
+  lastTop=chatList.scrollTop;
+  if(!iconFrame)iconFrame=requestAnimationFrame(()=>{iconFrame=0;fillIcons()});
+},{passive:true});
+function forgetIcon(key){
+  const hit=icons.get(key);
+  if(!hit)return;
+  URL.revokeObjectURL(hit.url);iconBytes-=hit.size;icons.delete(key);
+}
+function cachedIcon(img){
+  const path=img.dataset.photo,hit=icons.get(path);
+  if(!hit)return false;
+  icons.delete(path);icons.set(path,hit);
+  img.src=hit.url;return true;
+}
+function stopObservingIcon(img){
+  (img.inList?listPhotos:photoLoader).unobserve(img);
+  iconQueue.delete(img);
+}
 function fillIcons(){
+  if(!iconQueue.size||pendingIcons.size>=4)return;
+  const area=chatList.getBoundingClientRect(),queue=[];
   for(const img of iconQueue){
-    if(pendingIcons.size>=2)break;
-    iconQueue.delete(img);
-    if(!img.isConnected)continue;
-    photoLoader.unobserve(img);
+    if(!img.isConnected){stopObservingIcon(img);continue}
+    let rank=0;
+    if(img.inList){
+      if(!area.height)continue;
+      const rect=img.getBoundingClientRect();
+      const below=rect.top-area.bottom,above=area.top-rect.bottom;
+      const ahead=scrollDirection>0?below:above,behind=scrollDirection>0?above:below;
+      if(ahead>area.height*1.5||behind>area.height*.5)continue;
+      rank=Math.max(0,ahead,behind*3);
+    }
+    queue.push({img,rank});
+  }
+  for(const {img} of queue.sort((a,b)=>a.rank-b.rank)){
+    if(pendingIcons.size>=4)break;
+    stopObservingIcon(img);
     const path=img.dataset.photo;
     if(!pendingIcons.has(path)){
-      const hit=icons.get(path);
-      if(hit)img.src=hit;
-      else pendingIcons.set(path,fetch(path,{cache:"no-store",priority:"low"}).then(async r=>{
+      if(cachedIcon(img))continue;
+      pendingIcons.set(path,fetch(path,{cache:"no-store",priority:"low"}).then(async r=>{
         if(!r.ok)throw Error();
-        const url=URL.createObjectURL(await r.blob());
-        icons.set(path,url);
-        while(icons.size>180){
-          const k=icons.keys().next().value;
-          URL.revokeObjectURL(icons.get(k));icons.delete(k);
-        }
+        const blob=await r.blob(),url=URL.createObjectURL(blob);
+        icons.set(path,{url,size:blob.size});iconBytes+=blob.size;
+        while(icons.size>2500||iconBytes>32*1024*1024)forgetIcon(icons.keys().next().value);
         return url;
       }).finally(()=>{pendingIcons.delete(path);fillIcons()}));
     }
     pendingIcons.get(path)?.then(url=>{if(img.isConnected)img.src=url}).catch(()=>img.remove());
   }
 }
-const photoLoader=new IntersectionObserver(entries=>{
+function queueIcons(entries){
   for(const {target:img,isIntersecting} of entries){
     if(!isIntersecting||!img.isConnected){iconQueue.delete(img);continue}
-    const hit=icons.get(img.dataset.photo);
-    if(hit){img.src=hit;photoLoader.unobserve(img)}
+    if(cachedIcon(img))stopObservingIcon(img);
     else iconQueue.add(img);
   }
   fillIcons();
-},{rootMargin:"60px"});
-function portrait(c){
+}
+const photoLoader=new IntersectionObserver(queueIcons,{rootMargin:"60px"});
+const listPhotos=new IntersectionObserver(queueIcons,{root:chatList,rootMargin:"1800px 0px"});
+function portrait(c,inList=false){
   const el=create("span",c.saved?"★":Array.from(c.name||"?")[0],"avatar");
   el.setAttribute("aria-hidden","true");
   if(c.avatar&&c.id){
     const img=create("img");img.alt="";img.decoding="async";
-    img.dataset.photo="/media/avatar/"+c.id+"/"+c.avatar;
+    img.inList=inList;img.dataset.photo="/media/avatar/"+c.id+"/"+c.avatar;
     img.onload=()=>img.classList.add("loaded");
-    img.onerror=()=>img.remove();
-    el.append(img);photoLoader.observe(img);
+    img.onerror=()=>{
+      if(icons.get(img.dataset.photo)?.url===img.src)forgetIcon(img.dataset.photo);
+      img.remove();
+    };
+    el.append(img);
+    if(!cachedIcon(img))(inList?listPhotos:photoLoader).observe(img);
   }
   return el;
 }
@@ -910,7 +1045,7 @@ function clearPhotos(parent){
   if(parent.matches("article[data-mid]")){menuLoader.unobserve(parent);menuQueue.delete(parent)}
   for(const node of parent.querySelectorAll("article[data-mid]")){menuLoader.unobserve(node);menuQueue.delete(node)}
   for(const node of parent.querySelectorAll(".quote")){replyLoader.unobserve(node);replyQueue.delete(node)}
-  for(const img of parent.querySelectorAll("[data-photo]")){photoLoader.unobserve(img);iconQueue.delete(img)}
+  for(const img of parent.querySelectorAll("[data-photo]"))stopObservingIcon(img);
 }
 function heading(c){
   const old=ui("bar").querySelector(".avatar");
@@ -965,6 +1100,18 @@ function selectTopic(){
     b.classList.toggle("selected",forum?.id===chat?.id&&Number(b.dataset.topic)===(topic?.id||0));
   }
 }
+function syncTopics(c){
+  if(!forum||c?.id!==forum.id||!c.topicUnread)return;
+  forum.topicUnread=c.topicUnread;
+  for(const b of ui("threads").querySelectorAll(".choice[data-topic]")){
+    const count=c.topicUnread[b.dataset.topic]||0;
+    b.topic.unread=count;
+    let badge=b.querySelector("em");
+    if(!count)badge?.remove();
+    else if(badge)setText(badge,String(count));
+    else b.append(create("em",count));
+  }
+}
 function topics(c,choose,back,browse=false){
   const id=browse?++threadRun:dialog("Темы · "+chatName(c),back);
   const current=()=>id===(browse?threadRun:dialogRun);
@@ -986,6 +1133,7 @@ function topics(c,choose,back,browse=false){
     const more=button("Загружаем темы…",()=>{more.remove();load(false)});more.disabled=true;
     list.append(more);
     try{
+      const previous=c.topicUnread;
       const page=await api("/api/topics/"+c.id+"?query="+encodeURIComponent(input.value)+"&cursor="+cursor);
       if(!current()||stamp!==request)return;
       more.remove();
@@ -997,6 +1145,8 @@ function topics(c,choose,back,browse=false){
         if(status)text.textContent=status+(t.preview?" · "+t.preview:"");
         row.append(create("span",t.general?"#":Array.from(t.name)[0],"avatar"),title,text);
         if(browse){
+          row.topic=t;
+          if(previous!==c.topicUnread&&c.topicUnread)t.unread=c.topicUnread[t.id]||0;
           if(t.date)row.append(create("time",new Date(t.date*1000).toLocaleTimeString("ru",{hour:"2-digit",minute:"2-digit"})));
           if(t.unread)row.append(create("em",t.unread));
         }
@@ -2232,6 +2382,56 @@ function openMenu(el,m,trigger,event){
 }
 window.addEventListener("resize",closeMenu);
 let feedMode="all",feedCursor=null,pilotStatus=null,activeSeconds=0,lastInput=0;
+let sourceCount=null,sourceVersion=0,warmPage=null;
+function checkFeedRevision(previous,next){
+  // A channel outside both the folder and the cached page can change the first result.
+  if(warmPage&&next.readRevision>previous.readRevision&&
+     (next.feedRevision==null||next.feedRevision!==previous.feedRevision))warmPage=null;
+}
+const pendingWrites=new Set();
+function updateSources(count){
+  if(!Number.isInteger(count)||sourceCount===count)return false;
+  sourceCount=count;sourceVersion++;warmPage=null;
+  return true;
+}
+async function writeFeed(path,body){
+  sourceVersion++;warmPage=null;
+  const request=api(path,body);
+  pendingWrites.add(request);
+  try{
+    const status=await request;
+    if(body.label!=="seen")updateSources(status.sources);
+    return status;
+  }finally{
+    pendingWrites.delete(request);
+    sourceVersion++;
+  }
+}
+function timelineUrl(cursor=""){
+  return "/api/timeline?"+new URLSearchParams({mode:feedMode,category:ui("category").value,cursor});
+}
+function primed(url){
+  return warmPage?.url===url&&performance.now()<warmPage.until;
+}
+function warmTimeline(){
+  if(!entered||news||document.hidden||!sourceCount||pendingWrites.size||chat?.active)return;
+  if(feedMode==="saved"||feedMode==="review")return;
+  const url=timelineUrl();
+  if(primed(url))return;
+  // One short-lived page in this tab only. No media, observers or read receipts.
+  const slot=warmPage={url,until:performance.now()+10000};
+  setTimeout(()=>{if(warmPage===slot)warmPage=null},10000);
+  slot.request=api(url+"&prefetch=true").then(page=>{
+    slot.page=page;
+    if(!page.items.length)slot.until=Math.min(slot.until,performance.now()+1500);
+    return page;
+  }).catch(()=>{
+    if(warmPage===slot)warmPage=null;
+    return null;
+  });
+}
+ui("news").addEventListener("pointerenter",warmTimeline);
+ui("news").addEventListener("focus",warmTimeline);
 const feedKeys=new Set();
 const themeLabels={politics:"Политика",economy:"Экономика",tech:"Технологии",other:"Остальное"};
 function touchActivity(){if(news||chat?.active)lastInput=Date.now()}
@@ -2253,7 +2453,8 @@ ui("modes").onclick=e=>{
   b.scrollIntoView({inline:"nearest",block:"nearest"});
   switchView(true).catch(error);
 };
-ui("category").onchange=ui("reloadFeed").onclick=()=>switchView(true).catch(error);
+ui("category").onchange=()=>switchView(true).catch(error);
+ui("reloadFeed").onclick=()=>switchView(true,true).catch(error);
 ui("savedPosts").onclick=()=>{
   flushActivity();feedMode=feedMode==="saved"?"all":"saved";switchView(true).catch(error);
 };
@@ -2262,29 +2463,43 @@ function pilotEmpty(title,description,label,action){
   box.append(create("h2",title),create("p",description),button(label,action,"primary"));
   posts.append(box);
 }
-async function openTimeline(id){
+async function openTimeline(id,force){
   feedKeys.clear();feedCursor=null;pilotStatus=null;
   for(const b of ui("modes").children)b.setAttribute("aria-pressed",String(b.dataset.mode===feedMode));
   ui("savedPosts").setAttribute("aria-pressed",String(feedMode==="saved"));
   ui("savedPosts").textContent=feedMode==="saved"?"★":"☆";
-  empty("Собираем непрочитанное…");
+  const slow=setTimeout(()=>{if(id===epoch)empty("Собираем непрочитанное…")},350);
   try{
-    const next=await api("/api/pilot");
-    if(id!==epoch)return;
-    pilotStatus=next;posts.replaceChildren();
-    if(!next.sources){
+    if(pendingWrites.size){
+      await Promise.allSettled([...pendingWrites]);
+      if(id!==epoch)return;
+    }
+    const url=timelineUrl();
+    const slot=!force&&primed(url)?warmPage:null;
+    warmPage=null;
+    let page=slot?.page;
+    if(force||sourceCount!==0){
+      if(!page&&slot)page=await slot.request;
+      if(id!==epoch)return;
+      if(!page)page=await api(url);
+      if(id!==epoch)return;
+      updateSources(page.sources);
+    }
+    posts.replaceChildren();
+    if(sourceCount===0){
       pilotEmpty("Выбери первый канал","В Telegram нажми «Интересно» или «Неинтересно» под публикацией. Канал попадёт в «На разбор», а его непрочитанные посты появятся здесь.","Открыть Telegram",()=>switchView(false));
       return;
     }
+    pilotStatus={threshold:page.threshold,queued:page.queued};
     if(feedMode==="saved")posts.append(create("p","Закладки · сохранённые оригиналы","feedHint"));
     else if(feedMode==="review")posts.append(create("p","Здесь и прочитанные посты без оценки. Прогноз скрыт, прокрутка не отмечает прочитанным.","feedHint"));
-    else if(next.queued)posts.append(create("p","Ждут расчёта на ПК · "+next.queued+"   ·   Доступна вся хронология","feedHint"));
-    await moreTimeline(id);
+    else if(page.queued)posts.append(create("p","Ждут расчёта на ПК · "+page.queued+"   ·   Доступна вся хронология","feedHint"));
+    appendTimeline(page,id);
   }catch(e){
     if(id!==epoch)return;
     posts.replaceChildren();pilotEmpty("Лента недоступна","Не удалось получить публикации. Оценки сохранены.","Повторить",()=>switchView(true));
     throw e;
-  }
+  }finally{clearTimeout(slow)}
 }
 function originalCard(m){
   const el=article(m);
@@ -2361,14 +2576,7 @@ function storyBlock(group){
   section.append(actions);
   return section;
 }
-async function moreTimeline(id){
-  if(loading||id!==epoch)return;
-  loading=true;
-  ui("moreFeed")?.remove();
-  try{
-    const params=new URLSearchParams({mode:feedMode,category:ui("category").value,cursor:feedCursor||""});
-    const page=await api("/api/timeline?"+params);
-    if(id!==epoch)return;
+function appendTimeline(page,id){
     pilotStatus.threshold=page.threshold;
     const groups=new Map();
     for(const m of page.items){
@@ -2389,10 +2597,19 @@ async function moreTimeline(id){
       pilotEmpty(wait?"Посты в обработке":"Здесь пока нет новых публикаций",
         wait?"После расчёта на компьютере обнови ленту. Все непрочитанные доступны в разделе «Все».":"Можно сменить тему или вернуться к списку каналов.",
         wait?"Все непрочитанные":"Открыть Telegram",()=>wait?ui("modes").firstElementChild.click():switchView(false));
-    }else posts.append(button("Обновить ленту",()=>switchView(true)));
+    }else posts.append(button("Обновить ленту",()=>switchView(true,true)));
     schedule();
+}
+async function moreTimeline(id){
+  if(loading||id!==epoch||!feedCursor)return;
+  loading=true;
+  ui("moreFeed")?.remove();
+  try{
+    const page=await api(timelineUrl(feedCursor));
+    if(id!==epoch)return;
+    appendTimeline(page,id);
   }catch(e){
-    if(id===epoch&&feedKeys.size){
+    if(id===epoch){
       const retry=button("Повторить загрузку",()=>moreTimeline(id));retry.id="moreFeed";posts.append(retry);
     }
     throw e;

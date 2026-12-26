@@ -134,6 +134,17 @@ class Dialogs:
                 raise TelegramError(400) from None
             if len(offsets) != 3:
                 raise TelegramError(400)
+        if not query and not cursor:
+            self.r.forums.watch(cid, opened=True)
+        topics, seq = await self.topic_page(cid, query, offsets)
+        rows = [
+            dict(topic_summary(t), preview=self.r.preview(t.get("last_message"), True))
+            for t in topics
+        ]
+        more = rows and any(seq) and seq != offsets
+        return {"topics": rows, "next": ",".join(map(str, seq)) if more else None}
+
+    async def topic_page(self, cid, query, offsets):
         result = await self.r.call(
             "getForumTopics",
             chat_id=cid,
@@ -144,15 +155,10 @@ class Dialogs:
             offset_date=offsets[0],
             offset_message_id=offsets[1],
             offset_forum_topic_id=offsets[2],
-            limit=50,
+            limit=100,
         )
-        rows = [
-            dict(topic_summary(t), preview=self.r.preview(t.get("last_message"), True))
-            for t in result["topics"]
-        ]
         seq = tuple(result["next_offset_" + k] for k in ("date", "message_id", "forum_topic_id"))
-        more = rows and any(seq) and seq != offsets
-        return {"topics": rows, "next": ",".join(map(str, seq)) if more else None}
+        return result["topics"], seq
 
     async def topic(self, cid, tid):
         t = await self.r.call("getForumTopic", chat_id=cid, forum_topic_id=tid)
