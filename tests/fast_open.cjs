@@ -8,11 +8,19 @@ async function test(browser,width){
  let read=false,revision=1;
  const row=(id,kind)=>({id:String(id),name:"Источник "+id,[kind]:true,date:1000,unread:read&&id===11?0:5});
  const item=n=>({source:"11",mid:String(n),kind:"messageText",body:"Сообщение "+n+" пример текста ".repeat(16),published:1700000000+n});
+ const graph={kind:"media",mediaKind:"messagePhoto",media:{mime:"image/jpeg",width:1280,height:1080}};
  const rich={...item(51),kind:"messageRichMessage",body:"Призы\nУсловия",blocks:[
-   {body:"Призы",kind:"heading"},
+   {body:"Призы",kind:"heading",level:2},
    {body:"Условия",entities:[{offset:0,length:7,type:{"@type":"textEntityTypeTextUrl",url:"https://example.org/"}}]},
    {kind:"button",body:"Участвовать",url:"https://example.org/entry"},
-   {kind:"button",body:"Ошибка",url:"javascript:alert(1)"}]};
+   {kind:"button",body:"Ошибка",url:"javascript:alert(1)"},
+   graph,{kind:"mediaCaption",body:"Рисунок 1"},
+   {kind:"quote"},{body:"Первая\nВторая\nТретья\nЧетвёртая"},{kind:"end"},
+   {kind:"list"},{kind:"item",label:"•"},{body:"Проверка",entities:[
+     {offset:0,length:8,type:{"@type":"textEntityTypeBold"}}]},{kind:"end"},{kind:"end"},
+   {kind:"table",caption:{body:"Значения"},cells:[[{header:true,cols:10,body:"Год"}],
+     Array.from({length:10},(_,i)=>({body:String(i)}))]},
+   {kind:"details",body:"Развернуть"},graph,{kind:"end"}]};
  let complete=false;
  const batch=()=>({boundary:"50",messages:Array.from({length:16},(_,i)=>i===8?
    (complete?rich:{...rich,body:"",partial:true,blocks:[]}):item(i+43))});
@@ -22,6 +30,7 @@ async function test(browser,width){
    const send=x=>r.fulfill(x).catch(()=>{});
    if(["/","/reader.css","/reader.js","/favicon.svg"].includes(s))return send({path:"news_hub/web"+(s==="/"?"/index.html":s)});
    calls.push(s);let json={};
+   if(s.startsWith("/media/"))return send({path:"news_hub/web/favicon.svg"});
    if(s==="/session")json={session:"test"};
    if(s==="/api/auth")json={state:"ready",sources:0,connection:"Ready"};
    if(s==="/api/chats")json={readRevision:revision,total:0,folders:{},counts:{main:2},chats:[row(10,"forum"),row(11,"channel"),row(12,"private")]};
@@ -73,6 +82,30 @@ async function test(browser,width){
  assert.equal(await post.locator('a[href^="javascript:"]').count(),0);
  assert.equal(calls.filter(x=>x==="/api/open/11").length,width>760?1:2);
  assert.equal(calls.filter(x=>x==="/api/read-all/11").length,1);await p.waitForSelector('[data-cid="11"] em',{state:"detached"});
+ const doc=post.locator(".richPost");
+ assert.equal(await doc.locator("h2").innerText(),"Призы");
+ assert.equal(await doc.locator("ul li b").innerText(),"Проверка");
+ assert(await doc.locator("blockquote").evaluate(el=>el.clientHeight>parseFloat(getComputedStyle(el).lineHeight)*3));
+ assert(await doc.locator(".richTable").evaluate(el=>el.scrollWidth>el.clientWidth));
+ assert(await doc.locator("caption").evaluate(el=>el.clientWidth<=el.closest(".richTable").clientWidth));
+ assert(await doc.evaluate(el=>el.scrollWidth===el.clientWidth));
+ const first=doc.locator("img").first();
+ await first.scrollIntoViewIfNeeded();
+ assert.equal(await doc.locator("details img").getAttribute("src"),null);
+ assert(await first.evaluate(el=>Math.abs(el.clientHeight/el.clientWidth-1080/1280)<0.01));
+ await first.press("Enter");
+ assert.match(await p.locator("#mediaMeta").innerText(),/1 из 2/);
+ assert.equal(await p.locator("#caption").innerText(),"Рисунок 1");
+ await p.keyboard.press("ArrowRight");
+ assert.match(await p.locator("#canvas img").getAttribute("src"),/block=16&/);
+ assert.equal(await p.locator("#caption").innerText(),"");
+ assert(await p.locator("#nextMedia").isDisabled());
+ await p.keyboard.press("ArrowLeft");
+ assert.match(await p.locator("#canvas img").getAttribute("src"),/block=4&/);
+ await p.keyboard.press("Escape");
+ await doc.locator("summary").click();
+ await doc.locator("details[open] img[src]").waitFor();
+ await sleep(260);
  for(const dir of ["after","before"]){
    times.length=0;
    await p.evaluate(async d=>{

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 from fastapi import FastAPI, HTTPException
 
-from news_hub import store
+from news_hub import rich, store
 from news_hub.http_reader import Access, register
 from news_hub.reader import Reader, body, present
 from news_hub.telegram import TelegramError
@@ -164,6 +164,93 @@ class FastOpen(unittest.IsolatedAsyncioTestCase):
                 [("101", 28), ("102", 27), ("102", 28)],
             )
             self.assertEqual(db.execute("SELECT count(*) FROM ratings").fetchone()[0], 2)
+
+    def test_structured_post_and_nested_media_indices(self):
+        def bold(s):
+            return {"@type": "richTextBold", "text": {"@type": "richTextPlain", "text": s}}
+
+        photo = {
+            "@type": "pageBlockPhoto",
+            "photo": {
+                "sizes": [
+                    {"type": "m", "photo": {"id": 9, "size": 120}, "width": 800, "height": 420}
+                ]
+            },
+        }
+        blocks = [
+            {"@type": "pageBlockSectionHeading", "size": 2, "text": bold("Обзор")},
+            {
+                "@type": "pageBlockList",
+                "items": [
+                    {
+                        "label": "☐",
+                        "has_checkbox": True,
+                        "is_checked": True,
+                        "blocks": [
+                            {"@type": "pageBlockParagraph", "text": bold("Пункт")},
+                            {
+                                "@type": "pageBlockDetails",
+                                "header": bold("Детали"),
+                                "blocks": [photo],
+                            },
+                        ],
+                    },
+                    {
+                        "type": "I",
+                        "value": 2,
+                        "label": "II.",
+                        "blocks": [
+                            {
+                                "@type": "pageBlockBlockQuote",
+                                "blocks": [
+                                    {"@type": "pageBlockParagraph", "text": bold("Пояснение")}
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            },
+            {
+                "@type": "pageBlockTable",
+                "caption": bold("Таблица"),
+                "cells": [
+                    [
+                        {
+                            "text": bold("Итог"),
+                            "is_header": True,
+                            "colspan": 2,
+                            "align": {"@type": "pageBlockHorizontalAlignmentRight"},
+                        },
+                        {"text": None},
+                    ]
+                ],
+            },
+            dict(photo, caption={"@type": "pageBlockCaption", "text": bold("Подпись")}),
+        ]
+        msg = dict(post(1), content={"@type": "messageRichMessage", "message": {"blocks": blocks}})
+        rows = present(msg)["blocks"]
+        self.assertEqual(body(msg), "Обзор\n☑ Пункт\nДетали\nII. Пояснение\nТаблица\nИтог\nПодпись")
+        self.assertEqual(rows[0]["level"], 2)
+        self.assertEqual(rows[3]["entities"][0]["offset"], 0)
+        self.assertEqual(rows[-3]["cells"][0][0]["align"], "right")
+        self.assertEqual(rows[-3]["cells"][0][0]["cols"], 2)
+        self.assertEqual(len(rows[-3]["cells"][0]), 1)
+        self.assertEqual(rows[-1]["kind"], "mediaCaption")
+        self.assertEqual(
+            rich.plain(
+                {
+                    "blocks": [
+                        {"@type": "pageBlockList", "items": [{"label": "I.", "blocks": [photo]}]},
+                        {"@type": "pageBlockParagraph", "text": bold("После списка")},
+                    ]
+                }
+            ),
+            "После списка",
+        )
+        self.assertEqual(sum("media" in row for row in rows), 2)
+        for i, row in enumerate(rows):
+            self.assertEqual(bool(rich.attachment(msg, i)), "media" in row)
+        self.assertIsNone(rich.attachment(msg, len(rows)))
 
     async def test_rich_post(self):
         m = post(5)

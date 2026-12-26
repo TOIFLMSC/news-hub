@@ -6,6 +6,9 @@ STYLES = {
     "Underline": "Underline",
     "Strikethrough": "Strikethrough",
     "Spoiler": "Spoiler",
+    "Marked": "Marked",
+    "Superscript": "Superscript",
+    "Subscript": "Subscript",
     "Fixed": "Code",
     "Url": "TextUrl",
     "Mention": "Mention",
@@ -77,17 +80,44 @@ def inline(text):
 def blocks(doc):
     """Yield (presentation, optional TDLib media content) in reading order."""
 
-    def walk(rows, prefix=""):
+    def walk(rows):
         for row in rows:
             kind = row["@type"].removeprefix("pageBlock")
             if kind == "List":
+                ordered = any(x.get("type") or x.get("value") for x in row["items"])
+                yield {"kind": "list", "ordered": ordered}, None
                 for item in row["items"]:
                     label = (
                         ("☑" if item.get("is_checked") else "☐")
                         if item.get("has_checkbox")
                         else item.get("label") or "•"
                     )
-                    yield from walk(item["blocks"], label + " ")
+                    yield (
+                        {
+                            "kind": "item",
+                            "label": label,
+                            "value": item.get("value", 0),
+                            "numbering": item.get("type", ""),
+                        },
+                        None,
+                    )
+                    yield from walk(item["blocks"])
+                    yield {"kind": "end"}, None
+                yield {"kind": "end"}, None
+                continue
+            if kind in ("BlockQuote", "ExpandableBlockQuote", "Details"):
+                yield (
+                    dict(
+                        inline(row.get("header")),
+                        kind="quote" if kind == "BlockQuote" else "details",
+                        open=row.get("is_open", False),
+                    ),
+                    None,
+                )
+                yield from walk(row.get("blocks", []))
+                if row.get("credit"):
+                    yield dict(inline(row["credit"]), kind="credit"), None
+                yield {"kind": "end"}, None
                 continue
             if kind == "Cover":
                 yield from walk([row["cover"]])
@@ -116,11 +146,35 @@ def blocks(doc):
             if kind == "Divider":
                 yield {"kind": "divider", "body": ""}, None
             if kind == "Table":
-                for cells in row["cells"]:
-                    yield (
-                        {"body": "  ·  ".join(inline(cell.get("text"))["body"] for cell in cells)},
-                        None,
-                    )
+                cells = [
+                    [
+                        dict(
+                            inline(cell.get("text")),
+                            header=cell.get("is_header", False),
+                            cols=cell.get("colspan", 1),
+                            rows=cell.get("rowspan", 1),
+                            align=(cell.get("align") or {})
+                            .get("@type", "")
+                            .removeprefix("pageBlockHorizontalAlignment")
+                            .lower(),
+                        )
+                        for cell in cells
+                        if cell.get("text") is not None
+                    ]
+                    for cells in row["cells"]
+                ]
+                caption = inline(row.get("caption"))
+                lines = ["  ·  ".join(x["body"] for x in line) for line in cells]
+                yield (
+                    {
+                        "kind": "table",
+                        "cells": cells,
+                        "caption": caption,
+                        "body": "\n".join(filter(None, [caption["body"], *lines])),
+                    },
+                    None,
+                )
+                continue
             for key in (
                 "text",
                 "title",
@@ -134,15 +188,20 @@ def blocks(doc):
             ):
                 if row.get(key):
                     item = inline(row[key])
-                    if prefix:
-                        item["body"] = prefix + item["body"]
-                        for entity in item["entities"]:
-                            entity["offset"] += len(prefix.encode("utf-16-le")) // 2
-                        prefix = ""
                     if kind in ("Title", "Header", "Subheader", "SectionHeading", "Subtitle"):
                         item["kind"] = "heading"
+                        item["level"] = row.get("size") or {
+                            "Title": 1,
+                            "Header": 2,
+                            "Subheader": 3,
+                        }.get(kind, 4)
                     if kind == "Preformatted":
                         item["kind"] = "code"
+                        item["language"] = row.get("language", "")
+                    if kind in ("Footer", "AuthorDate", "Kicker"):
+                        item["kind"] = "credit"
+                    if kind == "PullQuote":
+                        item["kind"] = "pull"
                     yield item, None
                     break
             if kind == "Document" and row.get("document"):
@@ -150,12 +209,13 @@ def blocks(doc):
             if row.get("blocks"):
                 yield from walk(row["blocks"])
             caption = row.get("caption") or {}
+            caption_kind = "mediaCaption" if kind in MEDIA else "credit"
             if caption.get("@type") == "pageBlockCaption" or "credit" in caption:
                 for field in ("text", "credit"):
                     if caption.get(field):
-                        yield inline(caption[field]), None
+                        yield dict(inline(caption[field]), kind=caption_kind), None
             elif caption:
-                yield inline(caption), None
+                yield dict(inline(caption), kind=caption_kind), None
             if row.get("credit"):
                 yield inline(row["credit"]), None
 
@@ -163,7 +223,17 @@ def blocks(doc):
 
 
 def plain(doc):
-    return "\n".join(item["body"] for item, _ in blocks(doc) if item.get("body"))
+    lines = []
+    prefix = ""
+    for item, _ in blocks(doc):
+        if item.get("kind") == "end":
+            prefix = ""
+        if item.get("kind") == "item":
+            prefix = item["label"] + " "
+        if item.get("body"):
+            lines.append(prefix + item["body"])
+            prefix = ""
+    return "\n".join(lines)
 
 
 def attachment(msg, index):

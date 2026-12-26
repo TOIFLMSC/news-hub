@@ -55,9 +55,46 @@ aside{display:flex;width:clamp(368px,33%,480px);border-right:1px solid var(--lin
 #posts{max-width:704px;margin:auto;padding:18px 12px 48px}
 article{overflow:hidden;background:#1b2a3a;border-radius:14px;margin-bottom:12px}
 article p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 16px}
-.richPost{padding-block:4px;min-width:0;overflow-wrap:anywhere}
-.richPost .richHeading{font-weight:650;font-size:1.12em}
-.richPost .richCode{font-family:monospace}
+/* Telegram's rich text can already include blank lines inside one paragraph. */
+article:has(>.richPost)>.by{padding-bottom:1px}
+.richPost{--pad:15px;--line-gap:1.38em;font-size:18px;line-height:1.39;padding:0 0 8px;min-width:0;overflow-wrap:anywhere}
+#posts .richPost :where(p,.richHeading,pre,blockquote,details,ol,ul){margin:0;padding:0 var(--pad);white-space:pre-wrap}
+#posts .richPost :where(p,.richHeading,pre,blockquote,details,ol,ul)+:where(p,.richHeading,pre,blockquote,details,ol,ul){margin-top:var(--line-gap)}
+.richPost b,.richPost .richHeading{font-weight:600}
+#posts .richPost .richHeading{letter-spacing:normal;line-height:1.24;margin-bottom:9px}
+#posts .richPost .richHeading+p{margin-top:0}
+.richPost h1{font-size:1.42em}
+.richPost h2{font-size:1.28em}
+.richPost h3{font-size:1.16em}
+.richPost h4{font-size:1.09em}
+.richPost h5{font-size:1.04em}
+.richPost h6{font-size:1em}
+.richPost .attachments{margin:8px 0 6px}
+.richPost .tile{display:block}
+.richPost .tile img{width:100%;height:auto;max-height:none;object-fit:contain;background:transparent}
+.richPost .richCredit{font-size:.88em;color:var(--sub)}
+#posts .richPost :is(pre,blockquote,details){margin:8px var(--pad);padding:8px 10px;border-radius:6px;background:color-mix(in srgb,var(--blue) 9%,transparent)}
+#posts .richPost blockquote{display:block;-webkit-line-clamp:none;overflow:visible;color:inherit;font-size:inherit;border:0;border-inline-start:3px solid var(--blue)}
+#posts .richPost :is(blockquote,details,li) p{padding:0}
+.richPost summary{font-weight:600;cursor:pointer}
+.richPost details:not([open])>:not(summary){display:none}
+#posts .richPost pre{font: .88em/1.45 Consolas,monospace;white-space:pre;overflow:auto}
+#posts .richPost :is(ol,ul){padding-inline-start:calc(var(--pad) + 1.6em);list-style:disc}
+#posts .richPost ol{list-style:decimal}
+.richPost li{margin:0;padding:0;counter-increment:list-item;display:list-item}
+.richPost li+li{margin-top:.72em}
+.richPost li::before{content:none}
+.richPost li.labeled{list-style:none}
+.richPost .marker{position:absolute;inset-inline-end:calc(100% + .35em);white-space:nowrap}
+.richTable{max-width:100%;overflow:auto;margin-block:8px;container-type:inline-size}
+.richTable caption{position:sticky;inset-inline-start:0;max-width:100cqi;padding:5px var(--pad);text-align:start;font-weight:600}
+.richTable table{border-collapse:collapse;min-width:100%;font-size:.86em;white-space:pre-wrap}
+.richTable :is(th,td){border:1px solid var(--line);padding:5px 9px;min-width:5em}
+.richTable th{background:color-mix(in srgb,var(--blue) 9%,transparent);font-weight:600}
+.richTable .cell-right{text-align:right}
+.richTable .cell-center{text-align:center}
+.richTable .cell-left{text-align:left}
+@media(max-width:760px){.richPost{--pad:12px;font-size:16px;line-height:1.44}}
 .richPost hr{border:0;border-top:1px solid var(--line);margin:8px 16px}
 .richPost .richButton{display:block;width:fit-content;max-width:92%;margin:6px auto;padding:6px 16px;border-radius:18px;background:color-mix(in srgb,var(--blue) 12%,transparent);font-weight:600;color:var(--blue);text-decoration:none}
 .richPost .richButton:hover{background:color-mix(in srgb,var(--blue) 20%,transparent)}
