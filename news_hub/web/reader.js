@@ -109,7 +109,7 @@ async function boot(){
 }
 const sc=ui("scroll"),posts=ui("posts");
 let folder="main",directory,chat=null,news=false,epoch=0,loading=false,end=false,topEnd=false,gap=false;
-let redraw=0,settle=0,viewTimer=0,loadTimer=0,lastSeen=new Set(),marked=new Set();
+let redraw=0,settle=0,viewTimer=0,lastSeen=new Set(),marked=new Set();
 function setUnread(b,c){
   let counter=b.querySelector("em");
   if(!counter&&c.unread){counter=create("em");b.append(counter)}
@@ -123,7 +123,7 @@ function setUnread(b,c){
 }
 function folderButton(key,name){
   const b=button("",()=>{
-    hideTopics();folder=key;ui("search").value="";
+    cancelRowTap();hideTopics();folder=key;ui("search").value="";
     if(mobileFolders.matches)b.scrollIntoView({inline:"nearest",block:"nearest"});
     return refresh();
   });
@@ -159,6 +159,8 @@ async function watchUnread(){
     for(const c of d.chats){
       if(!Object.hasOwn(delta.changed,c.id))continue;
       c.deltaRevision=d.readRevision;
+      openings.delete(c.id);
+      if(delta.topicPages?.[c.id])c.topicPage=delta.topicPages[c.id];
       c.unread=delta.changed[c.id];
       if(delta.latest?.[c.id])Object.assign(c,delta.latest[c.id]);
       if(delta.topics?.[c.id]){
@@ -189,9 +191,94 @@ function lastMessageTime(b,stamp){
   el.title=date.toLocaleString("ru-RU");
   setText(el,(today?clockFormat:shortDate).format(date));
 }
+// Only summaries and short read-only channel pages. Opening a chat is a separate POST.
+const openings=new Map(),readingAll=new Set();
+let warmingRows=0,warmTimer=0,hoverTimer=0;
+function opening(c){
+  const entry=openings.get(c.id);
+  if(entry&&entry.until>performance.now()&&entry.date===c.date&&entry.unread===c.unread&&
+     !c.protected&&entry.forum===!!c.forum)return entry;
+  openings.delete(c.id);
+}
+function warmRow(c){
+  if(document.hidden||news||warmingRows>=2||opening(c)||c.protected||readingAll.has(c.id))return;
+  if(c.forum?c.topicPage:!c.channel||chat?.id===c.id)return;
+  const slot={date:c.date,unread:c.unread,forum:!!c.forum,until:performance.now()+10000};
+  if(openings.size>=6)openings.delete(openings.keys().next().value);
+  openings.set(c.id,slot);warmingRows++;
+  const discard=()=>{if(openings.get(c.id)===slot)openings.delete(c.id)};
+  setTimeout(expireOpening,10000,c.id,slot.until);
+  slot.request=api(c.forum?"/api/topics/"+c.id+"?query=&cursor=":"/api/preview/"+c.id)
+    .then(data=>{
+      if(!(c.forum?data.topics:data.messages)?.length||data.gap){discard();return null}
+      slot.page=data;return data;
+    }).catch(()=>{discard();return null}).finally(()=>warmingRows--);
+}
+function expireOpening(id,until){
+  if(openings.get(id)?.until===until)openings.delete(id);
+}
+function warmNearby(){
+  clearTimeout(warmTimer);
+  warmTimer=setTimeout(()=>{
+    if(news||document.hidden||forum||chat&&mobileFolders.matches||navigator.connection?.saveData)return;
+    const box=chatList.getBoundingClientRect();
+    const rows=[...chatList.querySelectorAll("button[data-cid]")].filter(row=>{
+      const r=row.getBoundingClientRect();
+      return r.bottom>box.top&&r.top<box.bottom;
+    });
+    if(scrollDirection<0)rows.reverse();
+    const candidates=rows.map(row=>row.chat).filter(c=>c.channel&&!c.protected&&chat?.id!==c.id);
+    for(const c of candidates.slice(0,2))warmRow(c);
+  },260);
+}
+async function readChannel(c){
+  if(!c.channel||c.forum||readingAll.has(c.id))return;
+  readingAll.add(c.id);openings.delete(c.id);
+  const id=epoch;
+  try{
+    const result=await writeFeed("/api/read-all/"+c.id,{});
+    if(id===epoch&&chat?.id===c.id){
+      readThrough=Math.max(readThrough,Number(result.boundary||0));
+      gap=false;ui("readHere")?.remove();ui("desc").textContent="Канал · оценки видны только тебе";
+    }
+    if(!news)refresh().catch(error);
+  }catch{toast("Не удалось отметить канал прочитанным. Повтори попытку.")}
+  finally{readingAll.delete(c.id)}
+}
+let tapRow=null;
+function cancelRowTap(){
+  clearTimeout(tapRow?.timer);tapRow=null;
+}
+function activateRow(b,e){
+  const c=b.chat;
+  const again=tapRow?.button===b;
+  cancelRowTap();
+  if(c.channel&&e.detail>0&&mobileFolders.matches){
+    // The list disappears on narrow screens. Keep the target under the second tap.
+    if(again){
+      if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readChannel(c);
+      return;
+    }
+    warmRow(c);
+    tapRow={button:b,timer:setTimeout(()=>{
+      tapRow=null;
+      if(b.isConnected&&!news)openChat(b.chat).catch(error);
+    },240)};
+    return;
+  }
+  if(c.channel&&(e.detail>1||chat?.id===c.id&&!news&&!forum&&(firstReady||loading)))return;
+  openChat(c).catch(error);
+}
 function chatRow(b,c){
   if(!b){
-    b=button("",row=>openChat(row.chat));
+    b=create("button");b.type="button";
+    b.onclick=e=>activateRow(b,e);
+    b.ondblclick=e=>{
+      if(!mobileFolders.matches&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readChannel(b.chat);
+    };
+    b.onpointerenter=()=>{clearTimeout(hoverTimer);hoverTimer=setTimeout(()=>warmRow(b.chat),75)};
+    b.onpointerleave=()=>clearTimeout(hoverTimer);
+    b.onfocus=()=>warmRow(b.chat);
     b.dataset.cid=c.id;
     b.append(portrait(c,true),create("b"),create("small"));
   }else if(c.avatar!==b.chat.avatar||c.name!==b.chat.name||c.saved!==b.chat.saved||
@@ -201,7 +288,7 @@ function chatRow(b,c){
   }
   b.chat=c;
   b.classList.toggle("selected",chat?.id===c.id);
-  b.title=chatName(c);
+  b.title=chatName(c)+(c.channel?" · Двойной щелчок — прочитать всё":"");
   setText(b.querySelector("b"),chatName(c));
   setText(b.querySelector("small"),c.forum?"Темы · "+(c.preview||"Обсуждения"):c.preview||(c.channel?"Канал":"Чат"));
   lastMessageTime(b,c.date);
@@ -228,6 +315,9 @@ function renderDirectory(){
   for(const b of prior.values()){clearPhotos(b);b.remove()}
   if(!items.length)node.append(create("p",directory.loading?"Загружаем чаты…":folder==="active"?"Первая оценка добавит канал сюда.":"Чаты не найдены","empty"));
   node.scrollTop=top;
+  if(items.length&&node.warmedKey!==key){
+    node.warmedKey=key;warmNearby();
+  }
   node.onscroll=()=>{
     if(count>=items.length||node.scrollHeight-node.scrollTop-node.clientHeight>=node.clientHeight*1.6)return;
     const chunk=items.slice(count,count+60);
@@ -250,7 +340,7 @@ async function refresh(){
     for(const c of d.chats){
       const live=newer.get(c.id);
       if(live)Object.assign(c,{unread:live.unread,topicUnread:live.topicUnread,
-        date:live.date,preview:live.preview,deltaRevision:live.deltaRevision});
+        topicPage:live.topicPage,date:live.date,preview:live.preview,deltaRevision:live.deltaRevision});
     }
   }
   const warmup=!d.loading&&(!directory||directory.loading);
@@ -266,9 +356,12 @@ async function refresh(){
   if(d.paused)ui("connection").textContent="Сбор приостановлен · мало места";
   if(d.loading)setTimeout(()=>{if(id===redraw&&!news)refresh().catch(error)},1200);
 }
-ui("search").oninput=renderDirectory;
+ui("search").oninput=()=>{cancelRowTap();renderDirectory()};
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  cancelRowTap();
+  readThrough=0;
+  posts.inert=false;scrollIntent=0;lastScroll=0;
   flushActivity();
   lastInput=0;
   replyIntent++;
@@ -282,7 +375,7 @@ function reset(){
   ui("readHere")?.remove();
   epoch++;loading=false;topEnd=end=gap=false;lastSeen.clear();marked.clear();sweep=null;
   ui("toast").hidden=true;
-  clearTimeout(settle);clearTimeout(viewTimer);viewTimer=0;clearTimeout(loadTimer);
+  clearTimeout(settle);clearTimeout(viewTimer);viewTimer=0;
   for(const el of posts.querySelectorAll("video,audio"))unload(el);
   posts.replaceChildren();sc.scrollTop=0;
   ui("toggle").hidden=true;ui("desc").textContent="";
@@ -335,9 +428,30 @@ async function openChat(c,t=null,chosen=false){
   ui("title").textContent=t?t.name:chatName(c);
   ui("desc").textContent=t?c.name:c.channel?"Канал · оценки видны только тебе":c.forum?"Все сообщения":c.group?"Группа":"Чат";
   for(const row of ui("chats").children)row.classList.toggle("selected",row.dataset.cid===c.id);
-  empty("Загружаем сообщения…");
+  const warmed=c.channel?opening(c):null;
+  openings.delete(c.id);
+  function paint(data){
+    if(!data||id!==epoch||firstReady||!loading||!data.messages.every(m=>m.source===c.id))return;
+    posts.inert=true;
+    posts.replaceChildren(...data.messages.map(article));
+    positionFirst(data,c);
+    posts.previewStart=sc.scrollTop;
+  }
   selectTopic();
-  if(id===epoch)await page("first");
+  const wait=setTimeout(()=>{if(id===epoch&&!posts.childElementCount)empty("Загружаем сообщения…")},320);
+  try{
+    const ready=page("first");
+    if(warmed?.page)paint(warmed.page);
+    else if(warmed)warmed.request.then(paint).catch(()=>{});
+    await ready;
+  }finally{clearTimeout(wait)}
+}
+function positionFirst(data,c){
+  const first=[...posts.querySelectorAll("article[data-mid]")].find(a=>Number(a.dataset.mid)>Number(data.boundary));
+  const block=first?.closest(".series")||first;
+  const start=block?.previousElementSibling?.classList.contains("day")?block.previousElementSibling:block;
+  sc.scrollTop=start&&(data.unread??topic?.unread??c.unread)?start.offsetTop-posts.offsetTop:sc.scrollHeight;
+  lastScroll=sc.scrollTop;
 }
 function channelControl(excluded){
   if(!chat?.channel)return;
@@ -377,9 +491,18 @@ async function page(dir){
       }
     }else data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
     if(id!==epoch)return;
+    // Preserve the reader's actual position if they scrolled a provisional page.
+    let keep;
+    if(posts.inert&&posts.previewStart!==sc.scrollTop){
+      const edge=sc.getBoundingClientRect().top;
+      const visible=[...posts.children].find(el=>el.dataset.mid&&el.getBoundingClientRect().bottom>edge);
+      if(visible)keep={mid:visible.dataset.mid,top:visible.getBoundingClientRect().top};
+    }
+    if(dir==="first"&&posts.inert){clearPhotos(posts);posts.replaceChildren();posts.inert=false}
     if(dir==="first")revision=data.revision||0;
     if(dir==="first"||data.messages.length)posts.querySelectorAll(":scope > .empty").forEach(n=>n.remove());
-    if(data.gap){
+    if(dir==="first")readThrough=Math.max(readThrough,Number(data.boundary||0));
+    if(data.gap&&!readThrough){
       gap=true;ui("desc").textContent="Есть более ранние непрочитанные";
       const read=button("Читать с этого места",b=>{
         if(confirm("Отметить более ранние сообщения прочитанными в Telegram?")){
@@ -408,14 +531,18 @@ async function page(dir){
       posts[where](...nodes);
       if(data.messages.length&&!c.channel)groupMessages();
     };
-    if(dir==="before"){insert("prepend");sc.scrollTop+=sc.scrollHeight-before;topEnd=!nodes.length}
+    if(dir==="before"){
+      const top=sc.scrollTop;
+      insert("prepend");sc.scrollTop=top+sc.scrollHeight-before;lastScroll=sc.scrollTop;topEnd=!nodes.length;
+    }
     else{
       insert("append");
       if(dir==="first"){
-        const first=[...posts.querySelectorAll("article[data-mid]")].find(a=>Number(a.dataset.mid)>Number(data.boundary));
-        const block=first?.closest(".series")||first;
-        const start=block?.previousElementSibling?.classList.contains("day")?block.previousElementSibling:block;
-        sc.scrollTop=start&&(topic?.unread??c.unread)?start.offsetTop-posts.offsetTop:sc.scrollHeight;
+        positionFirst(data,c);
+        if(keep){
+          const target=nodes.find(node=>node.dataset.mid===keep.mid);
+          if(target)sc.scrollTop+=target.getBoundingClientRect().top-keep.top;
+        }
         if(!nodes.length)empty("Нет сообщений.");
       }
       if(dir==="after"&&!nodes.length){
@@ -428,16 +555,16 @@ async function page(dir){
       setKeyboard(data.replyMarkup);
       prepareComposer(id,c,tid);
     }
-    if(nodes.length||(dir==="after"&&!topEnd&&sc.scrollTop<135))schedule();
+    if(nodes.length||dir!=="first")schedule();
     if(dir==="first"&&nodes.length)preload();
   }catch(e){
     if(id!==epoch)return;
-    if(dir==="first"){empty("История недоступна.");posts.append(button("Повторить",()=>openChat(c,topic,true)))}
+    if(dir==="first"){clearPhotos(posts);posts.inert=false;empty("История недоступна.");posts.append(button("Повторить",()=>openChat(c,topic,true)))}
     throw e;
   }finally{if(epoch===id)loading=false}
 }
 const dayLabel=new Intl.DateTimeFormat("ru",{day:"numeric",month:"long",year:"numeric"});
-let unreadBoundary=0;
+let unreadBoundary=0,readThrough=0;
 const regularMessage=/^message(Text|AnimatedEmoji|Photo|Video|VideoNote|VoiceNote|Audio|Document|Animation|Sticker|Contact|Location|Venue|Poll|Dice|Game|Story|PaidMedia|Checklist)$/;
 function continuesSeries(a,b){
   if(!a||a.source!==b.source||!!a.out!==!!b.out||a.topic!==b.topic||
@@ -615,7 +742,7 @@ function mountMedia(host,m,preview=false){
     function add(){
       const tag=item.media.mime.startsWith("image")?"img":item.media.mime.startsWith("video")?"video":"audio";
       const player=create(tag);
-      const url="/media/"+item.source+"/"+item.mid;
+      const url=attachmentUrl(item);
       if(tag==="video")configureVideo(player,item,preview);
       else if(tag==="audio"){player.controls=true;player.preload=preview?"metadata":"none"}
       else{
@@ -667,7 +794,63 @@ function forwardLabel(el,origin){
   if(origin.avatar)line.append(portrait(origin));
   line.append(label);box.append(line);el.append(box);
 }
+function attachmentUrl(item){
+  return "/media/"+item.source+"/"+item.mid+(item.block==null?"":"?block="+item.block+"&topic="+(topic?.id||0));
+}
+function richContent(host,m){
+  const box=create("div",null,"richPost");host.append(box);
+  box.dir=m.rtl?"rtl":"auto";
+  function draw(blocks){
+    for(const [index,block] of blocks.entries()){
+      if(block.media){
+        mountMedia(box,{source:m.source,mid:m.mid,published:m.published,kind:block.mediaKind,
+          media:block.media,block:index,author:m.author,name:m.name});
+      }
+      if(block.kind==="divider"){box.append(create("hr"));continue}
+      if(!block.body)continue;
+      if(block.kind==="button"&&block.url){
+        try{
+          const url=new URL(block.url);
+          if(["https:","http:"].includes(url.protocol)){
+            const a=create("a",block.body+" ↗","richButton");
+            a.href=url.href;a.target="_blank";a.rel="noopener noreferrer";
+            a.onclick=e=>{if(!confirm("Перейти на "+url.hostname+"?"))e.preventDefault()};
+            box.append(a);continue;
+          }
+        }catch{}
+      }
+      const p=formatted(block);
+      if(block.kind==="heading")p.className="richHeading";
+      if(block.kind==="code")p.className="richCode";
+      box.append(p);
+    }
+  }
+  draw(m.blocks);
+  if(m.partial&&!posts.inert){
+    const retry=button("Показать полностью",async b=>{
+      b.disabled=true;
+      try{
+        const full=await api("/api/rich/"+m.source+"/"+m.mid+"?topic="+(topic?.id||0));
+        if(!box.isConnected)return;
+        if(!full.blocks?.length||full.partial)throw Error();
+        Object.assign(m,{body:full.body,blocks:full.blocks,partial:false});
+        box.replaceChildren();draw(m.blocks);schedule();
+      }catch{b.disabled=false;b.textContent="Повторить загрузку"}
+    });
+    retry.className="loadRich";box.append(retry);
+    richLoader.observe(retry);
+  }else if(!box.childElementCount&&!m.partial){
+    box.append(button("Открыть публикацию в Telegram",()=>openOriginal(m.source,m.mid)));
+  }
+}
+const richLoader=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries){
+    if(!isIntersecting||!target.isConnected)continue;
+    richLoader.unobserve(target);target.click();
+  }
+},{root:sc,rootMargin:"500px"});
 function captions(host,m){
+  if(m.blocks){richContent(host,m);return}
   const done=new Set();
   for(const p of m.parts||[m]){
     if(!p.body||done.has(p.body))continue;
@@ -746,7 +929,7 @@ function mountQuote(host,m){
   node.quote=m.replyTo;fillQuote(node,m.replyTo);host.append(node);
   if(m.replyTo.pending){
     node.lookup="/api/reply/"+m.source+"/"+m.replyTo.via;
-    replyLoader.observe(node);
+    if(!posts.inert)replyLoader.observe(node);
   }
 }
 function article(m){
@@ -846,6 +1029,7 @@ function unload(el){
 }
 function preload(){
   if(!canRead()){pauseVideos();return}
+  lastPreload=performance.now();
   const area=sc.getBoundingClientRect(),h=area.height;
   let videos=0,best=null,rank=Infinity;
   const elements=[...posts.querySelectorAll("[data-url]")].map(el=>({el,r:el.getBoundingClientRect()}));
@@ -856,7 +1040,7 @@ function preload(){
     const fraction=(Math.min(r.bottom,area.bottom)-Math.max(r.top,area.top))/Math.max(1,Math.min(r.height,h));
     if(el.tagName==="VIDEO"&&fraction<=0)stopVideo(el);
     if(photo&&el.closest(".gif")&&fraction<=0){unload(el);continue}
-    if(behind>h||ahead>2*h){if(photo||el.paused)unload(el);continue}
+    if(behind>h*(scrollIntent<0?2:1)||ahead>h*(scrollIntent<0?1:2)){if(photo||el.paused)unload(el);continue}
     if(!photo&&behind>0&&el.paused)continue;
     if(!photo&&videos++>0&&ahead>0){if(el.paused)unload(el);continue}
     if(!photo)el.preload="auto";
@@ -897,6 +1081,11 @@ function record(){
   for(const el of posts.querySelectorAll("article")){
     const mid=el.dataset.mid||el.dataset.sponsor;
     const key=el.dataset.source+"/"+mid;
+    // Reading any later Telegram message advances the whole inbox boundary.
+    if(el.message?.partial){
+      if(chat&&Number(mid)>readThrough)break;
+      continue;
+    }
     if(chat&&lastSeen.has(key))continue;
     const b=el.getBoundingClientRect();
     const visible=el.dataset.sponsor?Math.min(b.bottom,r.bottom)-Math.max(b.top,r.top):
@@ -926,28 +1115,41 @@ function record(){
       .catch(()=>{if(epoch===id)for(const item of chunk)lastSeen.delete(item.key)});
   }
 }
+let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0;
+function nearEdge(){
+  scrollFrame=0;
+  if(!canRead())return;
+  if(chat&&performance.now()-lastPreload>180)preload();
+  if(loading)return;
+  const h=sc.clientHeight,top=sc.scrollTop,bottom=sc.scrollHeight-h-top;
+  if(news){
+    if(bottom<Math.max(h,450)&&feedCursor)moreTimeline(epoch).catch(error);
+    return;
+  }
+  if(!chat)return;
+  const after=!end&&bottom<h*(scrollIntent<0 ? .5 : 1.75);
+  const before=!topEnd&&top<h*(scrollIntent>0 ? .5 : 1.75);
+  if(before&&(!after||scrollIntent<0))page("before").catch(error);
+  else if(after)page("after").catch(error);
+}
 function schedule(){
-  clearTimeout(settle);clearTimeout(loadTimer);
+  clearTimeout(settle);
   if(news){clearTimeout(viewTimer);viewTimer=0}
   if(!canRead()){sweep=null;pauseVideos();return}
   settle=setTimeout(preload,85);
   if(!viewTimer)viewTimer=setTimeout(record,news?1500:60);
-  loadTimer=setTimeout(()=>{
-    if(news&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<450){
-      if(feedCursor&&!loading)moreTimeline(epoch).catch(error);
-      return;
-    }
-    if(!chat||loading||!canRead())return;
-    if(!end&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<240)page("after").catch(error);
-    else if(!topEnd&&sc.scrollTop<135)page("before").catch(error);
-  },180);
+  if(!scrollFrame)scrollFrame=requestAnimationFrame(nearEdge);
 }
-sc.addEventListener("scroll",()=>{trackScroll();schedule()},{passive:true});
+sc.addEventListener("scroll",()=>{
+  if(sc.scrollTop!==lastScroll)scrollIntent=Math.sign(sc.scrollTop-lastScroll);
+  lastScroll=sc.scrollTop;
+  trackScroll();schedule();
+},{passive:true});
 window.addEventListener("resize",()=>{sweep=null;schedule()});
 window.addEventListener("focus",schedule);
 window.addEventListener("blur",()=>{sweep=null;clearTimeout(viewTimer);viewTimer=0});
 document.addEventListener("visibilitychange",()=>{
-  if(document.hidden)warmPage=null;
+  if(document.hidden){warmPage=null;openings.clear();cancelRowTap()}
   if(!document.hidden)watchUnread();
   if(document.hidden)for(const v of document.querySelectorAll("video"))stopVideo(v);
   schedule();
@@ -963,6 +1165,8 @@ const icons=new Map(),pendingIcons=new Map(),iconQueue=new Set();
 let iconBytes=0,scrollDirection=1,lastTop=0,iconFrame=0;
 const chatList=ui("chats");
 chatList.addEventListener("scroll",()=>{
+  cancelRowTap();
+  warmNearby();
   if(lastTop!==chatList.scrollTop)scrollDirection=chatList.scrollTop>lastTop?1:-1;
   lastTop=chatList.scrollTop;
   if(!iconFrame)iconFrame=requestAnimationFrame(()=>{iconFrame=0;fillIcons()});
@@ -1042,6 +1246,7 @@ function portrait(c,inList=false){
   return el;
 }
 function clearPhotos(parent){
+  for(const node of parent.querySelectorAll(".loadRich"))richLoader.unobserve(node);
   if(parent.matches("article[data-mid]")){menuLoader.unobserve(parent);menuQueue.delete(parent)}
   for(const node of parent.querySelectorAll("article[data-mid]")){menuLoader.unobserve(node);menuQueue.delete(node)}
   for(const node of parent.querySelectorAll(".quote")){replyLoader.unobserve(node);replyQueue.delete(node)}
@@ -1131,11 +1336,13 @@ function topics(c,choose,back,browse=false){
       }
     }
     const more=button("Загружаем темы…",()=>{more.remove();load(false)});more.disabled=true;
-    list.append(more);
-    try{
-      const previous=c.topicUnread;
-      const page=await api("/api/topics/"+c.id+"?query="+encodeURIComponent(input.value)+"&cursor="+cursor);
-      if(!current()||stamp!==request)return;
+    const previous=c.topicUnread;
+    const initial=browse&&fresh&&!input.value;
+    const slot=initial?opening(c):null;
+    const cached=initial&&(c.topicPage||slot?.page);
+    const currentPage=()=>current()&&stamp===request;
+    function render(page){
+      if(cached)list.querySelectorAll(":scope > :not(.allTopics)").forEach(node=>node.remove());
       more.remove();
       for(const t of page.topics){
         if(list.querySelector('[data-topic="'+t.id+'"]'))continue;
@@ -1157,10 +1364,23 @@ function topics(c,choose,back,browse=false){
       if(cursor){more.disabled=false;more.textContent="Ещё темы";list.append(more)}
       if(!list.querySelector('[data-topic]:not([data-topic="0"])')&&!cursor)list.append(create("p","Темы не найдены","empty"));
       if(browse)selectTopic();
-    }catch(e){if(current()&&stamp===request){
+    }
+    if(cached)render(cached);
+    const delay=setTimeout(()=>{if(currentPage()&&!cached)list.append(more)},300);
+    try{
+      const page=(!cached&&slot?await slot.request:null)||
+        await api("/api/topics/"+c.id+"?query="+encodeURIComponent(input.value)+"&cursor="+(initial?"":cursor));
+      if(!currentPage())return;
+      if(initial){
+        c.topicPage=page;
+        if(cached&&JSON.stringify(page)===JSON.stringify(cached))return;
+      }
+      render(page);
+    }catch(e){if(currentPage()&&!cached){
+      list.append(more);
       if(browse){more.textContent="Не удалось загрузить темы · Повторить";more.disabled=false}
       else{more.remove();warn(e)}
-    }}
+    }}finally{clearTimeout(delay)}
   }
   input.oninput=()=>{request++;clearTimeout(timer);timer=setTimeout(()=>load(true),220)};
   load(true);
@@ -1569,7 +1789,7 @@ function showMedia(item){
     if(video){configureVideo(el,item,true)}
     else el.alt="Фотография";
     el.onerror=()=>{if(el.isConnected)canvas.replaceChildren(button("Загрузить ещё раз",show))};
-    el.src="/media/"+item.source+"/"+item.mid;
+    el.src=attachmentUrl(item);
     canvas.replaceChildren(el);
     if(video){
       if(item.kind==="messageVideoNote")noteControls(canvas,el,item);
@@ -1585,9 +1805,9 @@ function showMedia(item){
   const caption=item.body?item:(m.parts||[m]).find(p=>p.body);
   ui("caption").replaceChildren(...(caption?[formatted(caption)]:[]));
   const save=ui("saveMedia");
-  save.hidden=!!chat?.protected||!item.saveable;
+  save.hidden=!!chat?.protected||!item.saveable||item.block!=null;
   save.href="/media/download/"+item.source+"/"+item.mid+"?topic="+g.tid;
-  ui("shareMedia").hidden=!!chat?.protected;
+  ui("shareMedia").hidden=!!chat?.protected||item.block!=null;
   updateArrows(g);
 }
 function adjacent(g,side){
@@ -1596,12 +1816,12 @@ function adjacent(g,side){
 }
 function updateArrows(g){
   [ui("prevMedia"),ui("nextMedia")].forEach((el,i)=>{
-    el.disabled=!!g.busy||!!(g.done[i]&&!adjacent(g,i));
+    el.disabled=g.item.block!=null||!!g.busy||!!(g.done[i]&&!adjacent(g,i));
   });
 }
 async function moveMedia(side){
   const g=gallery;
-  if(!g||g.busy)return;
+  if(!g||g.busy||g.item.block!=null)return;
   g.busy=true;updateArrows(g);
   try{
     let next=adjacent(g,side);
@@ -2230,7 +2450,7 @@ function messageControls(el,by,m,bubble){
     trigger.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
     by.append(trigger);
   }
-  if(!menuRights(m)||!m.quick)menuLoader.observe(el);
+  if(!posts.inert&&(!menuRights(m)||!m.quick))menuLoader.observe(el);
   el.oncontextmenu=e=>{
     if(e.shiftKey||e.target.closest("a,input,textarea")||(!bubble&&e.target.closest("video,audio")))return;
     e.preventDefault();

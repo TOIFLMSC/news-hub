@@ -21,6 +21,7 @@ class ForumReads:
         self.counts = {}
         self.badges = {}
         self.latest = {}
+        self.heads = {}
         self.mutes = {}
         self.default_mute = 0
         self.due = {}
@@ -133,6 +134,7 @@ class ForumReads:
             offsets = (0, 0, 0)
             visited = set()
             counts = {}
+            head = None
             last = {"date": 0, "preview": ""}
             muted = set()
             default = self.mutes.get(cid)
@@ -143,6 +145,8 @@ class ForumReads:
                 topics, cursor = await self.r.dialogs.topic_page(cid, "", offsets)
                 if generation != self.generation or not self.r.chats.get(cid, {}).get("forum"):
                     return
+                if not any(offsets) and topics and all("name" in t["info"] for t in topics):
+                    head = self.r.dialogs.topic_rows(topics, cursor)
                 for t in topics:
                     info = t["info"]
                     if info["chat_id"] != cid:
@@ -175,6 +179,14 @@ class ForumReads:
                 return
             # Desktop counts unmuted unread topics, falling back to all if all are muted.
             badge = len(counts) - len(muted) or len(counts)
+            if head and len(visited) == 2 and not topics:
+                head["next"] = None
+            if head != self.heads.get(cid):
+                if head:
+                    self.heads[cid] = head
+                else:
+                    self.heads.pop(cid, None)
+                self.r.read_changed(cid)
             if (
                 counts != self.counts.get(cid)
                 or badge != self.badges.get(cid)

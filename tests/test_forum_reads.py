@@ -62,6 +62,23 @@ class ForumReadsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.folder_counts()["main"], 1)
 
+    async def test_directory_reuses_topic_preview_and_emits_changes(self):
+        r = self.r
+        d = r.directory("main")
+        t = topic(2, 7)
+        t.update(is_pinned=False, last_read_inbox_message_id=4)
+        t["info"].update(name="Demo", is_general=False, is_closed=False, is_hidden=False)
+        await self.scan(page(t, cursor=2), page())
+        result = r.directory("main")["chats"][0]["topicPage"]
+        self.assertEqual(result["topics"][0]["name"], "Demo")
+        self.assertIsNone(result["next"])
+        self.assertEqual((await r.unread(d["readRevision"]))["topicPages"]["101"], result)
+        rev = r.read_revision
+        t["info"]["name"] = "Changed"
+        await self.scan(page(t))
+        self.assertGreater(r.read_revision, rev)
+        self.assertEqual((await r.unread(rev, "archive"))["topicPages"], {})
+
     async def test_count_topics_separately_and_keep_last_full_snapshot(self):
         r = self.r
         await self.scan(

@@ -8,7 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, interactions, pilot, store
+from . import albums, interactions, pilot, rich, store
 from .dialogs import Dialogs, forum_id, topic_summary
 from .forum_reads import ForumReads
 from .telegram import TelegramError
@@ -34,6 +34,8 @@ def body(msg):
     if msg.get("restriction_info"):
         return "Содержимое ограничено Telegram"
     data = msg.get("content", {})
+    if doc := rich.document(msg):
+        return rich.plain(doc)
     field = data.get("text") or data.get("caption") or {}
     if isinstance(field, dict) and field.get("text"):
         return field["text"]
@@ -153,6 +155,18 @@ def present(msg):
         and isinstance(data.get("text") or data.get("caption"), dict)
         else [],
     }
+    if doc := rich.document(msg):
+        rows = result["blocks"] = []
+        for item, content in rich.blocks(doc):
+            if content:
+                media_item = present(dict(msg, content=content))
+                if not media_item.get("media"):
+                    item["body"] = "Медиа недоступно"
+                else:
+                    item.update(media=media_item["media"], mediaKind=content["@type"])
+            rows.append(item)
+        result["partial"] = not doc.get("is_full", True)
+        result["rtl"] = doc.get("is_rtl", False)
     media_info = media(msg)
     if card := link_card(msg):
         result["link"] = card
@@ -237,6 +251,8 @@ class Reader:
         self.file_locks = WeakValueDictionary()
         self.file_slots = asyncio.Semaphore(3)
         self.chat_lock = asyncio.Lock()
+        self.preview_slots = asyncio.Semaphore(2)
+        self.rich_slots = asyncio.Semaphore(3)
         self.clear()
 
     def clear(self):
@@ -251,6 +267,8 @@ class Reader:
         self.main_position = 0
         self.read_revision = 0
         self.read_changes = {}
+        self.previews = {}
+        self.content_versions = {}
         self.read_event = asyncio.Event()
         self.warming = False
         self.chats = {}
@@ -332,6 +350,12 @@ class Reader:
             "readRevision": self.read_revision,
             "feedRevision": self.feed_revision(),
             "counts": self.folder_counts(),
+            "topicPages": {
+                str(cid): page
+                for cid, page in self.forums.heads.items()
+                if self.read_changes.get(cid, 0) > after
+                and self.chats.get(cid, {}).get("positions", {}).get(folder)
+            },
             "latest": {
                 str(cid): self.forums.last_message(cid)
                 for cid, rev in self.read_changes.items()
@@ -426,6 +450,20 @@ class Reader:
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if c.get("channel") and (
+                typ
+                in (
+                    "updateNewMessage",
+                    "updateMessageEdited",
+                    "updateMessageContent",
+                    "updateChatLastMessage",
+                    "updateChatHasProtectedContent",
+                    "updateChatReadInbox",
+                )
+                or (typ == "updateDeleteMessages" and not e.get("from_cache"))
+            ):
+                self.previews.pop(cid, None)
+                self.content_versions[cid] = self.content_versions.get(cid, 0) + 1
             if typ == "updateChatIsMarkedAsUnread":
                 c["marked"] = e["is_marked_as_unread"]
                 self.read_changed(cid)
@@ -582,6 +620,7 @@ class Reader:
                     self.forums.last_message(cid),
                     unread=self.forums.badge(cid),
                     topicUnread=self.forums.counts.get(cid),
+                    topicPage=self.forums.heads.get(cid),
                 )
             rows.append(row)
         rows.sort(key=lambda c: (c["positions"].get(key, 0), int(c["id"])), reverse=True)
@@ -608,6 +647,50 @@ class Reader:
 
     async def message(self, cid, mid):
         return await self.call("getMessage", chat_id=cid, message_id=mid)
+
+    async def expand_rich(self, msg):
+        doc = rich.document(msg)
+        if not doc or doc.get("is_full", True):
+            return msg
+        async with self.rich_slots:
+            full = await self.call(
+                "getFullRichMessage", chat_id=msg["chat_id"], message_id=msg["id"]
+            )
+        return dict(msg, content=dict(msg["content"], message=full))
+
+    async def read_all(self, cid):
+        current = await self.chat(cid)
+        if current["id"] != cid or not channel(current):
+            raise TelegramError(403)
+        boundary = current.get("last_read_inbox_message_id") or 0
+        if current["unread_count"]:
+
+            def published(m):
+                return (
+                    m
+                    and m.get("chat_id") == cid
+                    and m.get("id", 0) > 0
+                    and not m.get("sending_state")
+                    and not m.get("scheduling_state")
+                )
+
+            last = current.get("last_message")
+            if not published(last):
+                last = next((m for m in await self.page(cid, limit=20) if published(m)), None)
+            if not last:
+                raise TelegramError(409)
+            await self.call(
+                "viewMessages",
+                chat_id=cid,
+                message_ids=[last["id"]],
+                source={"@type": "messageSourceChatHistory"},
+                force_read=True,
+            )
+            boundary = max(boundary, last["id"])
+        if current.get("is_marked_as_unread"):
+            await self.call("toggleChatIsMarkedAsUnread", chat_id=cid, is_marked_as_unread=False)
+        self.previews.pop(cid, None)
+        return boundary
 
     async def switch(self, cid, topic=0):
         async with self.chat_lock:
@@ -723,9 +806,21 @@ class Reader:
             result["rateable"] = all(eligible(x) for x in parts)
         return result
 
-    async def history(self, cid, anchor, direction, topic=0, topic_info=None):
+    async def preview_channel(self, cid):
+        if not self.chats.get(cid, {}).get("channel"):
+            raise TelegramError(403)
+        if self.preview_slots.locked():
+            raise TelegramError(429)
+        async with self.preview_slots:
+            try:
+                async with asyncio.timeout(2):
+                    return await self.history(cid, 0, "first", preview=True)
+            except TimeoutError:
+                raise TelegramError(504) from None
+
+    async def history(self, cid, anchor, direction, topic=0, topic_info=None, *, preview=False):
         revision = self.interactions.revision
-        if direction != "inspect" and (cid != self.opened or self.topic != topic):
+        if not preview and direction != "inspect" and (cid != self.opened or self.topic != topic):
             raise TelegramError(409)
         if cid not in self.chats:
             raise TelegramError(404)
@@ -736,9 +831,25 @@ class Reader:
         if not anchor and direction == "first" and c["unread"]:
             anchor = c["boundary"] or 0
         newer = direction == "after"
+        initial = direction == "first" and not topic and c.get("channel")
+        version = (
+            self.content_versions.get(cid, 0),
+            c["boundary"],
+            c["unread"],
+            c.get("date"),
+            c.get("protected"),
+        )
+        cached = self.previews.get(cid) if initial else None
+        if cached and (cached[0] != version or cached[1] < time.monotonic()):
+            self.previews.pop(cid, None)
+            cached = None
+        if preview and c["protected"]:
+            raise TelegramError(403)
 
         async def page(start, offset):
             if not topic:
+                if preview:
+                    return await self.page(cid, start, offset, limit=12)
                 return await self.page(cid, start, offset)
             result = await self.call(
                 "getForumTopicHistory",
@@ -750,11 +861,14 @@ class Reader:
             )
             return [m for m in result["messages"] if forum_id(m) == topic]
 
-        msgs = await page(anchor, -39 if newer else (-20 if anchor and direction == "first" else 0))
-        if not newer:
+        offset = -39 if newer else 0
+        if anchor and direction == "first":
+            offset = -6 if preview else -20
+        msgs = cached[2] if cached else await page(anchor, offset)
+        if not newer and not cached:
             # TDLib may initially return just the one cached last message.
             for _ in range(1 if direction == "first" else 3):
-                if not msgs or len(msgs) >= 18:
+                if not msgs or len(msgs) >= (6 if preview else 18):
                     break
                 low = min(m["id"] for m in msgs)
                 if direction == "first":
@@ -772,7 +886,27 @@ class Reader:
                 if not extra:
                     break
                 msgs.extend(extra)
-        msgs = await albums.complete_edges(msgs, page)
+        if not cached:
+            msgs = await albums.complete_edges(msgs, page)
+        if preview and not cached:
+            if (
+                version[0] != self.content_versions.get(cid, 0)
+                or not msgs
+                or (c["unread"] and (not anchor or not any(m["id"] > anchor for m in msgs)))
+            ):
+                raise TelegramError(409)
+            if len(self.previews) >= 6:
+                self.previews.pop(next(iter(self.previews)))
+            expires = time.monotonic() + 12
+            self.previews[cid] = (version, expires, msgs)
+
+            def expire():
+                if cid in self.previews and self.previews[cid][1] == expires:
+                    self.previews.pop(cid)
+
+            asyncio.get_running_loop().call_later(12, expire)
+        elif cached and not preview:
+            self.previews.pop(cid, None)
         if direction in ("after", "before"):
             msgs = [m for m in msgs if (m["id"] > anchor if newer else m["id"] < anchor)]
         groups = albums.groups(msgs)
@@ -795,7 +929,7 @@ class Reader:
         messages = [
             dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"])) for parts in groups
         ]
-        if direction != "inspect":
+        if direction != "inspect" and not preview:
             await self.interactions.prepare(groups, messages, topic, revision)
         return {
             "revision": revision,
@@ -807,6 +941,7 @@ class Reader:
             "messages": messages,
             "excluded": bool(blocked and blocked[0]),
             "boundary": str(c["boundary"] or 0),
+            "unread": c["unread"],
         }
 
     async def decide(self, cid, mid, label):

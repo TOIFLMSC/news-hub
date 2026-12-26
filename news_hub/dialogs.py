@@ -137,6 +137,9 @@ class Dialogs:
         if not query and not cursor:
             self.r.forums.watch(cid, opened=True)
         topics, seq = await self.topic_page(cid, query, offsets)
+        return self.topic_rows(topics, seq, offsets)
+
+    def topic_rows(self, topics, seq, offsets=(0, 0, 0)):
         rows = [
             dict(topic_summary(t), preview=self.r.preview(t.get("last_message"), True))
             for t in topics

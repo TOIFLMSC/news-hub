@@ -10,8 +10,9 @@ from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import gallery, interactions
-from .reader import link_media, media
+from . import gallery, interactions, rich
+from .dialogs import forum_id
+from .reader import link_media, media, present
 from .telegram import TelegramError
 
 WEB = Path(__file__).parent / "web"
@@ -189,6 +190,31 @@ def register(app, tg, access):
         response.headers.update(headers)
         return response
 
+    @app.post("/api/read-all/{cid}")
+    async def read_all(cid: int):
+        boundary = await reader().read_all(cid)
+        return {"ok": True, "boundary": str(boundary)}
+
+    @app.get("/api/preview/{cid}")
+    async def channel_preview(cid: int):
+        return await reader().preview_channel(cid)
+
+    async def full_message(r, cid, mid, topic):
+        gallery.scoped(r, cid, topic)
+        msg = await r.message(cid, mid)
+        gallery.scoped(r, cid, topic)
+        if msg["chat_id"] != cid or msg["id"] != mid or (topic and forum_id(msg) != topic):
+            raise HTTPException(403)
+        if not rich.document(msg):
+            raise HTTPException(404)
+        full = await r.expand_rich(msg)
+        gallery.scoped(r, cid, topic)
+        return full
+
+    @app.get("/api/rich/{cid}/{mid}")
+    async def rich_post(cid: int, mid: int, topic: int = 0):
+        return present(await full_message(reader(), cid, mid, topic))
+
     @app.post("/api/open/{cid}")
     async def switch(cid: int, topic: int = 0, first: bool = False):
         r = reader()
@@ -308,11 +334,20 @@ def register(app, tg, access):
         return await reader().examples(set(known))
 
     @app.get("/media/{cid}/{mid}")
-    async def attachment(request: Request, cid: int, mid: int, preview: bool = False):
+    async def attachment(
+        request: Request, cid: int, mid: int, preview: bool = False, block: int = -1, topic: int = 0
+    ):
         r = reader()
         if r.opened != cid and cid not in r.active:
             raise HTTPException(403)
-        m = await r.message(cid, mid)
+        if block >= 0:
+            m = await full_message(r, cid, mid, topic)
+            content = rich.attachment(m, block)
+            if not content:
+                raise HTTPException(404)
+            m = dict(m, content=content)
+        else:
+            m = await r.message(cid, mid)
         target = link_media(m) if preview else media(m)
         if not target:
             raise HTTPException(404)
