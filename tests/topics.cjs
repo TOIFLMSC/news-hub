@@ -36,7 +36,8 @@ async function test(browser,width){
     }
     return route.fulfill({json}).catch(()=>{});
   });
-  await page.addInitScript(()=>localStorage.setItem("hub.theme",JSON.stringify("glass")));
+  const theme=({1024:"mist",761:"night",390:"day"})[width]||"glass";
+  await page.addInitScript(t=>localStorage.setItem("hub.theme",JSON.stringify(t)),theme);
   await page.goto("http://127.0.0.1:18902/#ticket=test");
   const click=selector=>page.locator(selector).first().click();
   await click("#news");
@@ -48,7 +49,16 @@ async function test(browser,width){
   if(mobile){
     await page.tap("#orderTopics");
     if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/order"+width+".png"});
-    await page.tap(".prioritySheet .lower");
+    if(width===761||width===390){
+      const cdp=await page.context().newCDPSession(page);
+      const rect=await page.locator(".prioritySheet .grip").first().boundingBox();
+      for(const dy of [0,10,20,40,64,70,71]){
+        await cdp.send("Input.dispatchTouchEvent",{type:dy===0?"touchStart":"touchMove",
+          touchPoints:[{x:rect.x+16,y:rect.y+14+dy}]});
+        await page.waitForTimeout(40);
+      }
+      await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+    }else await page.tap(".prioritySheet .lower");
     await page.tap(".prioritySheet+.primary");
   }else{
     const row=page.locator("#priorityList .priorityEditor .topicRow");
@@ -89,6 +99,6 @@ async function test(browser,width){
 }
 (async()=>{
   const browser=await chromium.launch({channel:"chrome"});
-  try{for(const width of [1280,375,320])await test(browser,width)}
+  try{for(const width of [1280,375,320,761,390,1024])await test(browser,width)}
   finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

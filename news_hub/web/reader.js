@@ -2828,7 +2828,10 @@ function priorityEditor(mobile){
     bounds();
   }
   list.onpointerup=()=>finish(false);
-  list.onpointercancel=list.onlostpointercapture=()=>finish(true);
+  list.onpointercancel=()=>finish(true);
+  // Touch starts with implicit capture on the grip. Its loss bubbles to the
+  // list when we take over, and must not cancel the drag we just started.
+  list.onlostpointercapture=e=>{if(e.target===list)finish(true)};
   list.onkeydown=e=>{if(e.key==="Escape"&&held){e.preventDefault();finish(true)}};
   list.commit=commit;
   return list;
