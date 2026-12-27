@@ -25,7 +25,7 @@ class Result(BaseModel):
 class Decision(BaseModel):
     source: str
     mid: int
-    label: Literal["like", "dislike", "topic", "repeat", "style", "remove", "seen"]
+    label: Literal["like", "dislike", "topic", "repeat", "style", "ad", "remove", "seen"]
 
 
 def create_app(path, revision, telegram=None):

@@ -1,7 +1,7 @@
 // Local Chrome only. All API calls, including read receipts, stay inside the fixture.
 const {chromium}=require("playwright");
 const assert=require("node:assert/strict");
-const labels=["politics","economy","ai","tech","science","games","society","other"];
+const labels=["politics","economy","ai","tech","science","health","games","humor","society","other"];
 const sample=[
  ["politics","Мировая повестка","Делегации договорились о встрече в пятницу. На повестке — новый порядок пересечения границы и открытие двух пунктов пропуска."],
  ["economy","Деловая среда","Биржа продлевает вечернюю сессию на час. Новый график вступит в силу в понедельник и затронет торги акциями и облигациями."],
@@ -13,7 +13,8 @@ async function test(browser,width){
   const mobile=width<940;
   const page=await browser.newPage({viewport:{width,height:850},hasTouch:mobile});
   page.setDefaultTimeout(4000);
-  const errors=[],changes=[];
+  const errors=[],changes=[],votes=[];
+  let delayRead=false,restored=false;
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*", async route=>{
     const req=route.request(),url=new URL(req.url()),p=url.pathname;
@@ -24,7 +25,21 @@ async function test(browser,width){
     if(p==="/api/auth")json={state:"ready",connection:"Ready",sources:5};
     if(p==="/api/chats")json={total:5,readRevision:1,counts:{},folders:{},chats:sample.map(([_,name],i)=>({id:String(i+1),name,channel:true,active:true,preview:""}))};
     if(p==="/api/unread"){await new Promise(r=>setTimeout(r,100));json={readRevision:1,changed:{}}}
-    if(p==="/api/pilot/topic")changes.push(req.postDataJSON());
+    if(p==="/api/pilot/topic"){
+      const data=req.postDataJSON(),item=data.items[0];
+      changes.push(data);
+      if(item.source==="3"&&item.revision===3)
+        return route.fulfill({status:409,json:{detail:{reason:"edited",source:"3",mid:"21",revision:8,stamp:"fresh",preview:"Обновлённый текст"}}});
+    }
+    if(p==="/api/pilot/not-ad")restored=true;
+    if(p==="/api/decision"){
+      const vote=req.postDataJSON();
+      votes.push(vote);
+      if(delayRead&&vote.label==="seen"&&vote.source==="1"){
+        await new Promise(r=>setTimeout(r,800));
+        return route.fulfill({status:503,json:{}});
+      }
+    }
     if(p==="/api/timeline"){
       const order=url.searchParams.get("order").split(",");
       const filter=url.searchParams.get("category");
@@ -33,6 +48,9 @@ async function test(browser,width){
         published:Math.floor(Date.now()/1000)-6000+i*360,score:.73,story:category,kind:"messageText"
       })).filter(m=>filter==="all"||m.category===filter).sort((a,b)=>order.indexOf(a.category)-order.indexOf(b.category));
       json={items,topicCounts:{politics:1,economy:1,ai:1,tech:2},threshold:.5,sources:5,queued:0};
+      if(url.searchParams.get("mode")==="missed"){
+        json.items=restored?[]:[{...items[0],ad:true}];
+      }
     }
     return route.fulfill({json}).catch(()=>{});
   });
@@ -93,6 +111,50 @@ async function test(browser,width){
   await page.waitForSelector(".topicSection[data-section=tech] .story");
   await click('[data-mode=review]');await page.waitForSelector(".feedHint");
   assert.equal(await page.locator(".editTopic,.topicHeading").count(),0);
+  if(width===1280||width===375){
+    await page.selectOption("#category","all");
+    await click('[data-mode=all]');
+    const firstPost='#posts article[data-source="1"]';
+    const edited='#posts article[data-source="3"]';
+    await click(edited+" .editTopic");
+    await click(".topicChooser [data-section=economy]");
+    await page.waitForSelector(".topicUpdate");
+    assert.match(await page.locator(".topicUpdate").textContent(),/Обновлённый текст/);
+    assert.equal(changes.at(-1).items[0].revision,3);
+    await click(".topicUpdate button");
+    await page.waitForSelector('[data-section=economy] '+edited.replace("#posts ",""));
+    assert.deepEqual(changes.at(-1).items,[{source:"3",mid:"21",revision:8,stamp:"fresh",category:"economy"}]);
+    await click(firstPost+" .down");
+    await page.waitForSelector(firstPost+" .reason");
+    if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/reasons"+width+".png"});
+    await page.locator(firstPost).getByText("Реклама",{exact:true}).click();
+    await page.waitForSelector(firstPost,{state:"detached"});
+    await click("#toast button");
+    await page.waitForSelector(firstPost);
+    assert.deepEqual(votes.filter(v=>v.label!=="seen").map(v=>v.label),["dislike","ad","remove"]);
+    await click('[data-mode=missed]');
+    await page.waitForSelector(".notAd");
+    if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/filtered"+width+".png"});
+    await click(".notAd");
+    await page.waitForSelector(".feedHint");
+    assert.equal(await page.locator(".notAd").count(),0);
+    assert(restored);
+    if(width===1280){
+      delayRead=true;
+      votes.length=0;
+      await click('[data-mode=all]');
+      await page.waitForSelector(firstPost);
+      const count=async k=>Number(await page.locator('#priorityList [data-section="'+k+'"] small').first().textContent({timeout:300}).catch(()=>"0"));
+      assert.equal(await count("all"),5);
+      await page.waitForTimeout(1700);
+      assert.equal(await count("politics"),0);
+      assert.equal(await count("all"),5-votes.length);
+      await page.waitForTimeout(950);
+      assert.equal(await count("politics"),1);
+      assert.equal(await count("all"),6-votes.length);
+      assert(votes.every(v=>v.label==="seen"));
+    }
+  }
   assert.deepEqual(errors,[]);
   await page.close();
   console.log(width,"OK");

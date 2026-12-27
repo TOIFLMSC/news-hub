@@ -514,11 +514,11 @@ class Reader:
 
     def changed_content(self, cid, mid):
         with store.transaction(self.path) as db:
-            if db.execute(
-                """DELETE FROM corrections WHERE source=? AND
-                    mid=coalesce((SELECT mid FROM album_parts WHERE source=? AND part=?),?)""",
-                (str(cid), str(cid), mid, mid),
-            ).rowcount:
+            src = str(cid)
+            album = db.execute(
+                "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
+            ).fetchone()
+            if self.clear_annotations(db, [(src, album[0] if album else mid)]):
                 store._refresh(db)
             if cid not in self.active:
                 return
@@ -536,6 +536,14 @@ class Reader:
                 )
                 self.due[cid] = 0
 
+    @staticmethod
+    def clear_annotations(db, keys):
+        changes = db.executemany("DELETE FROM corrections WHERE source=? AND mid=?", keys).rowcount
+        changes += db.executemany(
+            "DELETE FROM ad_exceptions WHERE source=? AND mid=?", keys
+        ).rowcount
+        return bool(changes)
+
     def purge_deleted(self, cid, mids):
         src = str(cid)
         with store.transaction(self.path) as db:
@@ -547,18 +555,12 @@ class Reader:
                 ).fetchone()
                 if part:
                     affected.add(part[0])
-                    corrected |= bool(
-                        db.execute(
-                            "DELETE FROM corrections WHERE source=? AND mid=?", (src, part[0])
-                        ).rowcount
-                    )
+                    corrected |= self.clear_annotations(db, [(src, part[0])])
                     if cid in self.active and invalidate_album(db, cid, mid):
                         self.due[cid] = 0
             keys = [(src, mid) for mid in affected]
             graded = db.executemany("DELETE FROM ratings WHERE source=? AND mid=?", keys).rowcount
-            corrected |= bool(
-                db.executemany("DELETE FROM corrections WHERE source=? AND mid=?", keys).rowcount
-            )
+            corrected |= self.clear_annotations(db, keys)
             db.executemany("DELETE FROM posts WHERE source=? AND mid=?", keys)
             db.executemany("DELETE FROM audit WHERE source=? AND mid=?", keys)
             db.executemany("DELETE FROM bookmarks WHERE source=? AND mid=?", keys)
@@ -796,6 +798,7 @@ class Reader:
         reply = self.reply_preview(next((p for p in parts if p.get("reply_to")), m), index)
         result = dict(
             present(m),
+            revision=max(p.get("edit_date") or p["date"] for p in parts),
             **interactions.summary(m, self.dialogs),
             menuStamp=interactions.message_stamp(parts),
             author=author,
@@ -1054,10 +1057,10 @@ class Reader:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
 
-    async def examples(self, known, *, offset=0, semantic=False, topics=False):
+    async def examples(self, known, *, offset=0, semantic=False, topics=False, ads=False):
         with store.transaction(self.path) as db:
             version = pilot.config(db)["version"]
-            rows = pilot.examples(db, topics and semantic, offset)
+            rows = pilot.examples(db, topics and semantic, offset, ads and semantic)
         keys = {}
         fresh = {}
         meta = {}
@@ -1070,12 +1073,14 @@ class Reader:
             chat = self.chats.get(int(r["source"]))
             if chat and (chat.get("protected") or not chat["channel"]):
                 continue
-            if not semantic and (not chat or r["label"] in ("repeat", "style")):
+            if not semantic and (not chat or r["label"] in ("repeat", "style", "ad")):
                 continue
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
             if topics and r["topic"]:
                 meta[key]["topic"] = r["topic"]
+            if ads and r["not_ad"]:
+                meta[key]["notAd"] = True
             if key in known or len(fresh) >= 16 or not chat or not r["active"]:
                 continue
             try:

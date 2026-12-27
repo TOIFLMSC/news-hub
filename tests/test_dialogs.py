@@ -259,6 +259,79 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             await topic(change)
         self.assertEqual(exc.exception.status_code, 409)
         self.assertFalse((await reader.examples(set(), semantic=True, topics=True))["meta"])
+        self.assertEqual(exc.exception.detail["revision"], 12)
+        self.assertEqual(exc.exception.detail["preview"], "demo 7")
+        change.items[0].revision = 12
+        change.items[0].category = "economy"
+        change.items[0].stamp = exc.exception.detail["stamp"]
+        m["content"]["text"]["text"] = "Second edit in the same second"
+        with self.assertRaises(HTTPException) as exc:
+            await topic(change)
+        self.assertEqual(exc.exception.detail["preview"], "Second edit in the same second")
+        change.items[0].stamp = exc.exception.detail["stamp"]
+        await topic(change)
+        snap = await reader.examples(set(), semantic=True, topics=True)
+        self.assertEqual(next(iter(snap["meta"].values()))["topic"], "economy")
+        with store.transaction(self.path) as db:
+            self.assertEqual(tuple(db.execute("SELECT seen,body FROM posts").fetchone()), (1, ""))
+
+    async def test_topic_on_live_card_after_read_compaction(self):
+        from news_hub.recommendations import Change
+
+        tg = self.r.tg
+        app = create_app(self.path, "test", tg)
+        r = tg.reader_state
+        r.active.add(101)
+        r.checked.add(101)
+        r.remember(chat(101))
+        r.chats[101]["channel"] = True
+        m = dict(msg(7), is_channel_post=True, can_be_saved=True, edit_date=11)
+        r.message = AsyncMock(return_value=m)
+        with store.transaction(self.path) as db:
+            db.execute("INSERT OR IGNORE INTO owner VALUES(1,'test')")
+            store.read_to(db, "101", 0)
+            db.execute("UPDATE sources SET active=1")
+            store.ingest(db, "101", 7, 7, "old", 7, kind="channel")
+        routes = {route.path: route.endpoint for route in app.routes}
+        card, = (await routes["/api/timeline"]())["items"]
+        self.assertEqual(card["revision"], 11)
+        with store.transaction(self.path) as db:
+            store.read_to(db, "101", 7)
+            self.assertIsNone(db.execute("SELECT mid FROM posts").fetchone())
+        change = Change(items=[dict(card, category="economy")])
+        topic = routes["/api/pilot/topic"]
+        r.chats[101]["protected"] = True
+        with self.assertRaises(HTTPException):
+            await topic(change)
+        r.chats[101]["protected"] = False
+        await topic(change)
+        with store.transaction(self.path) as db:
+            self.assertEqual(tuple(db.execute("SELECT seen,body FROM posts").fetchone()), (1, ""))
+            self.assertIsNone(db.execute("SELECT mid FROM jobs").fetchone())
+            self.assertEqual(db.execute("SELECT category FROM corrections").fetchone()[0], "economy")
+
+        # A missing row above the read boundary may just be waiting for a rescan.
+        newer = dict(m, id=8)
+        r.message = AsyncMock(return_value=newer)
+        change.items[0].mid = 8
+        await topic(change)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT mid FROM jobs").fetchone()[0], 8)
+        change.items.append(change.items[0].model_copy(update={"mid": 9}))
+        change.items[0].category = "tech"
+
+        async def race(cid, mid):
+            if mid == 9:
+                r.update({"@type": "updateMessageEdited", "chat_id": cid, "message_id": 8})
+                newer["edit_date"] = 12
+            return dict(newer, id=mid, edit_date=11 if mid == 9 else newer["edit_date"])
+
+        r.message = race
+        with self.assertRaises(HTTPException) as exc:
+            await topic(change)
+        self.assertEqual(exc.exception.detail["revision"], 12)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT category FROM corrections WHERE mid=8").fetchone()[0], "economy")
 
     async def test_feed_resolves_in_parallel_and_rechecks_seen(self):
         tg = self.r.tg

@@ -107,6 +107,77 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.request("/api/pilot", self.ui)["corrections"], 0)
         self.request("/worker/v2/examples", self.worker, 409, snapshot)
 
+    def test_ads_are_reversible_and_independent_of_interest(self):
+        decide = "/api/decision"
+        self.request(decide, self.ui, payload={"source": "a", "mid": 2, "label": "ad"})
+
+        def call(method, data):
+            return self.request("/worker/v2/" + method, self.worker, payload=data)
+
+        version = call("pulse", {})["version"]
+        self.assertEqual(
+            list(
+                call(
+                    "examples",
+                    {"version": version, "known": [], "offset": 0, "topics": True, "ads": True},
+                )["labels"].values()
+            ),
+            ["ad"],
+        )
+
+        def publish(version):
+            run = call("begin", {"version": version})
+            self.assertTrue(run["ads"])
+            current = {"version": version, "run": run["run"]}
+            item = call("claim", current)["items"][0]
+            result = {
+                "lease": item["lease"],
+                "score": 0.99,
+                "model": "trial",
+                "event": item["key"],
+                "category": "health",
+                "ad": True,
+            }
+            call("results", dict(current, items=[result]))
+            call("publish", dict(current, model="trial", samples=1, elapsed=1, peak=0))
+
+        publish(version)
+        self.request("/api/pilot/threshold?value=0.05", self.ui, payload={})
+        for path in ("/api/timeline", "/api/timeline?mode=selected"):
+            page = self.request(path, self.ui)
+            self.assertEqual(page["items"], [])
+            self.assertEqual(page["topicCounts"], {})
+        self.assertFalse(self.request("/api/feed", self.ui))
+        missed = self.request("/api/timeline?mode=missed", self.ui)
+        self.assertTrue(missed["items"][0]["ad"])
+        self.assertEqual(missed["topicCounts"], {"health": 1})
+        stats = self.request("/api/pilot", self.ui)
+        self.assertEqual(stats["counts"], {"ads": 1})
+        self.assertEqual(stats["runs"][0]["selected"], 0)
+        self.assertEqual(stats["days"][0]["selected"], 0)
+        action = "/api/pilot/not-ad"
+        post = {"source": "a", "mid": "3", "revision": 1}
+        self.request(action, self.ui, 409, dict(post, revision=2))
+        self.request(action, self.ui, payload=post)
+        self.request(action, self.ui, payload=post)
+        self.assertEqual(self.request("/api/pilot", self.ui)["ratings"], {"ad": 1})
+        version = call("pulse", {})["version"]
+        samples = call(
+            "examples", {"version": version, "known": [], "offset": 0, "topics": True, "ads": True}
+        )
+        self.assertFalse(
+            call("examples", {"version": version, "known": [], "offset": 0, "topics": True})[
+                "labels"
+            ]
+        )
+        self.assertEqual(sum(bool(x.get("notAd")) for x in samples["meta"].values()), 1)
+        publish(version)
+        self.assertFalse(self.request("/api/timeline", self.ui)["items"][0]["ad"])
+        self.assertEqual(len(self.request("/api/feed", self.ui)), 1)
+        self.assertEqual(self.request("/api/pilot", self.ui)["days"][0]["selected"], 0)
+        self.request(decide, self.ui, payload={"source": "a", "mid": 2, "label": "remove"})
+        self.assertFalse(self.request("/api/pilot", self.ui)["ratings"])
+
     def test_semantic_worker_endpoints(self):
         self.request("/api/pilot", self.worker, 401)
         self.request("/worker/v2/pulse", self.ui, 401, {})

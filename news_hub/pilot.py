@@ -5,7 +5,9 @@ import json
 import time
 from typing import Literal, get_args
 
-Topic = Literal["politics", "economy", "ai", "tech", "science", "games", "society", "other"]
+Topic = Literal[
+    "politics", "economy", "ai", "tech", "science", "health", "games", "humor", "society", "other"
+]
 TOPICS = get_args(Topic)
 
 SCHEMA = """
@@ -32,10 +34,26 @@ CREATE TABLE IF NOT EXISTS staging(
 CREATE TABLE IF NOT EXISTS predictions(
  source TEXT,mid INTEGER,revision INTEGER,version INTEGER,category TEXT,event TEXT,
  PRIMARY KEY(source,mid),FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS ad_staging(
+ source TEXT,mid INTEGER,PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES staging ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS ad_flags(
+ source TEXT,mid INTEGER,PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS ad_exceptions(
+ source TEXT,mid INTEGER,revision INTEGER,PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS clear_ad AFTER UPDATE OF revision ON posts
+WHEN NEW.revision!=OLD.revision BEGIN
+ DELETE FROM ad_exceptions WHERE source=NEW.source AND mid=NEW.mid;
+ DELETE FROM ad_flags WHERE source=NEW.source AND mid=NEW.mid;
+END;
 CREATE TABLE IF NOT EXISTS separated(event TEXT PRIMARY KEY,created INTEGER);
 CREATE TABLE IF NOT EXISTS corrections(
  source TEXT,mid INTEGER,revision INTEGER,category TEXT NOT NULL,PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE VIEW IF NOT EXISTS annotations AS
+ SELECT source,mid,revision FROM corrections UNION ALL SELECT source,mid,revision FROM ad_exceptions;
 CREATE TRIGGER IF NOT EXISTS reset_topic AFTER UPDATE OF revision ON posts
 WHEN NEW.revision!=OLD.revision BEGIN
  DELETE FROM corrections WHERE source=NEW.source AND mid=NEW.mid;
@@ -44,6 +62,9 @@ CREATE TABLE IF NOT EXISTS audit(
  source TEXT,mid INTEGER,revision INTEGER,created INTEGER,model TEXT,
  score REAL,threshold REAL,event TEXT,category TEXT,published INTEGER,PRIMARY KEY(source,mid,revision));
 CREATE INDEX IF NOT EXISTS audit_time ON audit(created);
+CREATE TABLE IF NOT EXISTS ad_audit(
+ source TEXT,mid INTEGER,revision INTEGER,PRIMARY KEY(source,mid,revision),
+ FOREIGN KEY(source,mid,revision) REFERENCES audit ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS activity(
  day TEXT,mode TEXT,seconds INTEGER,PRIMARY KEY(day,mode));
 CREATE TABLE IF NOT EXISTS bookmarks(
@@ -94,7 +115,8 @@ def manifest(db):
         token(*r)
         for r in db.execute("""SELECT source,mid,revision FROM jobs JOIN posts USING(source,mid)
       UNION SELECT source,mid,revision FROM ratings JOIN posts USING(source,mid,revision)
-      UNION SELECT source,mid,revision FROM corrections JOIN posts USING(source,mid,revision)""")
+      UNION SELECT source,mid,revision FROM corrections JOIN posts USING(source,mid,revision)
+      UNION SELECT source,mid,revision FROM ad_exceptions JOIN posts USING(source,mid,revision)""")
     ]
 
 
@@ -113,6 +135,16 @@ def stage(db, item, version):
         FROM posts WHERE source=? AND mid=?""",
         (version, item.score, item.model, item.category, item.event, *row),
     )
+    ad = getattr(item, "ad", None)
+    if ad is None:
+        ad = db.execute("SELECT 1 FROM ad_flags WHERE source=? AND mid=?", tuple(row)).fetchone()
+    if (
+        ad
+        and not db.execute(
+            "SELECT 1 FROM ad_exceptions WHERE source=? AND mid=?", tuple(row)
+        ).fetchone()
+    ):
+        db.execute("INSERT INTO ad_staging VALUES(?,?)", tuple(row))
     return True
 
 
@@ -127,17 +159,22 @@ def publish(db, version, model, samples, elapsed, peak):
     now = int(time.time())
     db.execute(
         """INSERT INTO runs(completed,model,samples,elapsed,peak,total,selected,threshold)
-       SELECT ?,?,?,?,?,count(*),coalesce(sum(score>=p.threshold),0),(SELECT threshold FROM pilot)
-       FROM staging CROSS JOIN pilot p""",
+       SELECT ?,?,?,?,?,count(*),coalesce(sum(score>=p.threshold AND ad.mid IS NULL),0),(SELECT threshold FROM pilot)
+       FROM staging LEFT JOIN ad_staging ad USING(source,mid) CROSS JOIN pilot p""",
         (now, model, samples, elapsed, peak),
     )
     db.execute("DELETE FROM runs WHERE id<=(SELECT max(id)-120 FROM runs)")
+    db.execute("""DELETE FROM ad_flags WHERE (source,mid) IN (SELECT source,mid FROM staging)""")
+    db.execute("INSERT INTO ad_flags SELECT * FROM ad_staging")
+    new_ads = db.execute("""SELECT source,mid,revision FROM ad_staging JOIN staging USING(source,mid)
+        EXCEPT SELECT source,mid,revision FROM audit""").fetchall()
     db.execute(
         """INSERT OR IGNORE INTO audit SELECT s.source,s.mid,s.revision,?,s.model,
         s.score,p.threshold,s.event,s.category,o.published FROM staging s
         JOIN posts o USING(source,mid,revision) CROSS JOIN pilot p""",
         (now,),
     )
+    db.executemany("INSERT INTO ad_audit VALUES(?,?,?)", new_ads)
     db.execute(
         """INSERT OR REPLACE INTO predictions SELECT source,mid,revision,version,category,event FROM staging"""
     )
@@ -166,15 +203,16 @@ def stats(db):
         )
     )
     result["counts"] = dict(
-        db.execute("""SELECT CASE WHEN j.score IS NULL THEN 'waiting'
+        db.execute("""SELECT CASE WHEN f.mid IS NOT NULL THEN 'ads' WHEN j.score IS NULL THEN 'waiting'
         WHEN j.score>=threshold THEN 'selected' ELSE 'missed' END,count(*)
-        FROM jobs j CROSS JOIN pilot GROUP BY 1""")
+        FROM jobs j LEFT JOIN ad_flags f USING(source,mid) CROSS JOIN pilot GROUP BY 1""")
     )
     result["categories"] = dict(
         db.execute("""SELECT coalesce(c.category,t.category,'pending'),count(*)
         FROM jobs JOIN posts USING(source,mid)
         LEFT JOIN predictions t USING(source,mid,revision)
-        LEFT JOIN corrections c USING(source,mid,revision) GROUP BY 1""")
+        LEFT JOIN corrections c USING(source,mid,revision)
+        LEFT JOIN ad_flags f USING(source,mid) WHERE f.mid IS NULL GROUP BY 1""")
     )
     result["corrections"] = db.execute("SELECT count(*) FROM corrections").fetchone()[0]
     result["groups"] = db.execute("""SELECT count(*) FROM (SELECT event FROM predictions
@@ -184,11 +222,12 @@ def stats(db):
     result["days"] = [
         dict(r)
         for r in db.execute("""SELECT date(a.created,'unixepoch') day,
-        count(*) total,sum(score>=threshold) selected,count(label) reviewed,
-        sum(CASE WHEN label='like' AND score>=threshold THEN 1 ELSE 0 END) hits,
-        sum(CASE WHEN label='like' AND score<threshold THEN 1 ELSE 0 END) misses,
-        sum(CASE WHEN label IS NOT NULL AND score>=threshold THEN 1 ELSE 0 END) checked_selected,
+        count(*) total,sum(score>=threshold AND ad.mid IS NULL) selected,count(label) reviewed,
+        sum(CASE WHEN label='like' AND score>=threshold AND ad.mid IS NULL THEN 1 ELSE 0 END) hits,
+        sum(CASE WHEN label='like' AND (score<threshold OR ad.mid IS NOT NULL) THEN 1 ELSE 0 END) misses,
+        sum(CASE WHEN label IS NOT NULL AND score>=threshold AND ad.mid IS NULL THEN 1 ELSE 0 END) checked_selected,
         count(DISTINCT event) events FROM audit a LEFT JOIN ratings USING(source,mid,revision)
+        LEFT JOIN ad_audit ad USING(source,mid,revision)
         GROUP BY day ORDER BY day DESC LIMIT 30""")
     ]
     result["time"] = [
@@ -197,14 +236,16 @@ def stats(db):
     return result
 
 
-def examples(db, topics, offset):
+def examples(db, topics, offset, ads=False):
     return db.execute(
-        """SELECT p.*,r.label,t.media,s.active,c.category topic FROM posts p
+        """SELECT p.*,r.label,t.media,s.active,c.category topic,e.mid IS NOT NULL not_ad FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
-      WHERE r.label IS NOT NULL OR (? AND c.category IS NOT NULL)
+      LEFT JOIN ad_exceptions e USING(source,mid,revision)
+      WHERE (? OR r.label IS NOT 'ad')
+        AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))
       ORDER BY p.source,p.mid LIMIT 256 OFFSET ?""",
-        (topics, offset),
+        (ads, topics, ads, offset),
     ).fetchall()
 
 
@@ -242,15 +283,17 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
         return [dict(r, mid=str(r["mid"])) for r in rows[:limit]], cursor
     # Order complete groups by their earliest eligible original before applying a cursor.
     query = """WITH eligible AS (
-      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,
+      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
         coalesce(c.category,t.category,'pending') own,c.category manualTopic,
         coalesce(t.category,'pending') predicted,
-        CASE WHEN x.event IS NULL AND t.event IS NOT NULL THEN t.event
+        CASE WHEN f.mid IS NULL AND x.event IS NULL AND t.event IS NOT NULL THEN t.event
              ELSE p.source||':'||p.mid END story
       FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
       LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
       LEFT JOIN corrections c USING(source,mid,revision)
+      LEFT JOIN ad_flags f USING(source,mid)
       WHERE s.active AND NOT p.seen AND p.mid>s.read_until
+        AND (f.mid IS NULL OR ?='missed')
         AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
       themed AS (SELECT *,first_value(own) OVER
           (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
@@ -258,9 +301,9 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
           first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
           first_value(mid) OVER w AS ident FROM themed CROSS JOIN pilot
           WHERE (?='all' OR (?='selected' AND score>=threshold)
-             OR (?='missed' AND score<threshold))
+             OR (?='missed' AND (score<threshold OR ad)))
           WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
-    args = (verified, verified, mode, mode, mode)
+    args = (mode, verified, verified, mode, mode, mode)
     if counts is not None:
         counts.update(
             db.execute(query + "SELECT category,count(*) FROM grouped GROUP BY category", args)

@@ -32,7 +32,8 @@ async function api(path,body,image=false){
   const resp=await fetch(path,options);
   if(!resp.ok){
     const detail=await resp.json().catch(()=>({}));
-    throw Object.assign(new Error(typeof detail.detail==="string"&&resp.status===409?detail.detail:"Request failed"),{status:resp.status});
+    throw Object.assign(new Error(typeof detail.detail==="string"&&resp.status===409?detail.detail:"Request failed"),
+      {status:resp.status,detail:detail.detail});
   }
   return image?resp.blob():resp.json();
 }
@@ -1038,21 +1039,30 @@ function article(m){
 
 function actions(el,m){
   const foot=create("div",null,"votes");el.append(foot);
-  const reasons=[["topic","Не моя тема"],["repeat","Уже видел"],["style","Не нравится подача"]];
-  async function vote(label,undo=true){
-    const prev=m.label;
-    await writeFeed("/api/decision",{source:m.source,mid:m.mid,label:label||"remove"});
+  const reasons=[["ad","Реклама"],["topic","Не моя тема"],["repeat","Уже видел"],["style","Не нравится подача"]];
+  const card=el.closest("article");
+  async function vote(label,undo=true,prev=m.label??null){
+    foot.inert=true;
+    try{await writeFeed("/api/decision",{source:m.source,mid:m.mid,label:label||"remove"})}
+    finally{foot.inert=false}
     m.label=label;draw();
+    if(!card.isConnected)return;
+    if(news&&groupTopics()&&label)confirmRead(m);
     if(!news&&chat?.id===m.source&&label){chat.active=true;channelControl(false);refresh().catch(error)}
-    if(undo)toast(prev||!label?"Оценка изменена":"Оценка сохранена · канал в разборе",()=>vote(prev,false));
+    if(label==="ad"&&news&&groupTopics()){
+      const restore=hidePromotion(card);
+      toast("Реклама скрыта",async()=>{await vote(prev,false);restore()});
+    }else if(undo)toast(prev||!label?"Оценка изменена":"Оценка сохранена · канал в разборе",()=>vote(prev,false));
   }
   function draw(){
     const up=button("Интересно",()=>vote(m.label==="like"?null:"like"),m.label==="like"?"chosen":"");
     const neg=m.label&&m.label!=="like";
-    const down=button("Неинтересно",async()=>{
+    const down=button(m.label==="ad"?"Реклама":"Неинтересно",async()=>{
       if(neg)return vote(null);
-      await vote("dislike");
-      for(const [k,n] of reasons)foot.append(button(n,()=>vote(k)));
+      const prior=m.label??null;
+      await vote("dislike",false);
+      ui("toast").hidden=true;
+      for(const [k,n] of reasons)foot.append(button(n,()=>vote(k,true,prior),"reason"));
     },neg?"down chosen":"down");
     for(const btn of [up,down]){
       btn.setAttribute("aria-pressed",String(btn.classList.contains("chosen")));
@@ -1143,10 +1153,15 @@ function record(){
       if(el.dataset.sponsor)api("/api/visible/"+chat.id+"/"+mid,{}).catch(()=>lastSeen.delete(key));
       else batch.push({key,ids:el.message?.parts?.map(x=>x.mid)||[mid]});
     }
-    if(news&&!["review","saved"].includes(feedMode)&&!marked.has(key)){
-      marked.add(key);
+    if(news&&groupTopics()&&!el.message.ad&&!marked.has(key)){
+      const m=el.message;
+      countRead(m);
       const id=epoch;
-      writeFeed("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>{if(id===epoch)marked.delete(key)});
+      writeFeed("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>{
+        if(id!==epoch||m.confirmedVote)return;
+        marked.delete(key);
+        changeCount(m.category,1);
+      });
     }
   }
   while(batch.length){
@@ -2715,13 +2730,58 @@ ui("news").addEventListener("pointerenter",warmTimeline);
 ui("news").addEventListener("focus",warmTimeline);
 const feedKeys=new Set();
 const themeLabels={politics:"Политика и геополитика",economy:"Экономика и финансы",ai:"Искусственный интеллект",
-  tech:"Технологии и IT",science:"Наука и космос",games:"Игры и развлечения",society:"Общество и происшествия",other:"Другое"};
+  tech:"Технологии и IT",science:"Наука и космос",health:"Здоровье",games:"Игры и развлечения",humor:"Юмор",society:"Общество и происшествия",other:"Другое"};
 const topicName=k=>k==="pending"?"Ждут разбора":k==="all"?"Все темы":themeLabels[k];
 const groupTopics=()=>!["saved","review"].includes(feedMode);
 const storedOrder=preference("topicOrder",[]);
 let topicOrder=[...new Set([...(Array.isArray(storedOrder)?storedOrder:[]),...Object.keys(themeLabels)])]
   .filter(k=>typeof k==="string"&&Object.hasOwn(themeLabels,k));
+for(const [k,after] of [["health","science"],["humor","games"]]){
+  if(Array.isArray(storedOrder)&&!storedOrder.includes(k)){
+    topicOrder.splice(topicOrder.indexOf(k),1);
+    topicOrder.splice(topicOrder.indexOf(after)+1,0,k);
+  }
+}
 let topicCounts={};
+function changeCount(k,step){
+  topicCounts[k]=Math.max(0,(topicCounts[k]||0)+step);
+  for(const key of [k,"all"]){
+    const jump=ui("priorityList").querySelector('[data-section="'+key+'"] .topicJump');
+    if(!jump)continue;
+    const n=key==="all"?Object.values(topicCounts).reduce((a,b)=>a+b,0):topicCounts[k];
+    const old=jump.querySelector("small");
+    if(!n)old?.remove();
+    else if(old)old.textContent=n;
+    else jump.append(create("small",n));
+  }
+}
+function countRead(m){
+  const key=m.source+"/"+m.mid;
+  if(marked.has(key))return;
+  marked.add(key);
+  changeCount(m.category,-1);
+}
+function confirmRead(m){
+  m.confirmedVote=true;
+  countRead(m);
+}
+function hidePromotion(card){
+  const section=card.closest(".topicSection");
+  const block=card.closest(".story")||card;
+  const rest=Array.from(block.querySelectorAll("article"),el=>el.message).filter(m=>m!==card.message);
+  for(const media of block.querySelectorAll("video,audio"))media.pause();
+  const replacement=rest.length?storyBlock(rest):create("div");
+  if(!rest.length)replacement.hidden=true;
+  block.replaceWith(replacement);
+  section.hidden=!section.querySelector(":scope > :is(article,.story):not([hidden])");
+  schedule();
+  return ()=>{
+    if(!replacement.isConnected)return;
+    section.hidden=false;
+    replacement.replaceWith(block);
+    schedule();
+  };
+}
 function fillTopics(){
   const select=ui("category"),current=select.value;
   select.replaceChildren(...["all",...topicOrder,"pending"].map(k=>new Option(topicName(k),k)));
@@ -2855,6 +2915,7 @@ function placeTopic(block,m){
     posts.insertBefore(section,next||null);
   }
   block.dataset.date=m.published;
+  section.hidden=false;
   if(!section.lastElementChild.dataset.date||Number(section.lastElementChild.dataset.date)<=m.published)
     section.append(block);
   else section.insertBefore(block,Array.from(section.children).find(el=>Number(el.dataset.date)>m.published));
@@ -2873,14 +2934,35 @@ function chooseTopic(el){
   const title=items.length>1?"Тема сюжета · "+items.length+" постов":"Изменить тему";
   const run=dialog(title),box=create("div",null,"topicChooser");
   pickerBody.append(box);
+  const revisions=items.map(m=>m.revision);
+  const stamps=items.map(m=>m.topicStamp??m.menuStamp);
   async function apply(labels,category,undo=false){
     if(box.inert&&!undo)return;
+    if(run===dialogRun)ui("problem").textContent="";
+    box.querySelector(".topicUpdate")?.remove();
     box.inert=true;
     try{
-      await writeFeed("/api/pilot/topic",{items:items.map(({source,mid,revision},i)=>({source,mid,revision,category:labels[i]}))});
+      await writeFeed("/api/pilot/topic",{items:items.map(({source,mid},i)=>({
+        source,mid,revision:revisions[i],stamp:stamps[i],category:labels[i]
+      }))});
     }catch(e){
       box.inert=false;
-      const msg=e.status===409?"Публикация изменилась. Обнови ленту.":"Не удалось сохранить тему. Повтори попытку.";
+      if(e.status===409&&e.detail?.reason==="edited"&&run===dialogRun){
+        const d=e.detail,i=items.findIndex(m=>m.source===d.source&&String(m.mid)===d.mid);
+        if(i>=0){
+          const note=create("div",null,"topicUpdate");
+          const confirm=button("Применить к новой версии · "+topicName(category),()=>{
+            revisions[i]=d.revision;
+            stamps[i]=d.stamp;
+            return apply(labels,category);
+          });
+          note.append(create("strong","Публикация обновлена"),create("p",d.preview||items[i].name),confirm);
+          box.prepend(note);box.scrollTop=0;confirm.focus();
+          return;
+        }
+      }
+      const msg=e.status===409&&typeof e.detail==="string"?e.message:
+        undo?"Не удалось отменить изменение темы.":"Не удалось сохранить тему. Повтори попытку.";
       if(run===dialogRun)ui("problem").textContent=msg;else toast(msg);
       return;
     }
@@ -2888,12 +2970,13 @@ function chooseTopic(el){
     if(!block.isConnected)return;
     const old=first.category;
     cards.forEach((card,i)=>{
-      Object.assign(items[i],{category,manualTopic:labels[i]});
+      Object.assign(items[i],{category,manualTopic:labels[i],revision:revisions[i],topicStamp:stamps[i]});
       topicButtonLabel(card.querySelector(".editTopic"),items[i]);
     });
     if(old!==category){
-      topicCounts[old]=Math.max(0,(topicCounts[old]||0)-items.length);
-      topicCounts[category]=(topicCounts[category]||0)+items.length;
+      const unread=items.filter(m=>!marked.has(m.source+"/"+m.mid)).length;
+      topicCounts[old]=Math.max(0,(topicCounts[old]||0)-unread);
+      topicCounts[category]=(topicCounts[category]||0)+unread;
       drawPriorities();
       const previous=block.closest(".topicSection");
       const anchor=Array.from(posts.querySelectorAll("article")).find(card=>
@@ -3009,7 +3092,20 @@ function originalCard(m){
   draw();el.querySelector(".by").append(save);
   if(!["review","saved"].includes(feedMode)){
     const line=create("div",null,"rankNote");
-    if(m.score!=null&&feedMode!=="all"){
+    if(m.ad){
+      line.append(create("small","Возможная реклама"),button("Не реклама",async b=>{
+        b.disabled=true;
+        try{
+          await writeFeed("/api/pilot/not-ad",{source:m.source,mid:m.mid,revision:m.revision});
+          if(!el.isConnected)return;
+          countRead(m);
+          hidePromotion(el);
+          if(!posts.querySelector(".topicSection:not([hidden])")&&!feedCursor)
+            posts.prepend(create("p","Здесь больше нет публикаций.","feedHint"));
+          toast("Исправлено · пост доступен во «Все»");
+        }finally{b.disabled=false}
+      },"notAd"));
+    }else if(m.score!=null&&feedMode!=="all"){
       const score=create("small","Балл "+m.score.toFixed(2)+" · порог "+pilotStatus.threshold.toFixed(2));
       score.title=m.model||"";line.append(score);
     }
@@ -3133,6 +3229,7 @@ ui("pilotReport").onclick=async()=>{
     statRow(box,"Каналов на разборе",s.sources);
     statRow(box,"Интересно / неинтересно",good+" / "+negative);
     statRow(box,"Уже видел",s.ratings.repeat||0);
+    statRow(box,"Отмечено как реклама",s.ratings.ad||0);
     statRow(box,"Примеров на ПК",s.samples);
     statRow(box,"Домашний ПК",online?states[s.state]:"Нет связи");
     statRow(box,"Последний расчёт",dateLabel(s.completed));
@@ -3145,7 +3242,8 @@ ui("pilotReport").onclick=async()=>{
     run.disabled=!!s.requested||!s.sources||(online&&s.state==="running");
     box.append(run,create("h3","Непрочитанные"));
     statRow(box,"В подборке",s.counts.selected||0);
-    statRow(box,"Отсеяно",s.counts.missed||0);
+    statRow(box,"Ниже порога",s.counts.missed||0);
+    statRow(box,"Возможная реклама",s.counts.ads||0);
     statRow(box,"Ждут пересчёта",s.queued);
     statRow(box,"Сборных событий",s.groups);
     statRow(box,"Разделено вручную",s.split);

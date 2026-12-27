@@ -626,6 +626,8 @@ body{color:var(--text)}
 [data-section=ai]{--tone:#9370e7}
 [data-section=tech]{--tone:#049abb}
 [data-section=science]{--tone:#ce6ac4}
+[data-section=health]{--tone:#df5587}
+[data-section=humor]{--tone:#d4ad12}
 [data-section=games]{--tone:#ed912e}
 [data-section=society]{--tone:#df6762}
 .topicRow{display:flex;align-items:center;position:relative;min-height:48px;border-radius:10px;user-select:none}
@@ -648,6 +650,10 @@ body{color:var(--text)}
 .topicEmpty{text-align:center;padding:24px 0}
 #posts .rankNote{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:0 8px 0 15px}
 #posts .rankNote small{font-size:12px}
+#posts .notAd{font-weight:600;padding:7px}
+#posts .votes:has(.reason){flex-basis:100%;max-width:100%}
+#posts .votes .reason{background:color-mix(in srgb,var(--sub) 10%,transparent);padding:7px 9px}
+#posts .votes .reason:hover{background:var(--hover);color:var(--blue)}
 #posts .editTopic{display:flex;align-items:center;gap:7px;color:var(--sub);font-size:13px;padding:7px 9px;min-height:34px;margin-left:auto}
 .editTopic:after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
 #orderTopics{display:none;font-size:20px;line-height:1.2}
@@ -656,6 +662,9 @@ body{color:var(--text)}
 .topicChooser [aria-pressed=true]{background:var(--hover);color:var(--blue)}
 .topicChooser button:not([aria-pressed=true]):hover{background:color-mix(in srgb,var(--hover) 50%,transparent)}
 .topicChooser [aria-pressed=true]:after{content:"✓";margin-left:auto}
+.topicUpdate{margin:0 4px 8px;padding:10px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.topicUpdate p{font-size:14px;line-height:1.4;margin:6px 0}
+.topicUpdate button{color:var(--blue);font-weight:600}
 .prioritySheet .topicLabel{padding:6px 2px;font-size:14px}
 .prioritySheet button{padding:8px;width:40px;color:var(--blue);font-size:19px}
 .prioritySheet button:disabled{opacity:.3;cursor:default;background:none}

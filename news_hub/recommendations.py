@@ -10,17 +10,22 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from . import pilot, store
-from .reader import eligible
+from .interactions import message_stamp
+from .reader import combined, eligible, original
 from .telegram import TelegramError
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
 Category = Literal["all", "pending", pilot.Topic]
 
 
-class Correction(BaseModel):
+class Original(BaseModel):
     source: str = Field(min_length=1, max_length=80)
     mid: int = Field(gt=0, lt=2**63)
     revision: int = Field(ge=0, lt=2**63)
+    stamp: str | None = Field(default=None, max_length=64)
+
+
+class Correction(Original):
     category: pilot.Topic | None
 
 
@@ -33,12 +38,14 @@ class Version(BaseModel):
 
 
 class Snapshot(Version):
+    ads: bool = False
     topics: bool = False
     known: list[str] = Field(max_length=50000)
     offset: int = Field(ge=0)
 
 
 class Score(BaseModel):
+    ad: bool | None = None
     lease: str = Field(min_length=16, max_length=128)
     score: float = Field(ge=0, le=1, allow_inf_nan=False)
     category: pilot.Topic
@@ -112,32 +119,100 @@ def register(app, path, tg):
             db.execute("UPDATE pilot SET requested=1")
         return {"ok": True}
 
-    @app.post("/api/pilot/topic")
-    async def topic(change: Change):
+    async def check_originals(items, retry=True):
+        verified = {}
         if tg:
             # An edit can arrive after the card has been read and its job retired.
             reader = tg.reader_state
             allowed = set(json.loads(checked()))
-            for item in change.items:
+            versions = {}
+            for item in items:
                 if item.source not in allowed:
-                    raise HTTPException(409)
+                    raise HTTPException(409, "Канал недоступен или ещё синхронизируется.")
+                cid = int(item.source)
+                versions.setdefault(cid, reader.content_versions.get(cid, 0))
                 try:
-                    message = await reader.message(int(item.source), item.mid)
+                    message = await reader.message(cid, item.mid)
                     parts = await reader.parts(message)
                 except TelegramError as exc:
-                    raise HTTPException(409 if exc.code in (403, 404) else 503) from None
+                    raise HTTPException(
+                        409 if exc.code in (403, 404) else 503, "Оригинал недоступен в Telegram."
+                    ) from None
                 if (
                     not parts
                     or parts[-1]["id"] != item.mid
-                    or not all(eligible(p) for p in parts)
-                    or max(p.get("edit_date") or p["date"] for p in parts) != item.revision
+                    or not all(eligible(p) and str(p["chat_id"]) == item.source for p in parts)
+                    or item.source not in json.loads(checked())
                 ):
-                    raise HTTPException(409)
-        valid = checked()
+                    raise HTTPException(409, "Проверь доступ к публикации и состав альбома.")
+                revision = max(p.get("edit_date") or p["date"] for p in parts)
+                stamp = message_stamp(parts)
+                if revision != item.revision or item.stamp not in (None, stamp):
+                    raise HTTPException(
+                        409,
+                        {
+                            "reason": "edited",
+                            "source": item.source,
+                            "mid": str(item.mid),
+                            "revision": revision,
+                            "stamp": stamp,
+                            "preview": combined(parts)[:240],
+                        },
+                    )
+                verified[item.source, item.mid] = parts
+            # An update to an earlier original may arrive while awaiting another channel.
+            if any(reader.content_versions.get(c, 0) != v for c, v in versions.items()):
+                if retry:
+                    return await check_originals(items, retry=False)
+                raise HTTPException(409, "Канал обновляется. Повтори выбор.")
+        return checked(), verified
+
+    @app.post("/api/pilot/not-ad")
+    async def not_ad(item: Original):
+        valid, _ = await check_originals([item])
+        key = (item.source, item.mid, item.revision)
+        with store.transaction(path) as db:
+            if not db.execute(
+                """SELECT 1 FROM posts JOIN sources ON id=source
+                 WHERE (source,mid,revision)=(?,?,?) AND active
+                 AND (? IS NULL OR source IN (SELECT value FROM json_each(?)))""",
+                (*key, valid, valid),
+            ).fetchone():
+                raise HTTPException(409)
+            if db.execute("DELETE FROM ad_flags WHERE source=? AND mid=?", key[:2]).rowcount:
+                db.execute("INSERT OR REPLACE INTO ad_exceptions VALUES(?,?,?)", key)
+                store._refresh(db)
+            elif not db.execute(
+                "SELECT 1 FROM ad_exceptions WHERE (source,mid,revision)=(?,?,?)", key
+            ).fetchone():
+                raise HTTPException(409)
+        return {"ok": True}
+
+    @app.post("/api/pilot/topic")
+    async def topic(change: Change):
+        valid, verified = await check_originals(change.items)
         changed = False
         with store.transaction(path) as db:
             for item in change.items:
                 key = (item.source, item.mid, item.revision)
+                if tg:
+                    if item.source not in json.loads(valid):
+                        raise HTTPException(409, "Канал больше не доступен для разбора.")
+                    state = db.execute(
+                        """SELECT revision,seen,read_until FROM sources s LEFT JOIN posts p
+                        ON s.id=p.source AND p.mid=? WHERE s.id=? AND active AND NOT excluded""",
+                        (item.mid, item.source),
+                    ).fetchone()
+                    if not state or (state[0] is not None and state[0] > item.revision):
+                        raise HTTPException(409, "Публикация обновляется. Повтори выбор темы.")
+                    if state[0] != item.revision:
+                        # Telegram may have advanced the inbox boundary and compacted the
+                        # row while its card was open. Never requeue a retired original.
+                        if not store.room(db, path):
+                            raise HTTPException(507)
+                        original(db, verified[key[:2]])
+                        if state[1] or item.mid <= (state[2] or 0):
+                            store.mark(db, *key[:2])
                 row = db.execute(
                     """SELECT c.category,coalesce(t.category,a.category,'pending')
                   FROM posts p JOIN sources s ON s.id=p.source
@@ -244,7 +319,7 @@ def register(app, path, tg):
         with store.transaction(path) as db:
             verify(db, item)
             if not tg:
-                rows = pilot.examples(db, item.topics, item.offset)
+                rows = pilot.examples(db, item.topics, item.offset, item.ads)
                 meta = {pilot.identity(r)["key"]: r for r in rows}
                 return {
                     "labels": {k: r["label"] for k, r in meta.items()},
@@ -253,11 +328,12 @@ def register(app, path, tg):
                     "meta": {
                         k: pilot.identity(r)
                         | ({"topic": r["topic"]} if item.topics and r["topic"] else {})
+                        | ({"notAd": True} if item.ads and r["not_ad"] else {})
                         for k, r in meta.items()
                     },
                 }
         snap = await tg.reader_state.examples(
-            set(item.known), offset=item.offset, semantic=True, topics=item.topics
+            set(item.known), offset=item.offset, semantic=True, topics=item.topics, ads=item.ads
         )
         with store.transaction(path) as db:
             verify(db, item)
@@ -288,7 +364,7 @@ def register(app, path, tg):
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
                           EXCEPT SELECT source,mid FROM workset""")
             db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
-            return {"keys": pilot.manifest(db), "run": run, "topics": True}
+            return {"keys": pilot.manifest(db), "run": run, "topics": True, "ads": True}
 
     @app.post("/worker/v2/abort")
     def abort(item: Run):
@@ -331,6 +407,8 @@ def register(app, path, tg):
         order: str = "",
     ):
         priority = order.split(",") if order else pilot.TOPICS
+        if sorted(priority) == sorted(k for k in pilot.TOPICS if k not in ("health", "humor")):
+            priority = [*priority, "health", "humor"]
         if sorted(priority) != sorted(pilot.TOPICS):
             raise HTTPException(422, "Некорректный порядок тем")
         try:
@@ -447,20 +525,27 @@ def register(app, path, tg):
                     )
                     continue
                 live = db.execute(
-                    """SELECT j.score,c.category FROM jobs j JOIN posts p USING(source,mid)
+                    """SELECT j.score,c.category,f.mid IS NOT NULL FROM jobs j JOIN posts p USING(source,mid)
                     LEFT JOIN corrections c USING(source,mid,revision)
+                    LEFT JOIN ad_flags f USING(source,mid)
                     JOIN sources s ON s.id=p.source WHERE source=? AND mid=? AND revision=?
                     AND s.active AND NOT p.seen AND p.mid>s.read_until""",
                     (row["source"], row["mid"], row["revision"]),
                 ).fetchone()
-                if not live or live[0] != row["score"] or live[1] != row["manualTopic"]:
+                if (
+                    not live
+                    or live[0] != row["score"]
+                    or live[1] != row["manualTopic"]
+                    or live[2] != row["ad"]
+                ):
                     continue
                 msg.update(
                     story=row["story"],
                     category=row["category"],
-                    revision=row["revision"],
+                    revision=msg.get("revision", row["revision"]),
                     manualTopic=row["manualTopic"],
                     predicted=row["predicted"],
+                    ad=bool(row["ad"]),
                 )
                 msg.update(score=row["score"], model=row["model"])
                 output.append(msg)

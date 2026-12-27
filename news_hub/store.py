@@ -8,7 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import pilot
+from . import pilot, promotions
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL);
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS worker_state(
 CREATE INDEX IF NOT EXISTS waiting ON jobs(pending,expires);
 PRAGMA user_version=1;
 """
-LABELS = {"like", "dislike", "topic", "repeat", "style"}
+LABELS = {"like", "dislike", "topic", "repeat", "style", "ad"}
 
 
 def bind_owner(db, account):
@@ -54,7 +54,7 @@ def compact(db, source):
         """DELETE FROM posts WHERE source=? AND mid<=
         (SELECT read_until FROM sources WHERE id=?)
         AND NOT EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
-        AND NOT EXISTS(SELECT 1 FROM corrections c WHERE c.source=posts.source AND c.mid=posts.mid)""",
+        AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)""",
         (source, source),
     )
     db.execute(
@@ -102,13 +102,22 @@ def transaction(path):
 
 
 def _enqueue(db, source, mid=None):
-    db.execute(
+    new = db.execute(
         """INSERT OR IGNORE INTO jobs(source,mid)
         SELECT p.source,p.mid FROM posts p JOIN sources s ON s.id=p.source
         WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until"""
-        + (" AND p.mid=?" if mid is not None else ""),
+        + (" AND p.mid=?" if mid is not None else "")
+        + " RETURNING mid",
         (source, mid) if mid is not None else (source,),
-    )
+    ).fetchall()
+    for (key,) in new:
+        row = db.execute(
+            """SELECT body FROM posts LEFT JOIN ad_exceptions a USING(source,mid,revision)
+            WHERE source=? AND mid=? AND a.mid IS NULL""",
+            (source, key),
+        ).fetchone()
+        if row and promotions.signals(row[0])[0]:
+            db.execute("INSERT INTO ad_flags VALUES(?,?)", (source, key))
 
 
 def ingest(db, source, mid, published, body, revision, *, kind):
@@ -117,7 +126,7 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         raise ValueError("channel originals only")
     db.execute("INSERT OR IGNORE INTO sources(id) VALUES(?)", (source,))
     corrected = db.execute(
-        "SELECT 1 FROM corrections WHERE source=? AND mid=?", (source, mid)
+        "SELECT 1 FROM annotations WHERE source=? AND mid=?", (source, mid)
     ).fetchone()
     changed = db.execute(
         """INSERT INTO posts(source,mid,published,body,revision)
@@ -125,7 +134,7 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         body=excluded.body, revision=excluded.revision
         WHERE excluded.revision>posts.revision OR
         (excluded.revision=posts.revision AND posts.body='' AND NOT posts.seen
-         AND EXISTS(SELECT 1 FROM corrections WHERE source=posts.source AND mid=posts.mid)
+         AND EXISTS(SELECT 1 FROM annotations WHERE source=posts.source AND mid=posts.mid)
          AND NOT EXISTS(SELECT 1 FROM jobs WHERE source=posts.source AND mid=posts.mid))""",
         (source, mid, published, body, revision),
     )
@@ -188,6 +197,8 @@ def rate(db, source, mid, label):
         return
     if label not in LABELS:
         raise ValueError("unknown signal")
+    if label == "ad":
+        db.execute("DELETE FROM ad_exceptions WHERE source=? AND mid=?", (source, mid))
     state = db.execute("SELECT excluded FROM sources WHERE id=?", (source,)).fetchone()
     if state and state["excluded"]:
         raise ValueError("explicitly excluded channel")
@@ -218,7 +229,7 @@ def exclude(db, source):
     db.execute(
         """DELETE FROM posts WHERE source=? AND EXISTS(SELECT 1 FROM owner) AND NOT EXISTS(
          SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
-         AND NOT EXISTS(SELECT 1 FROM corrections c WHERE c.source=posts.source AND c.mid=posts.mid)""",
+         AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)""",
         (source,),
     )
     db.execute("UPDATE posts SET body='' WHERE source=? AND EXISTS(SELECT 1 FROM owner)", (source,))
@@ -284,6 +295,7 @@ def feed(db):
         for r in db.execute("""SELECT p.source,CAST(p.mid AS TEXT) AS mid,
         p.published,p.body FROM jobs j JOIN posts p USING(source,mid)
         JOIN sources s ON s.id=p.source WHERE s.active AND NOT p.seen AND p.mid>s.read_until
+        AND NOT EXISTS(SELECT 1 FROM ad_flags f WHERE f.source=p.source AND f.mid=p.mid)
         AND j.score>=0.5 ORDER BY p.published,p.source,p.mid LIMIT 100""")
     ]
 
@@ -292,6 +304,6 @@ def status(db):
     return dict(
         db.execute("""SELECT (SELECT count(*) FROM sources WHERE active) AS sources,
         (SELECT count(*) FROM jobs WHERE pending) AS queued,
-        (SELECT count(*) FROM jobs WHERE score>=0.5) AS ready,
+        (SELECT count(*) FROM jobs LEFT JOIN ad_flags f USING(source,mid) WHERE score>=0.5 AND f.mid IS NULL) AS ready,
         (SELECT last_poll FROM worker_state) AS last_poll""").fetchone()
     )

@@ -30,7 +30,7 @@ def snapshot(call, folder, version):
     while offset is not None:
         reply = call(
             "examples",
-            {"version": version, "known": list(old)[:50000], "offset": offset, "topics": True},
+            {"version": version, "known": list(old)[:50000], "offset": offset, "topics": True, "ads": True},
         )
         labels.update(reply["labels"])
         fresh.update(reply["texts"])
@@ -67,6 +67,11 @@ def cycle(call, folder, root, name, device="cuda"):
             if ranker is None:
                 ranker = Ranker(Encoder(root, name, device), cache, examples)
             scores = list(ranker.predict(items))
+            if not manifest.get("ads"):
+                for result in scores:
+                    result.pop("ad", None)
+                    if result["category"] in ("health", "humor"):
+                        result["category"] = "other"
             if not manifest.get("topics"):
                 for result in scores:
                     if result["category"] not in ("politics", "economy", "tech", "other"):

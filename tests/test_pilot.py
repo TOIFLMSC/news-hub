@@ -94,6 +94,31 @@ class Pilot(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             self.assertFalse(pilot.examples(db, True, 0))
 
+    def test_promotional_copy_is_hidden_before_scoring_and_edits_reset_flag(self):
+        with store.transaction(self.path) as db:
+            store.ingest(
+                db, "a", 3, 30, "Рекомендую подписаться на канал про технологии.", 2, kind="channel"
+            )
+            rows = pilot.page(db, "all", "all", (-1, "", 0))[0]
+            self.assertEqual(len(rows), 5)
+            self.assertIn(("b", "3"), [(r["source"], r["mid"]) for r in rows])
+            self.assertTrue(pilot.page(db, "missed", "all", (-1, "", 0))[0][0]["ad"])
+            for i, item in enumerate(store.claim(db, semantic=True)["items"]):
+                self.assertTrue(pilot.stage(db, self.score(i, item), 1))
+            self.assertTrue(pilot.publish(db, 1, "qwen", 0, 1, 200))
+            self.assertEqual(pilot.stats(db)["counts"]["ads"], 1)
+            store.ingest(
+                db,
+                "a",
+                3,
+                30,
+                "Новые микросхемы уже доступны.\nПодпишитесь на канал",
+                3,
+                kind="channel",
+            )
+            self.assertEqual(len(pilot.page(db, "all", "all", (-1, "", 0))[0]), 6)
+            self.assertNotIn("ads", pilot.stats(db)["counts"])
+
     def test_snapshot_group_pages_read_and_control(self):
         with store.transaction(self.path) as db:
             batch = store.claim(db, semantic=True)["items"]

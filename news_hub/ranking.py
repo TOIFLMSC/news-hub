@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import promotions
 from .topics import SEEDS
 
 VERSIONS = {"qwen": "97b0c614", "large": "5cf2132a", "bge": "5617a9f6"}
@@ -271,8 +272,15 @@ class Ranker:
         self.cache = cache
         self.stories = Stories()
         self.categories = encoder.encode([text for group in SEEDS.values() for text in group])
-        interest = [r for r in examples if r.get("label")]
+        interest = [r for r in examples if r.get("label") and r["label"] != "ad"]
         self.profile = Profile(interest, cache.vectors(encoder, interest) if interest else [])
+        self.promo_vectors = []
+        for group in (
+            [r for r in examples if r.get("label") == "ad"],
+            [r for r in examples if r.get("notAd")],
+        ):
+            texts = [r for r in group if r["body"].strip()]
+            self.promo_vectors.append(cache.vectors(encoder, texts) if texts else None)
         self.corrections = {}
         for i, topic in enumerate(SEEDS):
             rows = [r for r in examples if r.get("topic") == topic and r["body"].strip()]
@@ -280,8 +288,12 @@ class Ranker:
                 self.corrections[i] = cache.vectors(encoder, rows)
         digest = hashlib.sha256()
         for r in sorted(examples, key=lambda r: r["key"]):
-            digest.update(json.dumps([r["key"], r.get("label"), r.get("topic")]).encode())
-        self.model = f"{encoder.version}-{self.profile.mode}-t2-{digest.hexdigest()[:12]}"
+            digest.update(
+                json.dumps(
+                    [r["key"], r.get("label"), r.get("topic"), bool(r.get("notAd"))]
+                ).encode()
+            )
+        self.model = f"{encoder.version}-{self.profile.mode}-t3-{digest.hexdigest()[:12]}"
 
     def topics(self, vectors):
         # Balance category-wide evidence with the two closest examples.
@@ -297,13 +309,19 @@ class Ranker:
         v = self.cache.vectors(self.encoder, items)
         scores = self.profile.score(items, v)
         topics = self.topics(v)
+        positive, negative = [
+            (v @ group.T).max(1) if group is not None else np.zeros(len(items))
+            for group in self.promo_vectors
+        ]
         for i, r in enumerate(items):
             neutral = not r["body"].strip()
+            ad = bool(not neutral and promotions.classify(r["body"], positive[i], negative[i]))
             category = "other" if neutral else topics[i]
             yield {
                 "lease": r["lease"],
                 "score": 0.5 if neutral else float(scores[i]),
                 "category": category,
-                "event": self.stories.add(r, v[i]),
+                "ad": ad,
+                "event": r["key"] if ad else self.stories.add(r, v[i]),
                 "model": self.model,
             }
