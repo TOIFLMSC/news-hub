@@ -3,6 +3,10 @@
 import hashlib
 import json
 import time
+from typing import Literal, get_args
+
+Topic = Literal["politics", "economy", "ai", "tech", "science", "games", "society", "other"]
+TOPICS = get_args(Topic)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pilot(
@@ -26,6 +30,13 @@ CREATE TABLE IF NOT EXISTS predictions(
  source TEXT,mid INTEGER,revision INTEGER,version INTEGER,category TEXT,event TEXT,
  PRIMARY KEY(source,mid),FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS separated(event TEXT PRIMARY KEY,created INTEGER);
+CREATE TABLE IF NOT EXISTS corrections(
+ source TEXT,mid INTEGER,revision INTEGER,category TEXT NOT NULL,PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS reset_topic AFTER UPDATE OF revision ON posts
+WHEN NEW.revision!=OLD.revision BEGIN
+ DELETE FROM corrections WHERE source=NEW.source AND mid=NEW.mid;
+END;
 CREATE TABLE IF NOT EXISTS audit(
  source TEXT,mid INTEGER,revision INTEGER,created INTEGER,model TEXT,
  score REAL,threshold REAL,event TEXT,category TEXT,published INTEGER,PRIMARY KEY(source,mid,revision));
@@ -79,7 +90,8 @@ def manifest(db):
     return [
         token(*r)
         for r in db.execute("""SELECT source,mid,revision FROM jobs JOIN posts USING(source,mid)
-      UNION SELECT source,mid,revision FROM ratings JOIN posts USING(source,mid,revision)""")
+      UNION SELECT source,mid,revision FROM ratings JOIN posts USING(source,mid,revision)
+      UNION SELECT source,mid,revision FROM corrections JOIN posts USING(source,mid,revision)""")
     ]
 
 
@@ -156,9 +168,12 @@ def stats(db):
         FROM jobs j CROSS JOIN pilot GROUP BY 1""")
     )
     result["categories"] = dict(
-        db.execute("""SELECT coalesce(category,'other'),count(*)
-        FROM jobs LEFT JOIN predictions USING(source,mid) GROUP BY 1""")
+        db.execute("""SELECT coalesce(c.category,t.category,'pending'),count(*)
+        FROM jobs JOIN posts USING(source,mid)
+        LEFT JOIN predictions t USING(source,mid,revision)
+        LEFT JOIN corrections c USING(source,mid,revision) GROUP BY 1""")
     )
+    result["corrections"] = db.execute("SELECT count(*) FROM corrections").fetchone()[0]
     result["groups"] = db.execute("""SELECT count(*) FROM (SELECT event FROM predictions
         WHERE event NOT IN (SELECT event FROM separated) GROUP BY event HAVING count(*)>1)""").fetchone()[0]
     result["split"] = db.execute("SELECT count(*) FROM separated").fetchone()[0]
@@ -179,7 +194,18 @@ def stats(db):
     return result
 
 
-def page(db, mode, category, after, limit=20, verified=None):
+def examples(db, topics, offset):
+    return db.execute(
+        """SELECT p.*,r.label,t.media,s.active,c.category topic FROM posts p
+      JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
+      LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
+      WHERE r.label IS NOT NULL OR (? AND c.category IS NOT NULL)
+      ORDER BY p.source,p.mid LIMIT 256 OFFSET ?""",
+        (topics, offset),
+    ).fetchall()
+
+
+def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None):
     if mode == "saved":
         rows = db.execute(
             """SELECT b.*,0 revision,b.source||':'||b.mid story
@@ -212,30 +238,44 @@ def page(db, mode, category, after, limit=20, verified=None):
             cursor = json.dumps([last["published"], last["source"], last["mid"]])
         return [dict(r, mid=str(r["mid"])) for r in rows[:limit]], cursor
     # Order complete groups by their earliest eligible original before applying a cursor.
-    rows = db.execute(
-        """WITH eligible AS (
-      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,coalesce(t.category,'other') category,
+    query = """WITH eligible AS (
+      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,
+        coalesce(c.category,t.category,'pending') own,c.category manualTopic,
+        coalesce(t.category,'pending') predicted,
         CASE WHEN x.event IS NULL AND t.event IS NOT NULL THEN t.event
              ELSE p.source||':'||p.mid END story
       FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
       LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
-      CROSS JOIN pilot
+      LEFT JOIN corrections c USING(source,mid,revision)
       WHERE s.active AND NOT p.seen AND p.mid>s.read_until
-        AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))
-        AND (?='all' OR coalesce(t.category,'other')=?)
-        AND (?='all' OR (?='selected' AND j.score>=threshold)
-             OR (?='missed' AND j.score<threshold))),
-      ordered AS (SELECT *,first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
-          first_value(mid) OVER w AS ident FROM eligible
-          WINDOW w AS (PARTITION BY story ORDER BY published,source,mid))
-      SELECT * FROM ordered WHERE (stamp,src,ident)>(?,?,?)
-       ORDER BY stamp,src,ident,published,source,mid LIMIT ?""",
-        (verified, verified, category, category, mode, mode, mode, *after, limit * 8 + 1),
+        AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
+      themed AS (SELECT *,first_value(own) OVER
+          (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
+      grouped AS (SELECT themed.*,
+          first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
+          first_value(mid) OVER w AS ident FROM themed CROSS JOIN pilot
+          WHERE (?='all' OR (?='selected' AND score>=threshold)
+             OR (?='missed' AND score<threshold))
+          WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
+    args = (verified, verified, mode, mode, mode)
+    if counts is not None:
+        counts.update(
+            db.execute(query + "SELECT category,count(*) FROM grouped GROUP BY category", args)
+        )
+    if len(after) == 3:
+        after = (-1, *after)
+    rows = db.execute(
+        query
+        + """, ordered AS (
+      SELECT g.*,CAST(o.key AS INTEGER) priority FROM grouped g JOIN json_each(?) o ON o.value=g.category)
+      SELECT * FROM ordered WHERE (?='all' OR category=?) AND (priority,stamp,src,ident)>(?,?,?,?)
+       ORDER BY priority,stamp,src,ident,published,source,mid LIMIT ?""",
+        (*args, json.dumps([*order, "pending"]), category, category, *after, limit * 8 + 1),
     )
     out = []
     last = None
     for row in rows:
-        key = (row["stamp"], row["src"], row["ident"])
+        key = (row["priority"], row["stamp"], row["src"], row["ident"])
         if key != last and len(out) >= limit:
             return out, json.dumps(last, separators=(",", ":"))
         last = key

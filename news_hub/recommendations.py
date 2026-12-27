@@ -14,7 +14,18 @@ from .reader import eligible
 from .telegram import TelegramError
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
-Category = Literal["all", "politics", "economy", "tech", "other"]
+Category = Literal["all", "pending", pilot.Topic]
+
+
+class Correction(BaseModel):
+    source: str = Field(min_length=1, max_length=80)
+    mid: int = Field(gt=0, lt=2**63)
+    revision: int = Field(ge=0, lt=2**63)
+    category: pilot.Topic | None
+
+
+class Change(BaseModel):
+    items: list[Correction] = Field(min_length=1, max_length=8)
 
 
 class Version(BaseModel):
@@ -22,6 +33,7 @@ class Version(BaseModel):
 
 
 class Snapshot(Version):
+    topics: bool = False
     known: list[str] = Field(max_length=50000)
     offset: int = Field(ge=0)
 
@@ -29,7 +41,7 @@ class Snapshot(Version):
 class Score(BaseModel):
     lease: str = Field(min_length=16, max_length=128)
     score: float = Field(ge=0, le=1, allow_inf_nan=False)
-    category: Literal["politics", "economy", "tech", "other"]
+    category: pilot.Topic
     model: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,60}$")
     event: str = Field(pattern="^[0-9a-f]{64}$")
 
@@ -100,6 +112,61 @@ def register(app, path, tg):
             db.execute("UPDATE pilot SET requested=1")
         return {"ok": True}
 
+    @app.post("/api/pilot/topic")
+    async def topic(change: Change):
+        if tg:
+            # An edit can arrive after the card has been read and its job retired.
+            reader = tg.reader_state
+            allowed = set(json.loads(checked()))
+            for item in change.items:
+                if item.source not in allowed:
+                    raise HTTPException(409)
+                try:
+                    message = await reader.message(int(item.source), item.mid)
+                    parts = await reader.parts(message)
+                except TelegramError as exc:
+                    raise HTTPException(409 if exc.code in (403, 404) else 503) from None
+                if (
+                    not parts
+                    or parts[-1]["id"] != item.mid
+                    or not all(eligible(p) for p in parts)
+                    or max(p.get("edit_date") or p["date"] for p in parts) != item.revision
+                ):
+                    raise HTTPException(409)
+        valid = checked()
+        changed = False
+        with store.transaction(path) as db:
+            for item in change.items:
+                key = (item.source, item.mid, item.revision)
+                row = db.execute(
+                    """SELECT c.category,coalesce(t.category,a.category,'pending')
+                  FROM posts p JOIN sources s ON s.id=p.source
+                  LEFT JOIN corrections c USING(source,mid,revision)
+                  LEFT JOIN predictions t USING(source,mid,revision)
+                  LEFT JOIN audit a USING(source,mid,revision)
+                  WHERE (source,mid,revision)=(?,?,?) AND s.active
+                  AND (? IS NULL OR source IN (SELECT value FROM json_each(?)))""",
+                    (*key, valid, valid),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(409, "Публикация изменилась. Обнови ленту.")
+                if row[0] == item.category:
+                    continue
+                changed = True
+                if item.category is None:
+                    db.execute("DELETE FROM corrections WHERE source=? AND mid=?", key[:2])
+                else:
+                    db.execute(
+                        "INSERT OR REPLACE INTO corrections VALUES(?,?,?,?)", (*key, item.category)
+                    )
+                db.execute(
+                    "UPDATE bookmarks SET category=? WHERE source=? AND mid=?",
+                    (item.category or row[1], *key[:2]),
+                )
+            if changed:
+                store._refresh(db)
+        return {"ok": True}
+
     @app.post("/api/pilot/bookmark")
     def bookmark(source: str, mid: int, save: bool):
         with store.transaction(path) as db:
@@ -108,9 +175,11 @@ def register(app, path, tg):
             elif not db.execute(
                 """INSERT OR REPLACE INTO bookmarks
                 SELECT x.source,x.mid,x.published,x.category FROM (
-                  SELECT source,mid,published,category FROM audit WHERE source=? AND mid=?
-                  UNION ALL SELECT source,mid,published,coalesce(category,'other') FROM posts
-                  LEFT JOIN predictions USING(source,mid,revision) WHERE source=? AND mid=?
+                  SELECT source,mid,p.published,coalesce(c.category,t.category,a.category,'pending') category FROM posts p
+                  LEFT JOIN corrections c USING(source,mid,revision)
+                  LEFT JOIN predictions t USING(source,mid,revision)
+                  LEFT JOIN audit a USING(source,mid,revision) WHERE source=? AND mid=?
+                  UNION ALL SELECT source,mid,published,category FROM audit WHERE source=? AND mid=?
                 ) x JOIN sources s ON s.id=x.source AND s.active LIMIT 1""",
                 (source, mid, source, mid),
             ).rowcount:
@@ -168,16 +237,21 @@ def register(app, path, tg):
         with store.transaction(path) as db:
             verify(db, item)
             if not tg:
-                rows = db.execute("""SELECT p.*,r.label,t.media FROM ratings r JOIN posts p
-                    USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)""").fetchall()
+                rows = pilot.examples(db, item.topics, item.offset)
                 meta = {pilot.identity(r)["key"]: r for r in rows}
                 return {
                     "labels": {k: r["label"] for k, r in meta.items()},
                     "texts": {k: r["body"] for k, r in meta.items()},
-                    "next": None,
-                    "meta": {k: pilot.identity(r) for k, r in meta.items()},
+                    "next": item.offset + 256 if len(rows) == 256 else None,
+                    "meta": {
+                        k: pilot.identity(r)
+                        | ({"topic": r["topic"]} if item.topics and r["topic"] else {})
+                        for k, r in meta.items()
+                    },
                 }
-        snap = await tg.reader_state.examples(set(item.known), offset=item.offset, semantic=True)
+        snap = await tg.reader_state.examples(
+            set(item.known), offset=item.offset, semantic=True, topics=item.topics
+        )
         with store.transaction(path) as db:
             verify(db, item)
         return snap
@@ -202,7 +276,7 @@ def register(app, path, tg):
             db.execute(
                 "UPDATE jobs SET pending=1,lease=NULL,expires=NULL WHERE (source,mid) IN (SELECT * FROM workset)"
             )
-            return {"keys": pilot.manifest(db), "run": run}
+            return {"keys": pilot.manifest(db), "run": run, "topics": True}
 
     @app.post("/worker/v2/abort")
     def abort(item: Run):
@@ -238,10 +312,26 @@ def register(app, path, tg):
 
     @app.get("/api/timeline")
     async def timeline(
-        mode: Mode = "all", category: Category = "all", cursor: str = "", prefetch: bool = False
+        mode: Mode = "all",
+        category: Category = "all",
+        cursor: str = "",
+        prefetch: bool = False,
+        order: str = "",
     ):
+        priority = order.split(",") if order else pilot.TOPICS
+        if sorted(priority) != sorted(pilot.TOPICS):
+            raise HTTPException(422, "Некорректный порядок тем")
         try:
-            stamp, source, mid = json.loads(cursor) if cursor else (-1, "", -1)
+            pos = json.loads(cursor) if cursor else [-1, "", -1]
+            if not isinstance(pos, list):
+                raise TypeError()
+            prefix = ()
+            if len(pos) == 4 and mode not in ("saved", "review"):
+                index = pos.pop(0)
+                if not isinstance(index, int) or not 0 <= index <= len(priority):
+                    raise ValueError()
+                prefix = (index,)
+            stamp, source, mid = pos
             if not isinstance(source, str) or len(source) > 80:
                 raise ValueError()
             after = (int(stamp), source, int(mid))
@@ -250,7 +340,16 @@ def register(app, path, tg):
         except (ValueError, TypeError, OverflowError):
             raise HTTPException(422, "Некорректная позиция") from None
         with store.transaction(path) as db:
-            rows, more = pilot.page(db, mode, category, after, verified=checked())
+            counts = None if cursor else {}
+            rows, more = pilot.page(
+                db,
+                mode,
+                category,
+                prefix + after,
+                verified=checked(),
+                order=priority,
+                counts=counts,
+            )
             if not tg:
                 for r in rows:
                     stored = db.execute(
@@ -336,19 +435,27 @@ def register(app, path, tg):
                     )
                     continue
                 live = db.execute(
-                    """SELECT j.score FROM jobs j JOIN posts p USING(source,mid)
+                    """SELECT j.score,c.category FROM jobs j JOIN posts p USING(source,mid)
+                    LEFT JOIN corrections c USING(source,mid,revision)
                     JOIN sources s ON s.id=p.source WHERE source=? AND mid=? AND revision=?
                     AND s.active AND NOT p.seen AND p.mid>s.read_until""",
                     (row["source"], row["mid"], row["revision"]),
                 ).fetchone()
-                if not live or live[0] != row["score"]:
+                if not live or live[0] != row["score"] or live[1] != row["manualTopic"]:
                     continue
-                msg.update(story=row["story"], category=row["category"])
+                msg.update(
+                    story=row["story"],
+                    category=row["category"],
+                    revision=row["revision"],
+                    manualTopic=row["manualTopic"],
+                    predicted=row["predicted"],
+                )
                 msg.update(score=row["score"], model=row["model"])
                 output.append(msg)
             status = store.status(db)
             return {
                 "items": output,
+                "topicCounts": counts,
                 "next": more,
                 "threshold": current["threshold"],
                 "sources": status["sources"],

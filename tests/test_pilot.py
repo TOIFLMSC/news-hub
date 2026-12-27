@@ -32,6 +32,68 @@ class Pilot(unittest.IsolatedAsyncioTestCase):
             category="tech",
         )
 
+    def test_topic_order_groups_before_pagination(self):
+        import json
+
+        with store.transaction(self.path) as db:
+            for i, item in enumerate(store.claim(db, semantic=True)["items"]):
+                score = self.score(i, item)
+                score.category = ["tech", "ai", "games", "games", "ai", "games"][i]
+                self.assertTrue(pilot.stage(db, score, 1))
+            pilot.publish(db, 1, "qwen", 0, 1, 100)
+            order = ("games", "tech", *[k for k in pilot.TOPICS if k not in ("tech", "games")])
+            after = (-1, "", 0)
+            out = []
+            for _ in range(7):
+                page, cursor = pilot.page(db, "all", "all", after, limit=1, order=order)
+                out.extend((r["category"], r["source"], r["mid"]) for r in page)
+                if not cursor:
+                    break
+                after = json.loads(cursor)
+            self.assertEqual(
+                out,
+                [
+                    ("games", "a", "2"),
+                    ("games", "b", "3"),
+                    ("tech", "a", "1"),
+                    ("tech", "b", "2"),
+                    ("ai", "b", "1"),
+                    ("ai", "a", "3"),
+                ],
+            )
+            db.execute("INSERT INTO corrections VALUES('b',2,1,'science')")
+            page, _ = pilot.page(db, "all", "science", (-1, "", 0))
+            self.assertEqual([i["source"] for i in page], ["a", "b"])
+            self.assertEqual([i["manualTopic"] for i in page], [None, "science"])
+
+    def test_corrected_resume_edit_and_delete(self):
+        reader = Reader(SimpleNamespace(path=self.path, me=42, call=None, state="ready"))
+        with store.transaction(self.path) as db:
+            store.bind_owner(db, "42")
+            store.read_to(db, "17", 0)
+            db.execute("UPDATE sources SET active=1 WHERE id='17'")
+            store.ingest(db, "17", 7, 10, "original", 10, kind="channel")
+            db.execute("INSERT INTO corrections VALUES('17',7,10,'tech')")
+            store.exclude(db, "17")
+            store.resume(db, "17")
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE source='17'").fetchone())
+            store.ingest(db, "17", 7, 10, "original", 10, kind="channel")
+            self.assertEqual(pilot.examples(db, True, 0)[0]["body"], "original")
+        reader.active.add(17)
+        reader.update(
+            {"@type": "updateMessageContent", "chat_id": 17, "message_id": 7, "new_content": {}}
+        )
+        with store.transaction(self.path) as db:
+            self.assertFalse(pilot.examples(db, True, 0))
+            store.ingest(db, "17", 7, 10, "updated", 52, kind="channel")
+            db.execute("INSERT INTO corrections VALUES('17',7,52,'ai')")
+            store.mark(db, "17", 7)
+            store.read_to(db, "17", 7)
+            self.assertEqual(pilot.examples(db, True, 0)[0]["topic"], "ai")
+        reader.purge_deleted(17, [7])
+        with store.transaction(self.path) as db:
+            self.assertFalse(pilot.examples(db, True, 0))
+
     def test_snapshot_group_pages_read_and_control(self):
         with store.transaction(self.path) as db:
             batch = store.claim(db, semantic=True)["items"]

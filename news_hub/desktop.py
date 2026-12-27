@@ -28,7 +28,10 @@ def snapshot(call, folder, version):
     meta = {}
     offset = 0
     while offset is not None:
-        reply = call("examples", {"version": version, "known": list(old)[:50000], "offset": offset})
+        reply = call(
+            "examples",
+            {"version": version, "known": list(old)[:50000], "offset": offset, "topics": True},
+        )
         labels.update(reply["labels"])
         fresh.update(reply["texts"])
         meta.update(reply["meta"])
@@ -64,6 +67,10 @@ def cycle(call, folder, root, name, device="cuda"):
             if ranker is None:
                 ranker = Ranker(Encoder(root, name, device), cache, examples)
             scores = list(ranker.predict(items))
+            if not manifest.get("topics"):
+                for result in scores:
+                    if result["category"] not in ("politics", "economy", "tech", "other"):
+                        result["category"] = "other"
             reply = call("results", dict(current, items=scores))
             total += reply["accepted"]
             if reply["accepted"] != len(scores):
@@ -76,7 +83,7 @@ def cycle(call, folder, root, name, device="cuda"):
         report = dict(
             current,
             model=ranker.model if ranker else state["model"] or "cold",
-            samples=len(examples),
+            samples=sum(bool(r.get("label")) for r in examples),
             elapsed=round(time.monotonic() - start, 3),
             peak=peak,
         )

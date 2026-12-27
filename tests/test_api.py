@@ -67,6 +67,46 @@ class ApiTest(unittest.TestCase):
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
 
+    def test_topic_feedback_is_separate_atomic_and_survives_read(self):
+        def send(items, code=200):
+            return self.request("/api/pilot/topic", self.ui, code, {"items": items})
+
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 2, "label": "like"})
+        card = {"source": "a", "mid": "3", "revision": 1, "category": "ai"}
+        send([dict(card, category="bad")], 422)
+        send([card, dict(card, revision=8)], 409)
+        self.request("/api/timeline?order=tech,tech", self.ui, 422)
+        page = self.request("/api/timeline", self.ui)
+        self.assertEqual(page["topicCounts"], {"pending": 1})
+        self.assertEqual(page["items"][0]["revision"], 1)
+        send([card])
+        page = self.request("/api/timeline?category=ai", self.ui)
+        self.assertEqual(page["items"][0]["manualTopic"], "ai")
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        send([dict(card, category="games")])
+        status = self.request("/api/pilot", self.ui)
+        send([dict(card, category="games")])
+        self.assertEqual(self.request("/api/pilot", self.ui)["version"], status["version"])
+        self.assertEqual(status["ratings"], {"like": 1})
+        self.assertEqual(status["corrections"], 1)
+        self.assertFalse(self.request("/api/timeline", self.ui)["items"])
+        snapshot = {"version": status["version"], "known": [], "offset": 0}
+        samples = self.request(
+            "/worker/v2/examples", self.worker, payload=dict(snapshot, topics=True)
+        )
+        self.assertEqual([v.get("topic") for v in samples["meta"].values()], [None, "games"])
+        self.assertEqual(list(samples["labels"].values()), ["like", None])
+        self.assertEqual(
+            len(self.request("/worker/v2/examples", self.worker, payload=snapshot)["labels"]), 1
+        )
+        self.request("/api/pilot/bookmark?source=a&mid=3&save=true", self.ui, payload={})
+        self.assertEqual(
+            len(self.request("/api/timeline?mode=saved&category=games", self.ui)["items"]), 1
+        )
+        send([dict(card, category=None)])
+        self.assertEqual(self.request("/api/pilot", self.ui)["corrections"], 0)
+        self.request("/worker/v2/examples", self.worker, 409, snapshot)
+
     def test_semantic_worker_endpoints(self):
         self.request("/api/pilot", self.worker, 401)
         self.request("/worker/v2/pulse", self.ui, 401, {})

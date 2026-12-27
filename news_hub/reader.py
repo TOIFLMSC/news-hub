@@ -502,6 +502,8 @@ class Reader:
         elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
             if cid in self.active or cid in self.excluded:
                 self.purge_deleted(cid, e["message_ids"])
+        elif typ == "updateMessageContent" and (cid in self.active or cid in self.excluded):
+            self.changed_content(cid, e["message_id"])
         elif cid not in self.active:
             return
         elif typ == "updateNewMessage":
@@ -509,43 +511,58 @@ class Reader:
         elif typ == "updateChatReadInbox":
             with store.transaction(self.path) as db:
                 store.read_to(db, str(cid), e["last_read_inbox_message_id"])
-        elif typ == "updateMessageContent":
-            with store.transaction(self.path) as db:
-                mid = e["message_id"]
-                if invalidate_album(db, cid, mid):
-                    self.due[cid] = 0
-                    return
-                # Replace the queued revision atomically. Never mutate an existing vote.
-                if db.execute(
-                    "SELECT 1 FROM jobs WHERE source=? AND mid=?", (str(cid), mid)
-                ).fetchone():
-                    db.execute(
-                        "UPDATE posts SET body=?,revision=revision+1 WHERE source=? AND mid=?",
-                        (body({"content": e["new_content"]}), str(cid), mid),
-                    )
-                    db.execute(
-                        "UPDATE jobs SET lease=NULL,expires=NULL,score=NULL,pending=1 WHERE source=? AND mid=?",
-                        (str(cid), mid),
-                    )
+
+    def changed_content(self, cid, mid):
+        with store.transaction(self.path) as db:
+            if db.execute(
+                """DELETE FROM corrections WHERE source=? AND
+                    mid=coalesce((SELECT mid FROM album_parts WHERE source=? AND part=?),?)""",
+                (str(cid), str(cid), mid, mid),
+            ).rowcount:
+                store._refresh(db)
+            if cid not in self.active:
+                return
+            if invalidate_album(db, cid, mid):
+                self.due[cid] = 0
+                return
+            # TDLib supplies the real edit_date on the message, not in this event.
+            # Re-fetch through the normal unread scan instead of inventing a revision.
+            if db.execute(
+                "DELETE FROM posts WHERE source=? AND mid=? AND seen=0", (str(cid), mid)
+            ).rowcount:
+                db.execute(
+                    "UPDATE scans SET cursor=0,high=0,synced=min(synced,?) WHERE source=?",
+                    (mid - 1, str(cid)),
+                )
+                self.due[cid] = 0
 
     def purge_deleted(self, cid, mids):
         src = str(cid)
         with store.transaction(self.path) as db:
             affected = set(mids)
+            corrected = False
             for mid in mids:
                 part = db.execute(
                     "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
                 ).fetchone()
                 if part:
                     affected.add(part[0])
+                    corrected |= bool(
+                        db.execute(
+                            "DELETE FROM corrections WHERE source=? AND mid=?", (src, part[0])
+                        ).rowcount
+                    )
                     if cid in self.active and invalidate_album(db, cid, mid):
                         self.due[cid] = 0
             keys = [(src, mid) for mid in affected]
             graded = db.executemany("DELETE FROM ratings WHERE source=? AND mid=?", keys).rowcount
+            corrected |= bool(
+                db.executemany("DELETE FROM corrections WHERE source=? AND mid=?", keys).rowcount
+            )
             db.executemany("DELETE FROM posts WHERE source=? AND mid=?", keys)
             db.executemany("DELETE FROM audit WHERE source=? AND mid=?", keys)
             db.executemany("DELETE FROM bookmarks WHERE source=? AND mid=?", keys)
-            if graded:
+            if graded or corrected:
                 self.reset_predictions(db)
 
     @staticmethod
@@ -1037,15 +1054,10 @@ class Reader:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
 
-    async def examples(self, known, *, offset=0, semantic=False):
+    async def examples(self, known, *, offset=0, semantic=False, topics=False):
         with store.transaction(self.path) as db:
             version = pilot.config(db)["version"]
-            rows = db.execute(
-                """SELECT r.*,p.published,t.media,s.active FROM ratings r
-                JOIN posts p USING(source,mid,revision) JOIN sources s ON s.id=r.source
-                LEFT JOIN tags t USING(source,mid) ORDER BY r.source,r.mid LIMIT 256 OFFSET ?""",
-                (offset,),
-            ).fetchall()
+            rows = pilot.examples(db, topics and semantic, offset)
         keys = {}
         fresh = {}
         meta = {}
@@ -1062,6 +1074,8 @@ class Reader:
                 continue
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
+            if topics and r["topic"]:
+                meta[key]["topic"] = r["topic"]
             if key in known or len(fresh) >= 16 or not chat or not r["active"]:
                 continue
             try:

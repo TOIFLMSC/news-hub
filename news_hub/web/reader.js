@@ -394,6 +394,8 @@ async function switchView(feed,force=false){
   ui("workspace").classList.toggle("opened",feed);
   ui("workspace").classList.toggle("feed",feed);
   $("aside").hidden=feed;
+  ui("topicRail").hidden=!feed||!groupTopics();
+  ui("orderTopics").hidden=!groupTopics();
   ui("back").hidden=feed;
   ui("news").classList.toggle("selected",feed);ui("tg").classList.toggle("selected",!feed);
   ui("title").textContent=feed?"Лента":"Telegram";
@@ -1118,7 +1120,7 @@ function record(){
   if(!canRead()||!document.hasFocus()){sweep=null;return}
   trackScroll();
   const r=sc.getBoundingClientRect();
-  const top=sweep?r.top+sweep.min-sc.scrollTop:r.top;
+  const top=news&&groupTopics()?r.top+38:sweep?r.top+sweep.min-sc.scrollTop:r.top;
   const bottom=sweep?r.bottom+sweep.max-sc.scrollTop:r.bottom;
   sweep=null;trackScroll();
   const batch=[];
@@ -2687,7 +2689,7 @@ async function writeFeed(path,body){
   }
 }
 function timelineUrl(cursor=""){
-  return "/api/timeline?"+new URLSearchParams({mode:feedMode,category:ui("category").value,cursor});
+  return "/api/timeline?"+new URLSearchParams({mode:feedMode,category:ui("category").value,cursor,order:topicOrder.join(",")});
 }
 function primed(url){
   return warmPage?.url===url&&performance.now()<warmPage.until;
@@ -2712,7 +2714,211 @@ function warmTimeline(){
 ui("news").addEventListener("pointerenter",warmTimeline);
 ui("news").addEventListener("focus",warmTimeline);
 const feedKeys=new Set();
-const themeLabels={politics:"Политика",economy:"Экономика",tech:"Технологии",other:"Остальное"};
+const themeLabels={politics:"Политика и геополитика",economy:"Экономика и финансы",ai:"Искусственный интеллект",
+  tech:"Технологии и IT",science:"Наука и космос",games:"Игры и развлечения",society:"Общество и происшествия",other:"Другое"};
+const topicName=k=>k==="pending"?"Ждут разбора":k==="all"?"Все темы":themeLabels[k];
+const groupTopics=()=>!["saved","review"].includes(feedMode);
+const storedOrder=preference("topicOrder",[]);
+let topicOrder=[...new Set([...(Array.isArray(storedOrder)?storedOrder:[]),...Object.keys(themeLabels)])]
+  .filter(k=>typeof k==="string"&&Object.hasOwn(themeLabels,k));
+let topicCounts={};
+function fillTopics(){
+  const select=ui("category"),current=select.value;
+  select.replaceChildren(...["all",...topicOrder,"pending"].map(k=>new Option(topicName(k),k)));
+  select.value=current;
+}
+fillTopics();
+function topicRow(k){
+  const row=create("div",null,"topicRow");
+  row.dataset.section=k;
+  const jump=button(topicName(k),()=>{
+    ui("category").value=k;
+    return switchView(true);
+  },"topicJump");
+  jump.setAttribute("aria-pressed",String(k===ui("category").value));
+  const n=k==="all"?Object.values(topicCounts).reduce((a,b)=>a+b,0):topicCounts[k];
+  if(n)jump.append(create("small",n));
+  row.append(jump);
+  return row;
+}
+function drawPriorities(){
+  const rail=ui("priorityList");
+  if(!groupTopics()||rail.querySelector(".dragging"))return;
+  rail.replaceChildren(topicRow("all"),priorityEditor(false));
+  if(topicCounts.pending||ui("category").value==="pending")rail.append(topicRow("pending"));
+}
+function priorityEditor(mobile){
+  const list=create("div",null,"priorityEditor");
+  const order=()=>Array.from(list.children,r=>r.dataset.section);
+  function bounds(){
+    if(!mobile)return;
+    for(const row of list.children){
+      row.querySelector(".raise").disabled=!row.previousElementSibling;
+      row.querySelector(".lower").disabled=!row.nextElementSibling;
+    }
+  }
+  function commit(){
+    const next=order();
+    if(next.join()===topicOrder.join())return;
+    topicOrder=next;
+    remember("topicOrder",topicOrder);
+    fillTopics();
+    warmPage=null;
+    switchView(true,true).catch(error);
+  }
+  function move(row,dir){
+    const next=dir<0?row.previousElementSibling:row.nextElementSibling;
+    if(!next)return;
+    list.insertBefore(row,dir<0?next:next.nextElementSibling);
+    bounds();
+    if(!mobile)commit();
+    const current=(mobile?list:ui("priorityList")).querySelector('[data-section="'+row.dataset.section+'"]');
+    const target=current.querySelector(mobile?(dir<0?".raise":".lower"):".topicJump");
+    (target.disabled?current.querySelector("button:enabled"):target).focus();
+  }
+  for(const k of topicOrder){
+    const row=topicRow(k);
+    const grip=create("span",null,"grip");
+    grip.title="Перетащить";grip.setAttribute("aria-hidden","true");
+    if(mobile){
+      row.replaceChildren(create("span",topicName(k),"topicLabel"));
+      for(const dir of [-1,1]){
+        const b=button(dir<0?"↑":"↓",()=>move(row,dir),dir<0?"raise":"lower");
+        b.setAttribute("aria-label",topicName(k)+(dir<0?" выше":" ниже"));row.append(b);
+      }
+    }else row.title="Перетащи или нажми Alt + ↑ / ↓";
+    row.prepend(grip);
+    row.onkeydown=e=>{
+      if(!e.altKey||!["ArrowUp","ArrowDown"].includes(e.key))return;
+      e.preventDefault();move(row,e.key==="ArrowUp"?-1:1);
+    };
+    list.append(row);
+  }
+  bounds();
+  let held=null,ignoreClick=false;
+  list.addEventListener("click",e=>{if(ignoreClick){e.stopPropagation();e.preventDefault()}},true);
+  list.onpointerdown=e=>{
+    const row=e.target.closest(".topicRow");
+    if(!row||!e.isPrimary||e.button!==0||(e.pointerType==="touch"||mobile)&&!e.target.closest(".grip"))return;
+    held={row,id:e.pointerId,y:e.clientY,next:row.nextElementSibling};
+  };
+  list.onpointermove=e=>{
+    if(!held||e.pointerId!==held.id)return;
+    const {row,id,y}=held;
+    if(!held.active){
+      if(Math.abs(y-e.clientY)<5)return;
+      list.setPointerCapture(id);held.active=true;row.classList.add("dragging");
+    }
+    const area=mobile?list.parentElement:ui("topicRail");
+    const box=area.getBoundingClientRect();
+    if(e.clientY<box.top+28)area.scrollTop-=14;
+    if(e.clientY>box.bottom-28)area.scrollTop+=14;
+    const at=Array.from(list.children).find(r=>{
+      const b=r.getBoundingClientRect();return r!==row&&b.top+b.height/2>e.clientY;
+    });
+    if(at!==row.nextElementSibling)list.insertBefore(row,at||null);
+  };
+  function finish(cancel){
+    const h=held;held=null;
+    if(!h?.active)return;
+    h.row.classList.remove("dragging");
+    ignoreClick=true;setTimeout(()=>ignoreClick=false,0);
+    if(cancel)list.insertBefore(h.row,h.next);
+    else if(!mobile)commit();
+    bounds();
+  }
+  list.onpointerup=()=>finish(false);
+  list.onpointercancel=list.onlostpointercapture=()=>finish(true);
+  list.onkeydown=e=>{if(e.key==="Escape"&&held){e.preventDefault();finish(true)}};
+  list.commit=commit;
+  return list;
+}
+ui("orderTopics").onclick=()=>{
+  dialog("Порядок тем");
+  const wrap=create("div",null,"prioritySheet");
+  const editor=priorityEditor(true);
+  wrap.append(editor);
+  pickerBody.append(wrap,button("Готово",()=>{picker.close();editor.commit()},"primary"));
+};
+
+function placeTopic(block,m){
+  const k=m.category||"pending",order=[...topicOrder,"pending"];
+  let section=posts.querySelector('.topicSection[data-section="'+k+'"]');
+  if(!section){
+    section=create("section",null,"topicSection");section.dataset.section=k;
+    section.append(create("h2",topicName(k),"topicHeading"));
+    const next=Array.from(posts.children).find(el=>el.matches("button")||
+      (el.matches(".topicSection")&&order.indexOf(el.dataset.section)>order.indexOf(k)));
+    posts.insertBefore(section,next||null);
+  }
+  block.dataset.date=m.published;
+  if(!section.lastElementChild.dataset.date||Number(section.lastElementChild.dataset.date)<=m.published)
+    section.append(block);
+  else section.insertBefore(block,Array.from(section.children).find(el=>Number(el.dataset.date)>m.published));
+}
+function topicButtonLabel(b,m){
+  b.textContent=topicName(m.category||"pending");
+  b.title="Изменить тему"+(m.manualTopic?" · выбрана вручную":"");
+  b.setAttribute("aria-label",b.title+" · "+b.textContent);
+}
+function chooseTopic(el){
+  const block=el.closest(".story")||el;
+  const cards=block===el?[el]:Array.from(block.querySelectorAll("article"));
+  const items=cards.map(card=>card.message);
+  const prev=items.map(m=>m.manualTopic??null);
+  const first=items[0],original=first.category;
+  const title=items.length>1?"Тема сюжета · "+items.length+" постов":"Изменить тему";
+  const run=dialog(title),box=create("div",null,"topicChooser");
+  pickerBody.append(box);
+  async function apply(labels,category,undo=false){
+    if(box.inert&&!undo)return;
+    box.inert=true;
+    try{
+      await writeFeed("/api/pilot/topic",{items:items.map(({source,mid,revision},i)=>({source,mid,revision,category:labels[i]}))});
+    }catch(e){
+      box.inert=false;
+      const msg=e.status===409?"Публикация изменилась. Обнови ленту.":"Не удалось сохранить тему. Повтори попытку.";
+      if(run===dialogRun)ui("problem").textContent=msg;else toast(msg);
+      return;
+    }
+    if(run===dialogRun)picker.close();
+    if(!block.isConnected)return;
+    const old=first.category;
+    cards.forEach((card,i)=>{
+      Object.assign(items[i],{category,manualTopic:labels[i]});
+      topicButtonLabel(card.querySelector(".editTopic"),items[i]);
+    });
+    if(old!==category){
+      topicCounts[old]=Math.max(0,(topicCounts[old]||0)-items.length);
+      topicCounts[category]=(topicCounts[category]||0)+items.length;
+      drawPriorities();
+      const previous=block.closest(".topicSection");
+      const anchor=Array.from(posts.querySelectorAll("article")).find(card=>
+        !block.contains(card)&&card.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38);
+      const y=anchor?.getBoundingClientRect().top;
+      const filter=ui("category").value;
+      if(filter==="all"){
+        placeTopic(block,first);
+        if(previous.childElementCount===1)previous.remove();
+      }else{
+        block.hidden=category!==filter;
+        if(block.hidden)for(const media of block.querySelectorAll("audio,video"))media.pause();
+        previous.hidden=!previous.querySelector(":scope > :is(article,.story):not([hidden])");
+        posts.querySelector(".topicEmpty")?.remove();
+        if(previous.hidden&&!feedCursor)previous.after(create("p","В этой теме больше нет публикаций.","topicEmpty feedHint"));
+      }
+      if(anchor)sc.scrollTop+=anchor.getBoundingClientRect().top-y;
+      schedule();
+    }
+    if(!undo)toast("Тема · "+topicName(category),()=>apply(prev,original,true));
+    else toast("Тема восстановлена");
+  }
+  for(const k of topicOrder){
+    const b=button(topicName(k),()=>apply(items.map(()=>k),k));
+    b.dataset.section=k;b.setAttribute("aria-pressed",String(k===original));box.append(b);
+  }
+  if(prev.some(Boolean))box.append(button("Вернуть выбор модели",()=>apply(items.map(()=>null),first.predicted||"pending")));
+}
 function touchActivity(){if(news||chat?.active)lastInput=Date.now()}
 for(const event of ["wheel","touchmove","pointerdown","keydown"])sc.addEventListener(event,touchActivity,{passive:true});
 function flushActivity(){
@@ -2744,6 +2950,7 @@ function pilotEmpty(title,description,label,action){
 }
 async function openTimeline(id,force){
   feedKeys.clear();feedCursor=null;pilotStatus=null;
+  drawPriorities();
   for(const b of ui("modes").children)b.setAttribute("aria-pressed",String(b.dataset.mode===feedMode));
   ui("savedPosts").setAttribute("aria-pressed",String(feedMode==="saved"));
   ui("savedPosts").textContent=feedMode==="saved"?"★":"☆";
@@ -2765,6 +2972,8 @@ async function openTimeline(id,force){
       updateSources(page.sources);
     }
     posts.replaceChildren();
+    topicCounts=page?.topicCounts||{};
+    drawPriorities();
     if(sourceCount===0){
       pilotEmpty("Выбери первый канал","В Telegram нажми «Интересно» или «Неинтересно» под публикацией. Канал попадёт в «На разбор», а его непрочитанные посты появятся здесь.","Открыть Telegram",()=>switchView(false));
       return;
@@ -2772,7 +2981,7 @@ async function openTimeline(id,force){
     pilotStatus={threshold:page.threshold,queued:page.queued};
     if(feedMode==="saved")posts.append(create("p","Закладки · сохранённые оригиналы","feedHint"));
     else if(feedMode==="review")posts.append(create("p","Здесь и прочитанные посты без оценки. Прогноз скрыт, прокрутка не отмечает прочитанным.","feedHint"));
-    else if(page.queued)posts.append(create("p","Ждут расчёта на ПК · "+page.queued+"   ·   Доступна вся хронология","feedHint"));
+    else if(page.queued)posts.append(create("p","В очереди на ПК · "+page.queued,"feedHint"));
     appendTimeline(page,id);
   }catch(e){
     if(id!==epoch)return;
@@ -2796,12 +3005,14 @@ function originalCard(m){
   }
   draw();el.querySelector(".by").append(save);
   if(!["review","saved"].includes(feedMode)){
-    const line=create("small",themeLabels[m.category]||"Остальное","rankNote");
-    if(m.score==null)line.textContent="Ожидает расчёта";
-    else if(feedMode==="missed"||feedMode==="selected"){
-      line.textContent+=" · Балл "+m.score.toFixed(2)+" при пороге "+pilotStatus.threshold.toFixed(2);
-      line.title=m.model||"";
+    const line=create("div",null,"rankNote");
+    if(m.score!=null&&feedMode!=="all"){
+      const score=create("small","Балл "+m.score.toFixed(2)+" · порог "+pilotStatus.threshold.toFixed(2));
+      score.title=m.model||"";line.append(score);
     }
+    const edit=button("",()=>chooseTopic(el),"editTopic");
+    topicButtonLabel(edit,m);
+    line.append(edit);
     el.querySelector("footer").before(line);
   }
   return el;
@@ -2866,7 +3077,11 @@ function appendTimeline(page,id){
       if(!groups.has(story))groups.set(story,[]);
       groups.get(story).push(m);
     }
-    for(const group of groups.values())posts.append(storyBlock(group));
+    for(const group of groups.values()){
+      const block=storyBlock(group);
+      if(groupTopics())placeTopic(block,group[0]);
+      else posts.append(block);
+    }
     feedCursor=page.next;
     if(feedCursor){
       const more=button("Показать ещё",()=>moreTimeline(id));

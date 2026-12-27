@@ -53,12 +53,14 @@ def compact(db, source):
     db.execute(
         """DELETE FROM posts WHERE source=? AND mid<=
         (SELECT read_until FROM sources WHERE id=?)
-        AND NOT EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)""",
+        AND NOT EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
+        AND NOT EXISTS(SELECT 1 FROM corrections c WHERE c.source=posts.source AND c.mid=posts.mid)""",
         (source, source),
     )
     db.execute(
         """UPDATE posts SET body='' WHERE source=? AND body!='' AND
-        (seen OR EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid))""",
+        (seen OR mid<=(SELECT read_until FROM sources WHERE id=posts.source)
+         OR EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid))""",
         (source,),
     )
 
@@ -114,16 +116,27 @@ def ingest(db, source, mid, published, body, revision, *, kind):
     if kind != "channel":
         raise ValueError("channel originals only")
     db.execute("INSERT OR IGNORE INTO sources(id) VALUES(?)", (source,))
+    corrected = db.execute(
+        "SELECT 1 FROM corrections WHERE source=? AND mid=?", (source, mid)
+    ).fetchone()
     changed = db.execute(
         """INSERT INTO posts(source,mid,published,body,revision)
         VALUES(?,?,?,?,?) ON CONFLICT(source,mid) DO UPDATE SET
         body=excluded.body, revision=excluded.revision
-        WHERE excluded.revision>posts.revision""",
+        WHERE excluded.revision>posts.revision OR
+        (excluded.revision=posts.revision AND posts.body='' AND NOT posts.seen
+         AND EXISTS(SELECT 1 FROM corrections WHERE source=posts.source AND mid=posts.mid)
+         AND NOT EXISTS(SELECT 1 FROM jobs WHERE source=posts.source AND mid=posts.mid))""",
         (source, mid, published, body, revision),
     )
     if changed.rowcount:
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
-        if db.execute("SELECT 1 FROM ratings WHERE source=? AND mid=?", (source, mid)).fetchone():
+        if (
+            corrected
+            or db.execute(
+                "SELECT 1 FROM ratings WHERE source=? AND mid=?", (source, mid)
+            ).fetchone()
+        ):
             _refresh(db)
         _enqueue(db, source, mid)
 
@@ -204,14 +217,18 @@ def exclude(db, source):
     db.execute("DELETE FROM scans WHERE source=?", (source,))
     db.execute(
         """DELETE FROM posts WHERE source=? AND EXISTS(SELECT 1 FROM owner) AND NOT EXISTS(
-         SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)""",
+         SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
+         AND NOT EXISTS(SELECT 1 FROM corrections c WHERE c.source=posts.source AND c.mid=posts.mid)""",
         (source,),
     )
+    db.execute("UPDATE posts SET body='' WHERE source=? AND EXISTS(SELECT 1 FROM owner)", (source,))
 
 
 def resume(db, source):
     db.execute("UPDATE sources SET active=1,excluded=0 WHERE id=? AND excluded=1", (source,))
-    _enqueue(db, source)
+    # Linked channels are rescanned by Reader before cleared bodies re-enter the queue.
+    if not db.execute("SELECT 1 FROM owner").fetchone():
+        _enqueue(db, source)
 
 
 def claim(db, limit=64, verified=None, *, semantic=False, frozen=False):

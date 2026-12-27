@@ -30,14 +30,18 @@
 <div class="threadTitle"><button id="threadBack" aria-label="К списку чатов">←</button><b id="forumName"></b></div>
 <input type="search" id="threadSearch" placeholder="Поиск по темам" aria-label="Поиск по темам">
 <div id="threads" class="choices"></div></section></div></aside>
+<section id="topicRail" aria-label="Темы ленты" hidden>
+  <h2>Темы ленты</h2>
+  <div id="priorityList"></div>
+  <small>Перетащи тему, чтобы изменить порядок в ленте.</small>
+</section>
 <section id="reader"><div id="bar"><button id="back" aria-label="Назад к чатам">‹</button><div><b id="title">Telegram</b><small id="desc"></small></div><button id="topics" hidden>Темы</button><button id="toggle" hidden></button></div>
 <section id="feedBar" hidden aria-label="Управление лентой">
   <div class="feedTop">
     <select id="category" aria-label="Тема">
-      <option value="all">Все темы</option><option value="politics">Политика</option>
-      <option value="economy">Экономика</option><option value="tech">Технологии</option>
-      <option value="other">Остальное</option>
+      <option value="all">Все темы</option>
     </select>
+    <button id="orderTopics" title="Порядок тем" aria-label="Порядок тем">⇅</button>
     <button id="savedPosts" title="Закладки" aria-label="Закладки" aria-pressed="false">☆</button>
     <button id="pilotReport">Статистика</button>
     <button id="reloadFeed" aria-label="Обновить ленту" title="Обновить ленту">↻</button>

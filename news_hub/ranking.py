@@ -9,12 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-CATEGORIES = {
-    "economy": "Экономика и финансы. Центральный банк, инфляция, ключевая ставка, рынки, бюджет и бизнес.",
-    "politics": "Политика и общество. Парламент, правительство, выборы, законы и международные отношения.",
-    "tech": "Технологии и наука. Исследования, нейросети, компьютеры, космос и программирование.",
-    "other": "Повседневная жизнь, культура, спорт, увлечения, развлечения, реклама, личное мнение.",
-}
+from .topics import SEEDS
+
 VERSIONS = {"qwen": "97b0c614", "large": "5cf2132a", "bge": "5617a9f6"}
 
 
@@ -274,24 +270,36 @@ class Ranker:
         self.encoder = encoder
         self.cache = cache
         self.stories = Stories()
-        self.categories = encoder.encode(list(CATEGORIES.values()))
-        self.profile = Profile(examples, cache.vectors(encoder, examples) if examples else [])
+        self.categories = encoder.encode([text for group in SEEDS.values() for text in group])
+        interest = [r for r in examples if r.get("label")]
+        self.profile = Profile(interest, cache.vectors(encoder, interest) if interest else [])
+        self.corrections = {}
+        for i, topic in enumerate(SEEDS):
+            rows = [r for r in examples if r.get("topic") == topic and r["body"].strip()]
+            if rows:
+                self.corrections[i] = cache.vectors(encoder, rows)
         digest = hashlib.sha256()
         for r in sorted(examples, key=lambda r: r["key"]):
-            digest.update((r["key"] + r["label"]).encode())
-        self.model = f"{encoder.version}-{self.profile.mode}-{digest.hexdigest()[:12]}"
+            digest.update(json.dumps([r["key"], r.get("label"), r.get("topic")]).encode())
+        self.model = f"{encoder.version}-{self.profile.mode}-t2-{digest.hexdigest()[:12]}"
+
+    def topics(self, vectors):
+        # Balance category-wide evidence with the two closest examples.
+        sims = (vectors @ self.categories.T).reshape(len(vectors), len(SEEDS), -1)
+        scores = (sims.mean(2) + np.sort(sims, axis=2)[:, :, -2:].mean(2)) / 2
+        for i, examples in self.corrections.items():
+            # Only the closest correction votes, so frequent topics cannot swamp rare ones.
+            nearest = (vectors @ examples.T).max(1)
+            scores[:, i] += 0.65 * np.maximum(nearest - 0.35, 0)
+        return [tuple(SEEDS)[i] for i in scores.argmax(1)]
 
     def predict(self, items):
         v = self.cache.vectors(self.encoder, items)
         scores = self.profile.score(items, v)
-        sims = v @ self.categories.T
+        topics = self.topics(v)
         for i, r in enumerate(items):
             neutral = not r["body"].strip()
-            category = (
-                "other"
-                if neutral or sims[i].max() < 0.4
-                else list(CATEGORIES)[int(sims[i].argmax())]
-            )
+            category = "other" if neutral else topics[i]
             yield {
                 "lease": r["lease"],
                 "score": 0.5 if neutral else float(scores[i]),
