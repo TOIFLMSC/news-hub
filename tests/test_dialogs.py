@@ -193,6 +193,73 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         r.message = AsyncMock(side_effect=TelegramError(404))
         self.assertEqual((await timeline())["queued"], 0)
 
+    async def test_late_verified_channel_requeues_only_skipped_batch(self):
+        from news_hub.recommendations import Pulse, Report, Run, Version
+
+        tg = self.r.tg
+        app = create_app(self.path, "test", tg)
+        reader = tg.reader_state
+        reader.active.add(101)
+        reader.remember(chat(101))
+        reader.chats[101]["channel"] = True
+        endpoints = {route.name: route.endpoint for route in app.routes}
+        with store.transaction(self.path) as db:
+            store.read_to(db, "101", 0)
+            db.execute("UPDATE sources SET active=1")
+            store.ingest(db, "101", 1, 1, "original", 1, kind="channel")
+            db.execute("UPDATE jobs SET score=0.7,model='old',pending=0")
+        started = await endpoints["begin"](Version(version=1))
+        endpoints["publish"](
+            Report(version=1, run=started["run"], model="new", samples=1, elapsed=1, peak=1)
+        )
+        idle = await endpoints["pulse"](Pulse())
+        self.assertEqual((idle["queued"], idle["requested"]), (1, 0))
+        reader.checked.add(101)
+        self.assertEqual((await endpoints["pulse"](Pulse()))["requested"], 1)
+        retry = await endpoints["begin"](Version(version=1))
+        endpoints["abort"](Run(version=1, run=retry["run"]))
+        self.assertEqual((await endpoints["pulse"](Pulse()))["requested"], 1)
+        final = await endpoints["begin"](Version(version=1))
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT score FROM jobs").fetchone()[0], 0.7)
+            store.mark(db, "101", 1)
+            store.ingest(db, "101", 2, 2, "later", 2, kind="channel")
+        endpoints["publish"](
+            Report(version=1, run=final["run"], model="new", samples=1, elapsed=1, peak=1)
+        )
+        self.assertEqual((await endpoints["pulse"](Pulse()))["requested"], 0)
+
+    async def test_live_topic_rejects_edit_after_seen(self):
+        from news_hub.recommendations import Change
+
+        tg = self.r.tg
+        app = create_app(self.path, "test", tg)
+        reader = tg.reader_state
+        reader.active.add(101)
+        reader.checked.add(101)
+        reader.remember(chat(101))
+        reader.chats[101]["channel"] = True
+        with store.transaction(self.path) as db:
+            store.read_to(db, "101", 0)
+            db.execute("UPDATE sources SET active=1")
+            store.ingest(db, "101", 7, 7, "original", 7, kind="channel")
+            store.mark(db, "101", 7)
+        topic = next(route.endpoint for route in app.routes if route.path == "/api/pilot/topic")
+        change = Change(items=[{"source": "101", "mid": 7, "revision": 7, "category": "ai"}])
+        m = dict(msg(7), is_channel_post=True, can_be_saved=True)
+        reader.message = AsyncMock(return_value=m)
+        await topic(change)
+        snap = await reader.examples(set(), semantic=True, topics=True)
+        self.assertEqual(list(snap["texts"].values()), ["demo 7"])
+        m["edit_date"] = 12
+        reader.update(
+            {"@type": "updateMessageContent", "chat_id": 101, "message_id": 7, "new_content": {}}
+        )
+        with self.assertRaises(HTTPException) as exc:
+            await topic(change)
+        self.assertEqual(exc.exception.status_code, 409)
+        self.assertFalse((await reader.examples(set(), semantic=True, topics=True))["meta"])
+
     async def test_feed_resolves_in_parallel_and_rechecks_seen(self):
         tg = self.r.tg
         app = create_app(self.path, "test", tg)

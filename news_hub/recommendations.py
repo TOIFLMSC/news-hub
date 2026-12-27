@@ -218,7 +218,7 @@ def register(app, path, tg):
         return {"ok": True}
 
     @app.post("/worker/v2/pulse")
-    def pulse(item: Pulse):
+    async def pulse(item: Pulse):
         with store.transaction(path) as db:
             now = int(time.time())
             db.execute(
@@ -226,11 +226,18 @@ def register(app, path, tg):
                 ('ready','failed','deferred') THEN state ELSE ? END""",
                 (now, item.state, item.state),
             )
-            return dict(
+            status = dict(
                 pilot.config(db),
                 **store.status(db),
                 ratings=db.execute("SELECT count(*) FROM ratings").fetchone()[0],
             )
+            if tg and item.state == "idle" and not status["requested"]:
+                # After a restart, wait for the skipped sources to finish syncing.
+                # Do not schedule a fresh GPU pass for every newly arrived post.
+                skipped = {r[0] for r in db.execute("SELECT DISTINCT source FROM deferred_jobs")}
+                if skipped and skipped.issubset(json.loads(checked())):
+                    status["requested"] = 1
+            return status
 
     @app.post("/worker/v2/examples")
     async def examples(item: Snapshot):
@@ -272,10 +279,15 @@ def register(app, path, tg):
                 WHERE ? IS NULL OR source IN (SELECT value FROM json_each(?))""",
                 (valid, valid),
             )
-            # Rebuild event anchors in chronological order, reusing local vectors.
-            db.execute(
-                "UPDATE jobs SET pending=1,lease=NULL,expires=NULL WHERE (source,mid) IN (SELECT * FROM workset)"
-            )
+            # Keep old scores visible. Jobs outside the verified snapshot must not
+            # silently keep an old model forever if no new messages arrive.
+            if db.execute("DELETE FROM deferred_jobs").rowcount:
+                # A failed retry must survive aborts and profile invalidation.
+                # Only successful publication acknowledges this request.
+                db.execute("UPDATE pilot SET requested=1")
+            db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
+                          EXCEPT SELECT source,mid FROM workset""")
+            db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
             return {"keys": pilot.manifest(db), "run": run, "topics": True}
 
     @app.post("/worker/v2/abort")
