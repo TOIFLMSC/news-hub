@@ -2,7 +2,7 @@
 const {chromium}=require("playwright"),assert=require("node:assert/strict");
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function test(browser,width){
- const p=await browser.newPage({viewport:{width,height:800}});
+ const p=await browser.newPage({viewport:{width,height:800},hasTouch:width<=760});
  p.setDefaultTimeout(4000);
  const calls=[],errors=[],times=[];
  let read=false,revision=1;
@@ -43,6 +43,10 @@ async function test(browser,width){
      await sleep(120);json={messages:Array.from({length:12},(_,i)=>item(a+(dir==="before"?-12:1)+i))};
    }
    if(s==="/api/read-all/11"){read=true;revision++;json={ok:true,boundary:"58"}}
+   if(s==="/api/read-all/10"||s==="/api/read-all/12"){
+     assert.equal(q.get("scope"),s.endsWith("/10")?"forum":"chat");
+     json={ok:true,boundary:"0"};
+   }
    return send({json});
  });
  await p.goto("http://127.0.0.1:18902/#ticket=test");
@@ -58,6 +62,33 @@ async function test(browser,width){
  }
  await channel.hover();await sleep(650);
  assert(!calls.some(s=>/^\/api\/(visible|decision|read-all|open\/11|preview\/12)/.test(s)));
+ await forum.click({button:"right"});
+ const action=p.getByRole("menuitem",{name:"Прочитать все темы"});
+ await action.waitFor();
+ if(process.env.MENU_SHOTS)await p.screenshot({path:".local/read-menu-"+width+".png"});
+ assert(!calls.some(s=>s.startsWith("/api/read-all")));
+ await p.keyboard.press("Escape");
+ if(width<=760){
+   const touch=await p.context().newCDPSession(p);
+   const rect=await forum.boundingBox();
+   await touch.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:rect.x+35,y:rect.y+25}]});
+   await action.waitFor();
+   await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+   await sleep(100);
+   assert(await action.isVisible());
+   assert(!calls.some(s=>s.startsWith("/api/read-all")));
+   await p.keyboard.press("Escape");
+ }
+ await forum.focus();await p.keyboard.press("Shift+F10");
+ await action.click();
+ await p.locator('[data-cid="12"]').click({button:"right"});
+ await p.getByRole("menuitem",{name:"Прочитать всё"}).click();
+ await channel.click({button:"right"});
+ await p.getByRole("menuitem",{name:"Прочитать всё"}).waitFor();
+ await p.keyboard.press("Escape");
+ assert.equal(calls.filter(s=>s==="/api/read-all/10").length,1);
+ assert.equal(calls.filter(s=>s==="/api/read-all/12").length,1);
+ assert(!calls.some(s=>/^\/api\/open\/(10|12)$/.test(s)));
  const posts=await instant('[data-cid="11"]','#posts [data-mid="51"]');
  await p.waitForSelector('#posts [data-mid="51"]');
  await p.waitForRequest(req=>req.url().includes("/api/rich/11/51"));

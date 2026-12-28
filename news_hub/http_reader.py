@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from pathlib import Path
+from typing import Literal
 
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -191,8 +192,8 @@ def register(app, tg, access):
         return response
 
     @app.post("/api/read-all/{cid}")
-    async def read_all(cid: int):
-        boundary = await reader().read_all(cid)
+    async def read_all(cid: int, scope: Literal["channel", "chat", "forum"] = "channel"):
+        boundary = await reader().read_all(cid, scope)
         return {"ok": True, "boundary": str(boundary)}
 
     @app.get("/api/preview/{cid}")

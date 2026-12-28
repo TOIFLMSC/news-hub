@@ -62,6 +62,58 @@ class ForumReadsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.folder_counts()["main"], 1)
 
+    async def test_explicit_forum_read_collects_every_page_before_writing(self):
+        r = self.r
+        chat = {"id": 101, "title": "Test", "view_as_topics": True,
+                "type": {"@type": "chatTypeSupergroup", "supergroup_id": 11},
+                "unread_count": 0, "is_marked_as_unread": True}
+        def last(tid, mid):
+            return {"chat_id": 101, "id": mid, "topic_id": {"forum_topic_id": tid}}
+
+        first = dict(topic(1, 3), last_message=last(1, 7))
+        second = dict(topic(3, 2, 90), last_message=None)
+        pages = [page(first, topic(2), cursor=2), page(first, second)]
+        r.call.side_effect = [chat, *pages, {"messages": [last(3, 11)]}, {}, {}, {}]
+        with patch("news_hub.forum_reads.PAGE_DELAY", 0):
+            await r.read_all(101, "forum")
+        calls = r.call.await_args_list
+        self.assertEqual([c.args[0] for c in calls], [
+            "getChat", "getForumTopics", "getForumTopics", "getForumTopicHistory",
+            "viewMessages", "viewMessages", "toggleChatIsMarkedAsUnread",
+        ])
+        self.assertEqual(calls[2].kwargs["offset_forum_topic_id"], 2)
+        for action, mid in zip(calls[4:6], (7, 11), strict=True):
+            self.assertEqual(action.kwargs, {
+                "chat_id": 101, "message_ids": [mid], "force_read": True,
+                "source": {"@type": "messageSourceForumTopicHistory"},
+            })
+        self.assertIsNone(r.opened)
+        self.assertIn(101, r.forums.due)
+
+        for extra in ([page(first, cursor=2), page(first, cursor=2)],
+                      [page(first, second), {"messages": [last(9, 11)]}],
+                      [page(first, topic(3, -1))]):
+            r.call.reset_mock()
+            r.call.side_effect = [chat, *extra]
+            with patch("news_hub.forum_reads.PAGE_DELAY", 0), self.assertRaises(TelegramError):
+                await r.read_all(101, "forum")
+            self.assertFalse(any(c.args[0] == "viewMessages" for c in r.call.await_args_list))
+
+        async def moving(method, **kwargs):
+            if method == "getChat":
+                return chat
+            if method != "getForumTopics":
+                self.fail("No writes before the topic snapshot is complete")
+            if not kwargs["offset_forum_topic_id"]:
+                return page(first, cursor=2)
+            r.update({"@type": "updateNewMessage", "message": last(4, 18)})
+            return page()
+
+        r.call.side_effect = moving
+        with patch("news_hub.forum_reads.PAGE_DELAY", 0), self.assertRaises(TelegramError):
+            await r.read_all(101, "forum")
+        self.assertFalse(r.forums.collecting)
+
     async def test_directory_reuses_topic_preview_and_emits_changes(self):
         r = self.r
         d = r.directory("main")

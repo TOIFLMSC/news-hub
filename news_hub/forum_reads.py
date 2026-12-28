@@ -1,12 +1,23 @@
-"""Display-only forum counters. TDLib chat read boundaries are independent of topics."""
+"""Forum counters and explicit topic reads. Scanning alone never marks anything read."""
 
 import asyncio
 import time
 
+from .dialogs import forum_id
 from .telegram import TelegramError
 
 PAGE_DELAY = 0.35
 GROUP_SCOPE = "notificationSettingsScopeGroupChats"
+
+
+def published(m, cid):
+    return (
+        m
+        and m.get("chat_id") == cid
+        and m.get("id", 0) > 0
+        and not m.get("sending_state")
+        and not m.get("scheduling_state")
+    )
 
 
 def mute_until(settings):
@@ -29,6 +40,7 @@ class ForumReads:
         self.watched = {}
         self.running = None
         self.scanned = {}
+        self.collecting = {}
         self.generation = 0
         self.wake = asyncio.Event()
 
@@ -96,6 +108,8 @@ class ForumReads:
         )
         if kind == "updateChatNotificationSettings" and self.r.chats.get(cid, {}).get("supergroup"):
             self.mutes[cid] = mute_until(e["notification_settings"])
+        if kind == "updateNewMessage" and cid in self.collecting:
+            self.collecting[cid].add(forum_id(e["message"]))
         if cid not in self.watched:
             return
         if kind in ("updateForumTopic", "updateForumTopicInfo"):
@@ -125,6 +139,64 @@ class ForumReads:
                     "updateChatViewAsTopics",
                     "updateDeleteMessages",
                 ),
+            )
+
+    async def read_all(self, cid):
+        if cid in self.collecting:
+            raise TelegramError(409)
+        self.collecting[cid] = set()
+        try:
+            await self._read_snapshot(cid)
+        finally:
+            del self.collecting[cid]
+            # Reconcile partial success and incoming traffic using the normal scan queue.
+            self.watch(cid, opened=True)
+            self.changed(cid, urgent=True)
+
+    async def _read_snapshot(self, cid):
+        # Take a complete snapshot before the first read. Never mix topics in viewMessages.
+        offsets = (0, 0, 0)
+        visited = set()
+        found = set()
+        targets = {}
+        while True:
+            if offsets in visited or len(visited) >= 100:
+                raise TelegramError(409)
+            visited.add(offsets)
+            topics, cursor = await self.r.dialogs.topic_page(cid, "", offsets)
+            for t in topics:
+                info = t["info"]
+                tid = info["forum_topic_id"]
+                if info["chat_id"] != cid or tid <= 0 or t["unread_count"] < 0:
+                    raise TelegramError(409)
+                found.add(tid)
+                if not t["unread_count"]:
+                    continue
+                last = t.get("last_message")
+                if not published(last, cid) or forum_id(last) != tid:
+                    data = await self.r.call(
+                        "getForumTopicHistory", chat_id=cid, forum_topic_id=tid,
+                        from_message_id=0, offset=0, limit=20,
+                    )
+                    last = next(
+                        (m for m in data["messages"] if published(m, cid) and forum_id(m) == tid),
+                        None,
+                    )
+                if not last or last["id"] <= t.get("last_read_inbox_message_id", 0):
+                    raise TelegramError(409)
+                targets.setdefault(tid, last["id"])
+            if not topics or not any(cursor):
+                break
+            offsets = cursor
+            await asyncio.sleep(PAGE_DELAY)
+
+        # A newly active topic can jump above the cursor before its page arrives.
+        if self.collecting[cid] - found:
+            raise TelegramError(409)
+        for mid in targets.values():
+            await self.r.call(
+                "viewMessages", chat_id=cid, message_ids=[mid],
+                source={"@type": "messageSourceForumTopicHistory"}, force_read=True,
             )
 
     async def scan(self, cid):

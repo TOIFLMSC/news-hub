@@ -81,6 +81,26 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delta["counts"]["2"], 0)
         self.assertEqual(delta["changed"]["101"], 0)
 
+    async def test_unread_membership_is_independent_of_position(self):
+        r = self.r
+        main = {"@type": "chatListMain"}
+        archive = {"@type": "chatListArchive"}
+        r.remember(dict(chat(101), unread_count=1, positions=[{"list": main, "order": 4}],
+                        chat_lists=[archive]))
+        self.assertEqual(r.folder_counts()["main"], 0)
+        self.assertEqual(r.folder_counts()["archive"], 1)
+        rev = r.read_revision
+        r.update({"@type": "updateChatRemovedFromList", "chat_id": 101, "chat_list": archive})
+        r.update({"@type": "updateChatAddedToList", "chat_id": 101, "chat_list": main})
+        self.assertGreater(r.read_revision, rev)
+        self.assertEqual(r.folder_counts()["main"], 1)
+        self.assertEqual(r.folder_counts()["archive"], 0)
+        r.update({"@type": "updateChatPosition", "chat_id": 101,
+                  "position": {"list": main, "order": 0}})
+        self.assertEqual(r.folder_counts()["main"], 1)
+        r.update({"@type": "updateChatRemovedFromList", "chat_id": 101, "chat_list": main})
+        self.assertEqual(r.folder_counts()["main"], 0)
+
     async def test_lazy_original_and_deleted_target(self):
         app = FastAPI()
         register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())

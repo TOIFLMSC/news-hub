@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 
 from . import albums, interactions, pilot, rich, store
 from .dialogs import Dialogs, forum_id, topic_summary
-from .forum_reads import ForumReads
+from .forum_reads import ForumReads, published
 from .telegram import TelegramError
 
 FIRST_FILL_SECONDS = 0.65
@@ -272,6 +272,7 @@ class Reader:
         self.read_event = asyncio.Event()
         self.warming = False
         self.chats = {}
+        self.memberships = {}
         self.active = set()
         self.excluded = set()
         self.checked = set()
@@ -332,8 +333,12 @@ class Reader:
             if not (self.forums.badge(cid) or c.get("marked")):
                 continue
             counts["active"] += int(cid in self.active)
-            for key, order in c["positions"].items():
-                if order and key in counts:
+            # A temporary position (e.g. promoted chat) need not be a membership.
+            keys = self.memberships.get(cid)
+            if keys is None:
+                keys = {key for key, order in c["positions"].items() if order}
+            for key in keys:
+                if key in counts:
                     counts[key] += 1
         return counts
 
@@ -350,6 +355,11 @@ class Reader:
             "readRevision": self.read_revision,
             "feedRevision": self.feed_revision(),
             "counts": self.folder_counts(),
+            "marked": {
+                str(cid): self.chats[cid]["marked"]
+                for cid, rev in self.read_changes.items()
+                if rev > after and cid in self.chats
+            },
             "topicPages": {
                 str(cid): page
                 for cid, page in self.forums.heads.items()
@@ -407,6 +417,9 @@ class Reader:
             return
         meta = self.dialogs.metadata(c)
         previous = self.chats.get(cid)
+        old_lists = self.memberships.get(cid)
+        if "chat_lists" in c:
+            self.memberships[cid] = {folder_key(cl) for cl in c["chat_lists"]}
         self.chats[cid] = {
             **meta,
             "id": str(cid),
@@ -426,6 +439,7 @@ class Reader:
         }
         if (
             not previous
+            or old_lists != self.memberships.get(cid)
             or previous.get("unread") != c["unread_count"]
             or previous.get("date") != self.chats[cid]["date"]
             or previous.get("preview") != self.chats[cid]["preview"]
@@ -450,6 +464,16 @@ class Reader:
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if typ in ("updateChatAddedToList", "updateChatRemovedFromList"):
+                keys = self.memberships.setdefault(
+                    cid, {k for k, order in c["positions"].items() if order}
+                )
+                key = folder_key(e["chat_list"])
+                if typ == "updateChatAddedToList":
+                    keys.add(key)
+                else:
+                    keys.discard(key)
+                self.read_changed(cid)
             if c.get("channel") and (
                 typ
                 in (
@@ -637,6 +661,7 @@ class Reader:
             if c.get("forum"):
                 row.update(
                     self.forums.last_message(cid),
+                    chatUnread=c["unread"],
                     unread=self.forums.badge(cid),
                     topicUnread=self.forums.counts.get(cid),
                     topicPage=self.forums.heads.get(cid),
@@ -677,25 +702,22 @@ class Reader:
             )
         return dict(msg, content=dict(msg["content"], message=full))
 
-    async def read_all(self, cid):
+    async def read_all(self, cid, scope="channel"):
         current = await self.chat(cid)
-        if current["id"] != cid or not channel(current):
+        if current["id"] != cid or current["type"]["@type"] not in (
+            "chatTypeSupergroup", "chatTypeBasicGroup", "chatTypePrivate"
+        ):
+            raise TelegramError(403)
+        expected = "channel" if channel(current) else "forum" if self.chats[cid]["forum"] else "chat"
+        if scope != expected:
             raise TelegramError(403)
         boundary = current.get("last_read_inbox_message_id") or 0
-        if current["unread_count"]:
-
-            def published(m):
-                return (
-                    m
-                    and m.get("chat_id") == cid
-                    and m.get("id", 0) > 0
-                    and not m.get("sending_state")
-                    and not m.get("scheduling_state")
-                )
-
+        if scope == "forum":
+            await self.forums.read_all(cid)
+        elif current["unread_count"]:
             last = current.get("last_message")
-            if not published(last):
-                last = next((m for m in await self.page(cid, limit=20) if published(m)), None)
+            if not published(last, cid):
+                last = next((m for m in await self.page(cid, limit=20) if published(m, cid)), None)
             if not last:
                 raise TelegramError(409)
             await self.call(

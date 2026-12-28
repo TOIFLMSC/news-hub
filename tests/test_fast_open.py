@@ -70,6 +70,17 @@ class FastOpen(unittest.IsolatedAsyncioTestCase):
             "toggleChatIsMarkedAsUnread", chat_id=101, is_marked_as_unread=False
         )
 
+    async def test_chat_read_requires_explicit_scope(self):
+        for kind in ("chatTypePrivate", "chatTypeBasicGroup", "chatTypeSupergroup"):
+            self.c["type"] = {"@type": kind}
+            self.r.call.side_effect = [self.c, {}]
+            self.assertEqual(await self.r.read_all(101, "chat"), 27)
+            self.r.call.assert_awaited_with(
+                "viewMessages", chat_id=101, message_ids=[27],
+                source={"@type": "messageSourceChatHistory"}, force_read=True,
+            )
+        self.assertEqual(self.r.opened, 55)
+
     async def test_channel_preview_no_open_no_views_and_reuse(self):
         r = self.r
         r.page = AsyncMock(return_value=[post(i) for i in range(27, 15, -1)])

@@ -113,14 +113,14 @@ let folder="main",directory,chat=null,news=false,epoch=0,loading=false,end=false
 let redraw=0,settle=0,viewTimer=0,lastSeen=new Set(),marked=new Set();
 function setUnread(b,c){
   let counter=b.querySelector("em");
-  if(!counter&&c.unread){counter=create("em");b.append(counter)}
+  if(!counter&&(c.unread||c.marked)){counter=create("em");b.append(counter)}
   if(counter){
-    if(c.unread)setText(counter,String(c.unread));
+    if(c.unread||c.marked)setText(counter,c.unread?String(c.unread):"•");
     else counter.remove();
   }
   const when=b.querySelector("time")?.title;
   const unit=c.forum?"тем":"сообщений";
-  b.setAttribute("aria-label",chatName(c)+(when?", "+when:"")+(c.unread?", непрочитанных "+unit+" "+c.unread:""));
+  b.setAttribute("aria-label",chatName(c)+(when?", "+when:"")+(c.unread?", непрочитанных "+unit+" "+c.unread:c.marked?", отмечено непрочитанным":""));
 }
 function folderButton(key,name){
   const b=button("",()=>{
@@ -163,6 +163,7 @@ async function watchUnread(){
       openings.delete(c.id);
       if(delta.topicPages?.[c.id])c.topicPage=delta.topicPages[c.id];
       c.unread=delta.changed[c.id];
+      if(delta.marked)c.marked=delta.marked[c.id];
       if(delta.latest?.[c.id])Object.assign(c,delta.latest[c.id]);
       if(delta.topics?.[c.id]){
         c.topicUnread=delta.topics[c.id];
@@ -232,19 +233,24 @@ function warmNearby(){
     for(const c of candidates.slice(0,2))warmRow(c);
   },260);
 }
-async function readChannel(c){
-  if(!c.channel||c.forum||readingAll.has(c.id))return;
+async function readDialog(c){
+  if(readingAll.has(c.id))return;
   readingAll.add(c.id);openings.delete(c.id);
   const id=epoch;
   try{
-    const result=await writeFeed("/api/read-all/"+c.id,{});
-    if(id===epoch&&chat?.id===c.id){
+    const scope=c.forum?"?scope=forum":c.channel?"":"?scope=chat";
+    const result=await writeFeed("/api/read-all/"+c.id+scope,{});
+    if(id===epoch&&chat?.id===c.id&&!c.forum){
       readThrough=Math.max(readThrough,Number(result.boundary||0));
-      gap=false;ui("readHere")?.remove();ui("desc").textContent="Канал · оценки видны только тебе";
+      if(gap)ui("desc").textContent=c.channel?"Канал · оценки видны только тебе":c.group?"Группа":"Чат";
+      gap=false;ui("readHere")?.remove();
     }
+  }catch{
+    toast(c.forum?"Не удалось прочитать все темы. Повтори попытку.":"Не удалось отметить чат прочитанным. Повтори попытку.");
+  }finally{
+    readingAll.delete(c.id);
     if(!news)refresh().catch(error);
-  }catch{toast("Не удалось отметить канал прочитанным. Повтори попытку.")}
-  finally{readingAll.delete(c.id)}
+  }
 }
 let tapRow=null;
 function cancelRowTap(){
@@ -257,7 +263,7 @@ function activateRow(b,e){
   if(c.channel&&e.detail>0&&mobileFolders.matches){
     // The list disappears on narrow screens. Keep the target under the second tap.
     if(again){
-      if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readChannel(c);
+      if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(c);
       return;
     }
     warmRow(c);
@@ -273,9 +279,22 @@ function activateRow(b,e){
 function chatRow(b,c){
   if(!b){
     b=create("button");b.type="button";
-    b.onclick=e=>activateRow(b,e);
+    b.onclick=e=>{if(!contextBox.open)activateRow(b,e)};
+    b.setAttribute("aria-haspopup","menu");
+    b.setAttribute("aria-keyshortcuts","Shift+F10");
+    b.oncontextmenu=e=>{
+      if(e.shiftKey)return;
+      e.preventDefault();
+      if(hold?.el===b){showHeldMessage();return}
+      if(e.pointerType!=="touch")openChatMenu(b,e.clientX||e.clientY?e:null);
+    };
+    b.onkeydown=e=>{
+      if(e.key==="ContextMenu"||(e.key==="F10"&&e.shiftKey)){
+        e.preventDefault();openChatMenu(b);
+      }
+    };
     b.ondblclick=e=>{
-      if(!mobileFolders.matches&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readChannel(b.chat);
+      if(b.chat.channel&&!mobileFolders.matches&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(b.chat);
     };
     b.onpointerenter=()=>{clearTimeout(hoverTimer);hoverTimer=setTimeout(()=>warmRow(b.chat),75)};
     b.onpointerleave=()=>clearTimeout(hoverTimer);
@@ -340,7 +359,7 @@ async function refresh(){
     const newer=new Map(directory.chats.filter(c=>c.deltaRevision>d.readRevision).map(c=>[c.id,c]));
     for(const c of d.chats){
       const live=newer.get(c.id);
-      if(live)Object.assign(c,{unread:live.unread,topicUnread:live.topicUnread,
+      if(live)Object.assign(c,{unread:live.unread,marked:live.marked,topicUnread:live.topicUnread,
         topicPage:live.topicPage,date:live.date,preview:live.preview,deltaRevision:live.deltaRevision});
     }
   }
@@ -1550,7 +1569,7 @@ ui("forwardSelection").onclick=()=>{
   if(chosen?.length&&!ui("forwardSelection").disabled)forwardFrom(chosen[0],false,false,chosen);
 };
 document.addEventListener("keydown",e=>{
-  if(selection&&e.key==="Escape"&&!picker.open&&!viewer.open)endSelection();
+  if(selection&&e.key==="Escape"&&!picker.open&&!viewer.open&&!contextBox.open)endSelection();
 });
 // Directory hints only. Preview and confirmation still validate the actual destination.
 let recipients=[],recipientRequest=null,recipientExpiry=0,directoryVersion=0,recipientVersion=0;
@@ -2399,6 +2418,7 @@ ui("appearance").onclick=()=>{
 const contextBox=ui("context"),menu=ui("menu");
 let contextRun=0;
 const menuIcons={
+  read:"M2 12l5 5L17 6 M10 14l3 3L23 6",
   reply:"M19 19Q19 9 10 9V4L2 12l8 8v-5q6 0 9 4Z",
   copy:"M9 9h12v12H9z M15 6V3H3v12h3",
   link:"M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2",
@@ -2481,17 +2501,18 @@ function consumeRelease(e){
 function showHeldMessage(){
   if(!hold||hold.opened)return;
   const {el,x,y}=hold;
-  if(!el.isConnected||selection||!canRead())return cancelHold();
+  if(!el.isConnected||selection||(!el.chat&&!canRead()))return cancelHold();
   hold.opened=true;
   document.addEventListener("touchend",consumeRelease,{capture:true,passive:false,once:true});
+  if(el.chat)return openChatMenu(el,{clientX:x,clientY:y});
   openMenu(el,el.message,el,{clientX:x,clientY:y});
 }
 document.addEventListener("pointerdown",e=>{
   document.removeEventListener("touchend",consumeRelease,true);
   cancelHold();
-  if(e.pointerType!=="touch"||!e.isPrimary||selection||!canRead())return;
-  const el=e.target.closest("#posts .bubble[aria-haspopup]");
-  if(!el||e.target.closest("a,button,input,textarea"))return;
+  if(e.pointerType!=="touch"||!e.isPrimary||selection)return;
+  const el=e.target.closest("#chats button[data-cid],#posts .bubble[aria-haspopup]");
+  if(!el||(!el.chat&&(!canRead()||e.target.closest("a,button,input,textarea"))))return;
   hold={el,x:e.clientX,y:e.clientY,id:e.pointerId,timer:setTimeout(showHeldMessage,450)};
 },true);
 document.addEventListener("pointermove",e=>{
@@ -2501,6 +2522,7 @@ for(const type of ["pointerup","pointercancel"]){
   document.addEventListener(type,e=>{if(hold?.id===e.pointerId)cancelHold()},true);
 }
 sc.addEventListener("scroll",cancelHold,{passive:true});
+chatList.addEventListener("scroll",cancelHold,{passive:true});
 window.addEventListener("blur",cancelHold);
 document.addEventListener("visibilitychange",cancelHold);
 function messageControls(el,by,m,bubble){
@@ -2610,17 +2632,39 @@ function confirmMenu(el,m,rights,remove){
   }
   pickerBody.append(button("Отмена",()=>picker.close(),"cancelOption"));
 }
+function showContext(trigger,event,label){
+  const point=trigger.getBoundingClientRect();
+  const x=event?.clientX??point.left,y=event?.clientY??point.bottom;
+  for(const node of [contextBox,menu])node.setAttribute("aria-label",label);
+  if(event)trigger.focus({preventScroll:true});
+  contextBox.showModal();
+  const rect=contextBox.getBoundingClientRect();
+  contextBox.style.left=Math.max(8,Math.min(x,innerWidth-rect.width-8))+"px";
+  contextBox.style.top=Math.max(8,Math.min(y,innerHeight-rect.height-8))+"px";
+  pauseVideos();
+}
+function openChatMenu(b,event){
+  cancelRowTap();
+  if(news||!b.isConnected||contextBox.open||picker.open||viewer.open)return;
+  const c=b.chat,run=++contextRun;
+  const actions=create("div",null,"menuItems");
+  const item=button("",()=>{
+    const live=contextBox.open&&run===contextRun&&b.isConnected&&b.chat.id===c.id&&!news;
+    closeMenu();
+    if(live)return readDialog(c);
+  },"menuItem read");
+  item.setAttribute("role","menuitem");
+  item.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+menuIcons.read+'"/></svg>';
+  item.append(c.forum?"Прочитать все темы":"Прочитать всё");
+  item.disabled=readingAll.has(c.id);
+  actions.append(item);
+  menu.replaceChildren(create("div",chatName(c),"menuSource"),actions);
+  showContext(b,event,"Действия с чатом");
+}
 function openMenu(el,m,trigger,event){
   if(!el.isConnected||news||chat?.id!==m.source||picker.open||contextBox.open)return;
   const run=++contextRun,tid=topic?.id||0;
   const live=()=>contextBox.open&&run===contextRun&&el.isConnected&&chat?.id===m.source&&(topic?.id||0)===tid;
-  const point=trigger.getBoundingClientRect();
-  const x=event?.clientX??point.left,y=event?.clientY??point.bottom;
-  function place(){
-    const rect=contextBox.getBoundingClientRect();
-    contextBox.style.left=Math.max(8,Math.min(x,innerWidth-rect.width-8))+"px";
-    contextBox.style.top=Math.max(8,Math.min(y,innerHeight-rect.height-8))+"px";
-  }
   const reactions=create("div",null,"quickReactions"),actions=create("div",null,"menuItems");
   menu.replaceChildren(reactions,actions);
   function row(key,label,fn){
@@ -2666,10 +2710,9 @@ function openMenu(el,m,trigger,event){
   }else if(!keys.length&&!actions.children.length){
     actions.append(create("small","Действия недоступны","menuNote"));
   }
-  if(event)trigger.focus({preventScroll:true});
   posts.querySelector(".menuTarget")?.classList.remove("menuTarget");
   if(el.classList.contains("bubble"))el.classList.add("menuTarget");
-  contextBox.showModal();place();pauseVideos();
+  showContext(trigger,event,"Действия с сообщением");
   if(el.sender&&innerWidth<=760&&el.getBoundingClientRect().bottom>contextBox.getBoundingClientRect().top){
     const text=el.querySelector(".spoiler")?"":m.body?.slice(0,80);
     const hint=[m.out?"Вы":el.sender.name,el.querySelector("time").textContent,text].filter(Boolean);
