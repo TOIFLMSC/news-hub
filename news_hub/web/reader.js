@@ -23,11 +23,12 @@ function error(e){
   if(e.status===401){sessionStorage.removeItem("session");location.reload();return}
   toast(e.status===507?"Мало места. Сбор временно остановлен.":"Не удалось загрузить данные. Повтори попытку.");
 }
-let session=sessionStorage.getItem("session");
+let session=portal.enabled?null:sessionStorage.getItem("session"),canEnroll=false;
 async function api(path,body,image=false){
   const headers={};
   if(session)headers.Authorization="Bearer "+session;
   const options={headers,cache:"no-store"};
+  if(portal.enabled)portal.authorize(options);
   if(body!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body)}
   const resp=await fetch(path,options);
   if(!resp.ok){
@@ -54,6 +55,7 @@ async function poll(){
   try{
     const version=sourceVersion;
     const a=await api("/api/auth");
+    canEnroll=!!a.protection;
     if(a.state==="ready"){
       if(version===sourceVersion&&!pendingWrites.size&&updateSources(a.sources)&&news){
         switchView(true,true).catch(error);
@@ -99,6 +101,7 @@ ui("password").onsubmit=async e=>{
   finally{submit.disabled=false}
 };
 async function boot(){
+  if(portal.enabled)return portal.begin(poll);
   const grant=new URLSearchParams(location.hash.slice(1)).get("ticket");
   history.replaceState(null,"","/");
   if(grant){
@@ -817,7 +820,7 @@ function forwardLabel(el,origin){
   line.append(label);box.append(line);el.append(box);
 }
 function attachmentUrl(item){
-  return "/media/"+item.source+"/"+item.mid+(item.block==null?"":"?block="+item.block+"&topic="+(topic?.id||0));
+  return portal.media("/media/"+item.source+"/"+item.mid+(item.block==null?"":"?block="+item.block),topic?.id||0);
 }
 function richTable(block){
   const scroll=create("div",null,"richTable"),table=create("table");
@@ -952,7 +955,7 @@ function linkPreview(host,m){
     else anchor.append(player);
   }
   player.onerror=()=>{if(player.hasAttribute("src"))player.remove()};
-  player.dataset.url="/media/"+m.source+"/"+m.mid+"?preview=true&v="+card.media.key;
+  player.dataset.url=portal.media("/media/"+m.source+"/"+m.mid+"?preview=true&v="+card.media.key,topic?.id);
 }
 function fillQuote(node,q){
   node.replaceChildren(create("b",q.author||"Ответ на сообщение"),
@@ -1195,7 +1198,7 @@ function record(){
       .catch(()=>{if(epoch===id)for(const item of chunk)lastSeen.delete(item.key)});
   }
 }
-let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0;
+let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0,feedPrefetch;
 function nearEdge(){
   scrollFrame=0;
   if(!canRead())return;
@@ -1203,7 +1206,11 @@ function nearEdge(){
   if(loading)return;
   const h=sc.clientHeight,top=sc.scrollTop,bottom=sc.scrollHeight-h-top;
   if(news){
-    if(bottom<Math.max(h,450)&&feedCursor)moreTimeline(epoch).catch(error);
+    clearTimeout(feedPrefetch);
+    const id=epoch;
+    // Let a click on the paging control win over scrolling it into view.
+    if(bottom<Math.max(h,450)&&feedCursor&&!ui("moreFeed")?.dataset.retry)
+      feedPrefetch=setTimeout(()=>{if(canRead())moreTimeline(id).catch(error)},140);
     return;
   }
   if(!chat)return;
@@ -1314,7 +1321,7 @@ function portrait(c,inList=false){
   el.setAttribute("aria-hidden","true");
   if(c.avatar&&c.id){
     const img=create("img");img.alt="";img.decoding="async";
-    img.inList=inList;img.dataset.photo="/media/avatar/"+c.id+"/"+c.avatar;
+    img.inList=inList;img.dataset.photo=portal.media("/media/avatar/"+c.id+"/"+c.avatar);
     img.onload=()=>img.classList.add("loaded");
     img.onerror=()=>{
       if(icons.get(img.dataset.photo)?.url===img.src)forgetIcon(img.dataset.photo);
@@ -1899,7 +1906,7 @@ function showMedia(item){
   ui("caption").replaceChildren(...captions);
   const save=ui("saveMedia");
   save.hidden=!!chat?.protected||!item.saveable||item.block!=null;
-  save.href="/media/download/"+item.source+"/"+item.mid+"?topic="+g.tid;
+  save.href=portal.media("/media/download/"+item.source+"/"+item.mid,g.tid);
   ui("shareMedia").hidden=!!chat?.protected||item.block!=null;
   updateArrows(g);
 }
@@ -2367,6 +2374,7 @@ async function applyWallpaper(){
 ui("appearance").onclick=()=>{
   const run=dialog("Оформление"),wrap=create("div",null,"appearanceBody");
   pickerBody.append(wrap);
+  if(portal.enabled||canEnroll)portal.settings(wrap);
   const choices=create("div",null,"themes");
   wrap.append(create("b","Тема приложения"),choices);
   function mark(parent,key){
@@ -3238,6 +3246,7 @@ function appendTimeline(page,id){
 }
 async function moreTimeline(id){
   if(loading||id!==epoch||!feedCursor)return;
+  clearTimeout(feedPrefetch);
   loading=true;
   ui("moreFeed")?.remove();
   try{
@@ -3246,7 +3255,8 @@ async function moreTimeline(id){
     appendTimeline(page,id);
   }catch(e){
     if(id===epoch){
-      const retry=button("Повторить загрузку",()=>moreTimeline(id));retry.id="moreFeed";posts.append(retry);
+      const retry=button("Повторить загрузку",()=>moreTimeline(id));
+      retry.id="moreFeed";retry.dataset.retry="1";posts.append(retry);
     }
     throw e;
   }finally{if(id===epoch)loading=false}

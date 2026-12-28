@@ -18,7 +18,7 @@ async function test(browser,width){
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*", async route=>{
     const req=route.request(),url=new URL(req.url()),p=url.pathname;
-    if(["/","/reader.js","/reader.css","/favicon.svg"].includes(p))
+    if(["/","/reader.js","/reader.css","/favicon.svg","/access.js","/access.css","/icon-180.png"].includes(p))
       return route.fulfill({path:"news_hub/web"+(p==="/"?"/index.html":p)});
     let json={sources:5};
     if(p==="/session")json={session:"mock"};

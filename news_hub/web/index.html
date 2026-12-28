@@ -2,14 +2,19 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="apple-mobile-web-app-title" content="Telegram Hub">
 <meta name="color-scheme" content="light dark">
 <title>Unofficial Telegram Hub</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
 <link rel="stylesheet" href="/reader.css">
+<link rel="stylesheet" href="/access.css">
+<script src="/access.js" defer></script>
 <script src="/reader.js" defer></script>
 </head>
 <body>
+<main id="gate" aria-label="Доступ к Telegram Hub"></main>
 <header><strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 4h19v5h-7v19H9V9H2zm15 9h5v5h4V8h5v20h-5v-5h-4v5h-5z"/></svg><span><small>Unofficial</small> Telegram Hub</span></strong>
 <nav hidden><button id="tg" class="selected">Telegram</button><button id="news">Лента</button></nav>
 <span id="connection" role="status"></span>

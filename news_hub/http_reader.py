@@ -18,6 +18,7 @@ from .telegram import TelegramError
 
 WEB = Path(__file__).parent / "web"
 PUBLIC = {"/", "/reader.js", "/reader.css", "/favicon.svg", "/healthz", "/session"}
+PUBLIC.update({"/access.js", "/access.css", "/icon-180.png"})
 BLOCK = 1024 * 1024
 FIRST_PAGE_SECONDS = 4
 
@@ -68,6 +69,18 @@ async def value(request, field):
 
 
 def register(app, tg, access):
+    @app.get("/access.js")
+    def access_script():
+        return FileResponse(WEB / "access.js", media_type="application/javascript")
+
+    @app.get("/access.css")
+    def access_css():
+        return FileResponse(WEB / "access.css")
+
+    @app.get("/icon-180.png")
+    def icon():
+        return FileResponse(WEB / "icon-180.png")
+
     @app.get("/")
     def index():
         return FileResponse(WEB / "index.html")
@@ -112,6 +125,8 @@ def register(app, tg, access):
     @app.get("/api/auth")
     async def auth():
         status = tg.status() if tg else {"state": "disabled"}
+        if hasattr(app.state, "portal"):
+            status = dict(status, protection=True)
         if status["state"] == "ready":
             status["sources"] = len(tg.reader_state.active)
         return status
@@ -341,6 +356,10 @@ def register(app, tg, access):
         r = reader()
         if r.opened != cid and cid not in r.active:
             raise HTTPException(403)
+        def check_scope():
+            if "hub_window" in request.scope:
+                gallery.scoped(r, cid, topic)
+        check_scope()
         if block >= 0:
             m = await full_message(r, cid, mid, topic)
             content = rich.attachment(m, block)
@@ -349,6 +368,9 @@ def register(app, tg, access):
             m = dict(m, content=content)
         else:
             m = await r.message(cid, mid)
+            if topic and forum_id(m) != topic:
+                raise HTTPException(403)
+        check_scope()
         target = link_media(m) if preview else media(m)
         if not target:
             raise HTTPException(404)
@@ -361,7 +383,9 @@ def register(app, tg, access):
 
             async def gif_parts():
                 for offset in range(0, size, BLOCK):
-                    yield await r.chunk(f["id"], offset, min(BLOCK, size - offset))
+                    data = await r.chunk(f["id"], offset, min(BLOCK, size - offset))
+                    check_scope()
+                    yield data
 
             return StreamingResponse(
                 gif_parts(),
@@ -379,6 +403,7 @@ def register(app, tg, access):
                 right = BLOCK - 1
         partial = bool(raw) or right != size - 1
         chunk = await r.chunk(f["id"], left, right - left + 1)
+        check_scope()
         headers = {"Accept-Ranges": "bytes", "Cross-Origin-Resource-Policy": "same-origin"}
         if partial:
             headers["Content-Range"] = f"bytes {left}-{right}/{size}"

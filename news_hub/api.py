@@ -12,7 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import recommendations, store
 from .http_reader import PUBLIC, Access, register
-from .reader import Reader
+from .reader import Reader, window_id
 from .telegram import Telegram, TelegramError, parameters
 
 
@@ -39,13 +39,18 @@ def create_app(path, revision, telegram=None):
     if tg:
         tg.reader_state = Reader(tg)
 
+    portal = None
     @asynccontextmanager
     async def lifespan(app):
         if tg:
             await tg.start()
+        if portal:
+            await portal.start()
         try:
             yield
         finally:
+            if portal:
+                await portal.stop()
             if tg:
                 await tg.close()
 
@@ -72,7 +77,7 @@ def create_app(path, revision, telegram=None):
             session = auth[7:] if auth.startswith("Bearer ") else ""
             if route.startswith("/media/"):
                 session = request.cookies.get("nh_media", "")
-            if not master and (
+            if "hub_window" not in request.scope and not master and (
                 role == "WORKER"
                 or route == "/api/ticket"
                 or not access.valid(session, route.startswith("/media/"))
@@ -84,7 +89,11 @@ def create_app(path, revision, telegram=None):
                 and not (route.startswith("/api/auth") or route in ("/api/ticket", "/api/status"))
             ):
                 return JSONResponse({"detail": "not linked"}, 409)
-        response = await call_next(request)
+        context = window_id.set(request.scope.get("hub_window", "local"))
+        try:
+            response = await call_next(request)
+        finally:
+            window_id.reset(context)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -216,4 +225,11 @@ def create_app(path, revision, telegram=None):
         with store.transaction(path) as db:
             return {"accepted": sum(store.finish(db, i.lease, i.score, i.model) for i in items)}
 
+    if os.getenv("NEWS_HUB_PUBLIC_HOST"):
+        from .portal import Portal
+        from .protection import Owner
+
+        portal = Portal(app, tg, Owner(path, os.environ["NEWS_HUB_SEAL"],
+                                      os.environ["NEWS_HUB_PEPPER"]), os.environ["NEWS_HUB_PUBLIC_HOST"])
+        app.state.portal = portal
     return app

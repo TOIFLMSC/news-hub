@@ -14,7 +14,7 @@ async function check(browser,width){
  await p.route('**/*',async route=>{
    const url=new URL(route.request().url()),path=url.pathname;
    const send=opts=>route.fulfill(opts).catch(()=>{});
-   if(["/","/reader.js","/reader.css","/favicon.svg"].includes(path))
+   if(["/","/reader.js","/reader.css","/favicon.svg","/access.js","/access.css","/icon-180.png"].includes(path))
      return send({path:"news_hub/web"+(path==="/"?"/index.html":path)});
    if(path.startsWith("/media/avatar/")){
      calls.set(path,(calls.get(path)||0)+1);await sleep(12);

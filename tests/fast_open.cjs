@@ -28,7 +28,7 @@ async function test(browser,width){
  await p.route("**/*",async r=>{
    const u=new URL(r.request().url()),s=u.pathname,q=u.searchParams;
    const send=x=>r.fulfill(x).catch(()=>{});
-   if(["/","/reader.css","/reader.js","/favicon.svg"].includes(s))return send({path:"news_hub/web"+(s==="/"?"/index.html":s)});
+   if(["/","/reader.css","/reader.js","/favicon.svg","/access.js","/access.css","/icon-180.png"].includes(s))return send({path:"news_hub/web"+(s==="/"?"/index.html":s)});
    calls.push(s);let json={};
    if(s.startsWith("/media/"))return send({path:"news_hub/web/favicon.svg"});
    if(s==="/session")json={session:"test"};

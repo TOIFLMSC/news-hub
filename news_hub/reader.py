@@ -5,6 +5,7 @@ import base64
 import shutil
 import time
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -14,6 +15,7 @@ from .forum_reads import ForumReads, published
 from .telegram import TelegramError
 
 FIRST_FILL_SECONDS = 0.65
+window_id = ContextVar("window_id", default="local")
 
 
 def channel(chat):
@@ -262,7 +264,7 @@ class Reader:
         self.dialogs = Dialogs(self)
         self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
-        self.topic = 0
+        self.views = {}
         self.folders = {}
         self.main_position = 0
         self.read_revision = 0
@@ -276,7 +278,6 @@ class Reader:
         self.active = set()
         self.excluded = set()
         self.checked = set()
-        self.opened = None
         self.due = {}
         self.paused = False
         self.full = set()
@@ -733,6 +734,29 @@ class Reader:
         self.previews.pop(cid, None)
         return boundary
 
+    @property
+    def opened(self):
+        return self.views.get(window_id.get(), (None, 0))[0]
+
+    @opened.setter
+    def opened(self, cid):
+        self.views[window_id.get()] = (cid, self.topic)
+
+    @property
+    def topic(self):
+        return self.views.get(window_id.get(), (None, 0))[1]
+
+    @topic.setter
+    def topic(self, topic):
+        self.views[window_id.get()] = (self.opened, topic)
+
+    async def release(self, key):
+        async with self.chat_lock:
+            previous = self.views.pop(key, (None, 0))[0]
+            if previous and not any(c == previous for c, _ in self.views.values()):
+                with suppress(TelegramError):
+                    await self.call("closeChat", chat_id=previous)
+
     async def switch(self, cid, topic=0):
         async with self.chat_lock:
             info = await self.dialogs.topic(cid, topic) if topic else None
@@ -741,14 +765,16 @@ class Reader:
             return info
 
     async def _switch(self, cid):
-        if self.opened and self.opened != cid:
-            with suppress(TelegramError):
-                await self.call("closeChat", chat_id=self.opened)
-            self.opened = None
-        if cid and cid != self.opened:
+        if cid == self.opened:
+            return
+        if cid and not any(c == cid for c, _ in self.views.values()):
             await self.chat(cid)
             await self.call("openChat", chat_id=cid)
-            self.opened = cid
+        previous = self.opened
+        self.opened = cid or None
+        if previous and not any(c == previous for c, _ in self.views.values()):
+            with suppress(TelegramError):
+                await self.call("closeChat", chat_id=previous)
 
     async def page(self, cid, start=0, offset=0, limit=40):
         reply = await self.call(

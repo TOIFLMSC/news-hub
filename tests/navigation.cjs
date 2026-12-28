@@ -14,7 +14,7 @@ async function test(browser,width){
   await page.route("**/*",async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname;
     const send=options=>route.fulfill(options).catch(()=>{});
-    if(["/","/reader.js","/reader.css","/favicon.svg"].includes(path))
+    if(["/","/reader.js","/reader.css","/favicon.svg","/access.js","/access.css","/icon-180.png"].includes(path))
       return send({path:"news_hub/web"+(path==="/"?"/index.html":path)});
     if(path.startsWith("/media/")){
       if(path.includes("/11/")&&avatarFails){
