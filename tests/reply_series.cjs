@@ -54,11 +54,12 @@ async function test(browser,width,deferred=false){
         const middle={...post(2),replyTo:quote(1),category:"science",feedKey:"b".repeat(16),replySeries:[early]};
         const parent={...post(3),replyTo:quote(2)};
         const lead={...post(4),replyTo:quote(3),feedKey:"c".repeat(16),replySeries:[early,middle,parent]};
+        const branch={...post(5),replyTo:quote(2),feedKey:"d".repeat(16),replySeries:[early,middle]};
         if(url.searchParams.has("omit")){
           requests.push(url.searchParams.get("omit"));
           return send({json:{items:[{...parent,category:"politics",manualTopic:"politics"}],threshold:.5,queued:0}});
         }
-        return send({json:{items:[lead,middle],next:"old",threshold:.5,queued:0,topicCounts:{tech:1,science:1}}});
+        return send({json:{items:[lead,branch,middle],next:"old",threshold:.5,queued:0,topicCounts:{tech:1,science:1}}});
       }
       if(deferred){
         const ref=url.searchParams.get("series");
@@ -92,11 +93,13 @@ async function test(browser,width,deferred=false){
   await click("#news");
   if(deferred==="rewind"){
     await card(4).locator(".editTopic").waitFor();
+    assert.equal(await card(5).evaluate(el=>el.classList.contains("replyNext")),false);
+    assert.equal(await card(4).evaluate(el=>el.classList.contains("replyContinues")),false);
     assert.equal(await card(1).evaluate(el=>el.closest(".topicSection").dataset.section),"science");
     await card(4).locator(".editTopic").click();
     await click(".topicChooser [data-section=politics]");
     await card(3).locator(".savePost").waitFor();
-    assert.deepEqual(requests,["c".repeat(16)+"b".repeat(16)]);
+    assert.deepEqual(requests,["c".repeat(16)+"d".repeat(16)+"b".repeat(16)]);
     assert.deepEqual(topics[0].map(m=>m.mid),["3","4"]);
     assert.equal(await card(3).count(),1);
     assert.equal(await card(1).evaluate(el=>el.closest(".topicSection").dataset.section),"science");

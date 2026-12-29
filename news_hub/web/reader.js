@@ -3622,9 +3622,10 @@ function syncReplySeries(){
         if(!edit){edit=button("",()=>chooseTopic(row),"editTopic");row.append(edit)}
         topicButtonLabel(edit,{category:row.message.manualTopic||first.message.category,manualTopic:row.message.manualTopic});
       }
-      row.classList.toggle("replyNext",index>0);
-      row.classList.toggle("replyContinues",index<rows.length-1);
-      row.classList.toggle("replyDay",index>0&&
+      const connected=!!row.topicSeries&&rows[index-1]?.topicSeries===row.topicSeries;
+      row.classList.toggle("replyNext",connected);
+      row.classList.toggle("replyContinues",!!row.topicSeries&&rows[index+1]?.topicSeries===row.topicSeries);
+      row.classList.toggle("replyDay",connected&&
         new Date(row.message.published*1000).toDateString()!==new Date(rows[index-1].message.published*1000).toDateString());
       if(row!==cursor)first.parentElement.insertBefore(row,cursor);
       cursor=row.nextElementSibling;
