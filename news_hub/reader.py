@@ -198,6 +198,23 @@ def combined(parts):
     return "\n".join(dict.fromkeys(body(m) for m in parts if body(m)))
 
 
+def remember_reply(db, parts):
+    parent = albums.parent(parts)
+    if parent:
+        m = parts[-1]
+        db.execute(
+            """INSERT OR REPLACE INTO topic_replies
+            SELECT p.source,p.mid,? FROM posts p JOIN jobs j USING(source,mid)
+            WHERE p.source=? AND p.mid=? AND p.revision=? AND NOT p.seen""",
+            (
+                parent,
+                str(m["chat_id"]),
+                m["id"],
+                max(p.get("edit_date") or p["date"] for p in parts),
+            ),
+        )
+
+
 def original(db, parts):
     m = parts[-1]
     src = str(m["chat_id"])
@@ -220,6 +237,7 @@ def original(db, parts):
         "INSERT OR REPLACE INTO tags VALUES(?,?,?)",
         (src, m["id"], int(m["content"]["@type"] != "messageText")),
     )
+    remember_reply(db, parts)
     if albums.key(m):
         db.executemany(
             "INSERT OR REPLACE INTO album_parts VALUES(?,?,?)",
@@ -1093,8 +1111,13 @@ class Reader:
                 return
             stop = max(row[0], synced)
             for parts in albums.groups(msgs):
-                if parts[-1]["id"] > stop and all(eligible(x) for x in parts):
+                if not all(eligible(x) and x["chat_id"] == cid for x in parts):
+                    continue
+                if parts[-1]["id"] > stop:
                     original(db, parts)
+                else:
+                    # Learn edges of already queued posts on the next ordinary scan.
+                    remember_reply(db, parts)
             store.compact(db, src)
             if low <= stop:
                 db.execute(

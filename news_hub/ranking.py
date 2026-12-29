@@ -266,11 +266,28 @@ class Stories:
         return row["key"]
 
 
+# Topic names are broad. Short technical follow-ups often omit the force or
+# military unit named by the parent. Require independent evidence on BOTH sides.
+MILITARY = re.compile(
+    r"\b(?:ввс|вкс|вмф|пво|нато|минобороны|вооруж[её]нн\w* сил\w*|"
+    r"военн\w* (?:авиаци|баз|подразделени|учени|флот)\w*|боев\w* (?:вылет|дежурств)\w*|"
+    r"замкомэск\w*|комэск\w*|истребител\w*|бомбардировщик\w*|военкомат\w*)\b",
+    re.IGNORECASE,
+)
+OPERATIONS = re.compile(
+    r"\b(?:пол[её]т\w*|вылет\w*|авиаци\w*|экипаж\w*|аэродром\w*|самол[её]т\w*|"
+    r"вертол[её]т\w*|запчаст\w*|топлив\w*|горюч\w*|керосин\w*|снабжени\w*|"
+    r"разв[её]ртывани\w*|боекомплект\w*|перехват\w*|ракет\w*|взл[её]т\w*|операци\w*)\b",
+    re.IGNORECASE,
+)
+
+
 class Ranker:
     def __init__(self, encoder, cache, examples):
         self.encoder = encoder
         self.cache = cache
         self.stories = Stories()
+        self.topic_evidence = {}
         self.categories = encoder.encode([text for group in SEEDS.values() for text in group])
         interest = [r for r in examples if r.get("label") and r["label"] != "ad"]
         self.profile = Profile(interest, cache.vectors(encoder, interest) if interest else [])
@@ -293,9 +310,9 @@ class Ranker:
                     [r["key"], r.get("label"), r.get("topic"), bool(r.get("notAd"))]
                 ).encode()
             )
-        self.model = f"{encoder.version}-{self.profile.mode}-t3-{digest.hexdigest()[:12]}"
+        self.model = f"{encoder.version}-{self.profile.mode}-t4-{digest.hexdigest()[:12]}"
 
-    def topics(self, vectors):
+    def topic_scores(self, vectors):
         # Balance category-wide evidence with the two closest examples.
         sims = (vectors @ self.categories.T).reshape(len(vectors), len(SEEDS), -1)
         scores = (sims.mean(2) + np.sort(sims, axis=2)[:, :, -2:].mean(2)) / 2
@@ -303,12 +320,32 @@ class Ranker:
             # Only the closest correction votes, so frequent topics cannot swamp rare ones.
             nearest = (vectors @ examples.T).max(1)
             scores[:, i] += 0.65 * np.maximum(nearest - 0.35, 0)
-        return [tuple(SEEDS)[i] for i in scores.argmax(1)]
+        return scores
+
+    def topics(self, vectors):
+        return [tuple(SEEDS)[i] for i in self.topic_scores(vectors).argmax(1)]
+
+    def reply_topic(self, item, own):
+        # Blend direct evidence only. Do not propagate a grandparent down a chain.
+        parent = self.topic_evidence.get(item.get("topicParent"))
+        body = item["body"].strip()
+        military = bool(MILITARY.search(body))
+        operation = bool(OPERATIONS.search(body))
+        self.topic_evidence[item["key"]] = (item["author"], own.copy(), military, operation)
+        if parent is not None and parent[0] == item["author"]:
+            # Short comments depend most on the original. Long articles retain their own topic.
+            short = len(body) <= 160
+            weight = 0.6 if short else 0.25
+            own = (1 - weight) * own + weight * parent[1]
+            if short and ((parent[2] and operation) or (military and parent[3])):
+                # Bounded support, not a hard label. Stronger evidence still wins.
+                own[tuple(SEEDS).index("politics")] += 0.19
+        return tuple(SEEDS)[own.argmax()]
 
     def predict(self, items):
         v = self.cache.vectors(self.encoder, items)
         scores = self.profile.score(items, v)
-        topics = self.topics(v)
+        topics = self.topic_scores(v)
         positive, negative = [
             (v @ group.T).max(1) if group is not None else np.zeros(len(items))
             for group in self.promo_vectors
@@ -316,7 +353,12 @@ class Ranker:
         for i, r in enumerate(items):
             neutral = not r["body"].strip()
             ad = bool(not neutral and promotions.classify(r["body"], positive[i], negative[i]))
-            category = "other" if neutral else topics[i]
+            if neutral:
+                category = "other"
+            elif ad:
+                category = tuple(SEEDS)[topics[i].argmax()]
+            else:
+                category = self.reply_topic(r, topics[i])
             yield {
                 "lease": r["lease"],
                 "score": 0.5 if neutral else float(scores[i]),

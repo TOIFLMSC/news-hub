@@ -8,6 +8,27 @@ def key(m):
     return (m["chat_id"], aid) if aid != "0" else None
 
 
+def parent(parts):
+    """A forwarded origin or a URL in a caption is not a reply edge."""
+    if any(p.get("forward_info") for p in parts):
+        return None
+    targets = set()
+    for p in parts:
+        reply = p.get("reply_to")
+        if not reply:
+            continue
+        mid = reply.get("message_id", 0)
+        if (
+            reply.get("@type") != "messageReplyToMessage"
+            or not reply.get("chat_id")
+            or reply["chat_id"] != p["chat_id"]
+            or not 0 < mid < parts[0]["id"]
+        ):
+            return None
+        targets.add(mid)
+    return targets.pop() if len(targets) == 1 else None
+
+
 def groups(messages):
     output = {}
     for msg in sorted(messages, key=lambda m: m["id"]):

@@ -114,7 +114,9 @@ async function test(browser,width){
   assert.equal(await page.locator("#posts article").count(),2);
   paginate=false;mid="42";
   paused=true;
-  await page.selectOption("#category","economy");
+  const rail=await page.locator("#topicRail").isVisible();
+  if(!rail)await click("#orderTopics");
+  await click((rail?"#priorityList":".prioritySheet")+' [data-section="economy"] .topicJump');
   await click("#tg");await click('[data-cid="10"]');
   await page.waitForSelector('#posts [data-mid="21"]');
   await sleep(720);

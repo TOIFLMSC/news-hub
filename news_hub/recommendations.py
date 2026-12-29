@@ -3,7 +3,9 @@
 import asyncio
 import json
 import secrets
+import sqlite3
 import time
+from contextlib import closing
 from typing import Literal
 
 from fastapi import HTTPException
@@ -12,6 +14,7 @@ from pydantic import BaseModel, Field
 from . import pilot, store
 from .interactions import message_stamp
 from .reader import combined, eligible, original
+from .reply_series import Series, filter_quote
 from .telegram import TelegramError
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
@@ -95,7 +98,24 @@ def release(db):
     db.execute("DELETE FROM staging")
 
 
+def availability(db, verified):
+    # Opening a post or acknowledging it should not invalidate every reader.
+    run, intake, threshold, total = db.execute(
+        """SELECT coalesce((SELECT max(id) FROM runs),0),
+        coalesce((SELECT sum(received) FROM intake),0),threshold,
+        (SELECT count(*) FROM sources WHERE active) FROM pilot"""
+    ).fetchone()
+    ids = sorted(json.loads(verified)) if verified is not None else []
+    return {
+        "signal": pilot.token(run, intake, threshold, total, *ids)[:24],
+        "warming": verified is not None and len(ids) < total,
+        "sources": total,
+    }
+
+
 def register(app, path, tg):
+    series_store = Series()
+
     def checked():
         if not tg:
             return None
@@ -405,7 +425,30 @@ def register(app, path, tg):
         cursor: str = "",
         prefetch: bool = False,
         order: str = "",
+        batch: int = 20,
+        check: bool = False,
+        omit: str = "",
+        series: str = "",
     ):
+        if series:
+            if len(series) > 32 or not tg:
+                return {"replySeries": []}
+            return {"replySeries": await series_store.get(tg.reader_state, series)}
+        if check and not prefetch:
+            try:
+                with closing(sqlite3.connect(path, timeout=0.05)) as db:
+                    db.execute("PRAGMA query_only=ON")
+                    return availability(db, checked())
+            except sqlite3.OperationalError:
+                raise HTTPException(503, "Повтори проверку") from None
+        if (
+            batch not in (4, 12, 20)
+            or len(omit) > 5400
+            or len(omit) % 16
+            or any(c not in "0123456789abcdef" for c in omit)
+        ):
+            raise HTTPException(422, "Некорректная страница")
+        known = {omit[i : i + 16] for i in range(0, len(omit), 16)}
         priority = order.split(",") if order else pilot.TOPICS
         if sorted(priority) == sorted(k for k in pilot.TOPICS if k not in ("health", "humor")):
             priority = [*priority, "health", "humor"]
@@ -429,51 +472,96 @@ def register(app, path, tg):
                 raise ValueError()
         except (ValueError, TypeError, OverflowError):
             raise HTTPException(422, "Некорректная позиция") from None
-        with store.transaction(path) as db:
+
+        def read_page(db):
             counts = None if cursor else {}
+            verified = checked()
+            snapshot = availability(db, verified)
+            config = pilot.config(db)
             rows, more = pilot.page(
                 db,
                 mode,
                 category,
                 prefix + after,
-                verified=checked(),
+                limit=batch,
+                known=known,
+                verified=verified,
                 order=priority,
                 counts=counts,
             )
-            if not tg:
-                for r in rows:
-                    stored = db.execute(
-                        "SELECT body FROM posts WHERE source=? AND mid=?",
-                        (r["source"], int(r["mid"])),
-                    ).fetchone()
-                    r["body"] = stored[0] if stored else ""
+            versions = tg.reader_state.content_versions if tg else {}
+            snapshot["pageStamp"] = pilot.token(
+                json.dumps(rows, sort_keys=True),
+                config["version"],
+                more,
+                *(versions.get(int(r["source"]), 0) for r in rows if tg),
+            )[:24]
+            return counts, snapshot, config, rows, more
+
+        try:
+            with closing(sqlite3.connect(path, timeout=0.05)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                counts, snapshot, config, rows, more = read_page(db)
+                if check:
+                    return snapshot
+                if not tg:
+                    for r in rows:
+                        stored = db.execute(
+                            "SELECT body FROM posts WHERE source=? AND mid=?",
+                            (r["source"], int(r["mid"])),
+                        ).fetchone()
+                        r["body"] = stored[0] if stored else ""
+        except sqlite3.OperationalError:
+            raise HTTPException(503, "Повтори загрузку") from None
         slots = asyncio.Semaphore(5)
+        retry = False
+        deadline = {4: 1.2, 12: 2.5}.get(batch)
 
         async def resolve(row):
+            nonlocal retry
             if not tg:
                 return dict(row, name=row["source"])
             reader = tg.reader_state
             cid = int(row["source"])
             mid = int(row["mid"])
             try:
-                async with slots:
+                async with slots, asyncio.timeout(deadline):
                     msg = await reader.message(cid, mid)
+                    if msg.get("chat_id") != cid or msg.get("id") != mid:
+                        return None
                     parts = await reader.parts(msg)
-            except TelegramError as exc:
-                if prefetch or exc.code not in (403, 404):
-                    raise
+            except (TimeoutError, TelegramError) as exc:
+                if prefetch or getattr(exc, "code", None) not in (403, 404):
+                    if deadline is None:
+                        raise
+                    retry = True
+                    return None
                 with store.transaction(path) as db:
                     db.execute(
                         "DELETE FROM posts WHERE source=? AND mid=? AND revision=? AND seen=0",
                         (str(cid), mid, row["revision"]),
                     )
+                    # The original may already have been removed by another reader.
+                    retry = True
+                    if counts and row["category"] in counts:
+                        counts[row["category"]] = max(0, counts[row["category"]] - 1)
                 return None
             chat = reader.chats.get(cid)
-            if not chat or chat.get("protected") or not all(eligible(p) for p in parts):
+            if (
+                not chat
+                or chat.get("protected")
+                or not parts
+                or not all(p.get("chat_id") == cid and eligible(p) for p in parts)
+            ):
                 return None
             if parts[-1]["id"] != mid:
                 if prefetch:
-                    raise HTTPException(409, "Обнови ленту")
+                    if deadline is None:
+                        raise HTTPException(409, "Обнови ленту")
+                    retry = True
+                    return None
                 reader.due[cid] = 0
                 return None
             if (
@@ -481,7 +569,16 @@ def register(app, path, tg):
                 and max(p.get("edit_date") or p["date"] for p in parts) != row["revision"]
             ):
                 return None
-            return dict(reader.bundle(parts), name=chat["name"], avatar=chat.get("avatar"))
+            msg = dict(reader.bundle(parts), name=chat["name"], avatar=chat.get("avatar"))
+            if mode in ("all", "selected"):
+                selected = (
+                    not row["ad"]
+                    and row["score"] is not None
+                    and row["score"] >= config["threshold"]
+                    and row["revision"] == msg.get("revision")
+                )
+                series_store.offer(msg, parts, selected)
+            return msg
 
         tasks = [asyncio.create_task(resolve(r)) for r in rows]
         try:
@@ -504,6 +601,7 @@ def register(app, path, tg):
                     "SELECT 1 FROM bookmarks WHERE source=? AND mid=?", (row["source"], row["mid"])
                 ).fetchone()
                 msg.update(savedPost=bool(saved))
+                filter_quote(db, msg)
                 if mode == "saved":
                     if saved:
                         output.append(dict(msg, story=row["story"], category=row["category"]))
@@ -537,12 +635,17 @@ def register(app, path, tg):
                     or live[0] != row["score"]
                     or live[1] != row["manualTopic"]
                     or live[2] != row["ad"]
+                    or (mode != "all" and current["threshold"] != config["threshold"])
                 ):
+                    retry = True
                     continue
+                if live[0] is None or live[0] < current["threshold"]:
+                    msg.pop("replyRef", None)
                 msg.update(
                     story=row["story"],
                     category=row["category"],
                     revision=msg.get("revision", row["revision"]),
+                    feedKey=pilot.token(row["source"], row["mid"])[:16],
                     manualTopic=row["manualTopic"],
                     predicted=row["predicted"],
                     ad=bool(row["ad"]),
@@ -552,6 +655,10 @@ def register(app, path, tg):
             status = store.status(db)
             return {
                 "items": output,
+                "signal": snapshot["signal"],
+                "pageStamp": snapshot.get("pageStamp"),
+                "retry": retry,
+                "warming": snapshot["warming"],
                 "topicCounts": counts,
                 "next": more,
                 "threshold": current["threshold"],

@@ -28,6 +28,57 @@ class Topics(unittest.TestCase):
         self.assertTrue(classify(ambiguous, 0.71, 0))
         self.assertFalse(classify(ambiguous, 0.71, 0.74))
 
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "desktop dependencies")
+    def test_topic_parent_is_local_to_author_and_direct_edge(self):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from news_hub.ranking import Ranker
+
+        seeds = np.repeat(np.eye(len(TOPICS)), 8, axis=0)
+        basis = np.eye(len(TOPICS))
+        model = SimpleNamespace(encode=lambda _: seeds, version="test")
+        vectors = {"p": basis[0], "r": basis[1], "f": basis[2], "m": basis[1] * 0.1}
+        cache = SimpleNamespace(vectors=lambda _, rows: np.stack([vectors[x["key"]] for x in rows]))
+
+        def row(key, target=None, author="one", body="Короткое продолжение"):
+            return {
+                "key": key,
+                "author": author,
+                "body": body,
+                "lease": key,
+                "published": 1,
+                "topicParent": target,
+            }
+
+        def run(rows):
+            ranker = Ranker(model, cache, [])
+            return [next(ranker.predict([r])) for r in rows]
+
+        base = run([row("p"), row("r"), row("f")])
+        change = run([row("p"), row("r", "p"), row("f", "r")])
+        self.assertEqual([r["category"] for r in change], ["politics", "politics", "economy"])
+        self.assertEqual([r["category"] for r in base], ["politics", "economy", "ai"])
+        for old, new in zip(base, change, strict=True):
+            for key in ("event", "score", "ad"):
+                self.assertEqual(old[key], new[key])
+        for parent, reply in [
+            (row("p"), row("r", "p", "other")),
+            (row("p"), row("r", "p", body="Обзор экономики. " * 20)),
+            (row("p"), row("r", "absent")),
+            (row("p", body=""), row("r", "p")),
+            (row("p", body="Реклама. ООО Пример"), row("r", "p")),
+        ]:
+            self.assertEqual(run([parent, reply])[-1]["category"], "economy")
+        for text, expected in [
+            ("Учения военной авиации", "politics"),
+            ("Цены на гражданские рейсы", "economy"),
+        ]:
+            reply = row("m", "m0", body="Самолёты ожидают топливо.")
+            vectors["m0"] = vectors["m"]
+            self.assertEqual(run([row("m0", body=text), reply])[-1]["category"], expected)
+
     def test_balanced_examples(self):
         self.assertEqual(tuple(SEEDS), TOPICS)
         self.assertEqual({len(v) for v in SEEDS.values()}, {8})

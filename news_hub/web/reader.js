@@ -28,6 +28,7 @@ async function api(path,body,image=false){
   const headers={};
   if(session)headers.Authorization="Bearer "+session;
   const options={headers,cache:"no-store"};
+  if(path==="/api/decision"&&body?.label==="seen")options.keepalive=true;
   if(portal.enabled)portal.authorize(options);
   if(body!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body)}
   const resp=await fetch(path,options);
@@ -396,7 +397,9 @@ function reset(){
   renderDraftReply();
   topic=null;topicButton.hidden=true;heading(null);clearPhotos(posts);
   ui("readHere")?.remove();
+  stopFeedClock();clearTimeout(feedCheckTimer);clearTimeout(feedPrefetch);feedPrefetch=0;
   epoch++;loading=false;topEnd=end=gap=false;lastSeen.clear();marked.clear();sweep=null;
+  feedObserver.disconnect();onScreen.clear();aheadPage=null;
   ui("toast").hidden=true;
   clearTimeout(settle);clearTimeout(viewTimer);viewTimer=0;
   for(const el of posts.querySelectorAll("video,audio"))unload(el);
@@ -418,7 +421,7 @@ async function switchView(feed,force=false){
   ui("workspace").classList.toggle("feed",feed);
   $("aside").hidden=feed;
   ui("topicRail").hidden=!feed||!groupTopics();
-  ui("orderTopics").hidden=!groupTopics();
+  ui("orderTopics").title=ui("orderTopics").ariaLabel="Темы ленты · "+topicName(feedCategory);
   ui("back").hidden=feed;
   ui("news").classList.toggle("selected",feed);ui("tg").classList.toggle("selected",!feed);
   ui("title").textContent=feed?"Лента":"Telegram";
@@ -458,7 +461,7 @@ async function openChat(c,t=null,chosen=false){
   function paint(data){
     if(!data||id!==epoch||firstReady||!loading||!data.messages.every(m=>m.source===c.id))return;
     posts.inert=true;
-    posts.replaceChildren(...data.messages.map(article));
+    posts.replaceChildren(...data.messages.map(m=>article(m)));
     positionFirst(data,c);
     posts.previewStart=sc.scrollTop;
   }
@@ -986,11 +989,13 @@ function mountQuote(host,m){
   const node=button("",()=>{
     const q=node.quote;
     const target=[...posts.querySelectorAll("article[data-mid]")].find(el=>
-      el.dataset.source===q.source&&(el.dataset.mid===q.mid||el.message?.parts?.some(p=>p.mid===q.mid)));
+      !el.closest("[hidden]")&&el.dataset.source===String(q.source)&&
+      (el.dataset.mid===String(q.mid)||el.message?.parts?.some(p=>String(p.mid)===String(q.mid))));
     if(target){
       sweep=null;target.scrollIntoView({block:"center"});target.classList.add("highlight");
       setTimeout(()=>target.classList.remove("highlight"),1400);
     }else if(q.pending){replyQueue.add(node);resolveReplies()}
+    else if(news&&q.source&&q.source!=="0"&&q.mid&&q.mid!=="0")return openOriginal(q.source,q.mid);
     else if(q.text){dialog(q.author||"Ответ на сообщение");pickerBody.append(create("p",q.text))}
     else toast("Сообщение недоступно");
   },"quote");
@@ -1000,8 +1005,9 @@ function mountQuote(host,m){
     if(!posts.inert)replyLoader.observe(node);
   }
 }
-function article(m){
+function article(m,context=false){
   const el=create("article");el.message=m;
+  if(context)el.classList.add("replyContext");
   el.dataset.mid=m.mid;el.dataset.first=m.first||m.mid;el.dataset.source=m.source;
   if(m.album&&m.album!=="0")el.dataset.album=m.album;
   const by=create("div",null,"by"),bubble=!news&&!chat?.channel;
@@ -1020,6 +1026,7 @@ function article(m){
     el.setAttribute("aria-label",(m.out?"Исходящее":"Входящее")+" · "+label);
   }
   if(m.signature)by.append(create("small",m.signature));
+  if(context)by.append(create("small","Контекст","contextLabel"));
   const date=new Date(m.published*1000);
   const stamp=create("time",date.toLocaleString("ru",bubble?{hour:"2-digit",minute:"2-digit"}:{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}));
   stamp.title=date.toLocaleString("ru");stamp.dateTime=date.toISOString();by.append(stamp);el.append(by);
@@ -1029,6 +1036,7 @@ function article(m){
   if(m.link?.above)linkPreview(el,m);
   mountMedia(el,m);captions(el,m);
   if(!m.link?.above)linkPreview(el,m);
+  if(context)return el;
   if(m.interactive)renderInteractions(el,m);
   const footer=create("footer");el.append(footer);
   if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(footer,m);
@@ -1169,16 +1177,73 @@ function trackScroll(){
   if(!sweep||sweep.height!==h)sweep={height:h,min:y,max:y};
   sweep.min=Math.min(sweep.min,y);sweep.max=Math.max(sweep.max,y);
 }
+// Reading the feed never advances a Telegram chat's inbox boundary.
+const seenAfter=320,exposures=new Map(),onScreen=new Set();
+const feedObserver=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries){
+    if(isIntersecting&&target.isConnected)onScreen.add(target);
+    else onScreen.delete(target);
+  }
+  if(news&&groupTopics()&&canRead()&&document.hasFocus()){
+    clearTimeout(viewTimer);viewTimer=0;
+    recordFeed();
+  }
+},{root:sc,threshold:[0,.5,1]});
+function stopFeedClock(){
+  clearTimeout(viewTimer);viewTimer=0;
+  if(news&&exposures.size)recordFeed(true);
+  exposures.clear();
+}
+window.addEventListener("pagehide",stopFeedClock);
+function recordFeed(flush=false){
+  if(!groupTopics()&&!flush)return;
+  const area=sc.getBoundingClientRect(),now=performance.now(),top=area.top+38;
+  const h=area.bottom-top;
+  let delay=Infinity;
+  for(const el of new Set([...onScreen,...exposures.keys()])){
+    const m=el.message,started=exposures.get(el);
+    exposures.delete(el);
+    if(flush&&started==null)continue;
+    if(!el.isConnected||!m||m.partial||m.ad||m.contextOnly||el.classList.contains("replyContext"))continue;
+    const key=m.source+"/"+m.mid;
+    if(marked.has(key))continue;
+    const rect=el.getBoundingClientRect();
+    if(!rect.height)continue;
+    const visible=Math.min(rect.bottom,area.bottom)-Math.max(rect.top,top);
+    const enough=visible>=.5*Math.min(h,rect.height);
+    const passed=started!=null&&rect.bottom<top+Math.min(h,rect.height)*.5&&scrollIntent>0;
+    if(!enough&&!passed)continue;
+    const since=started??now,remaining=seenAfter-(now-since);
+    if(remaining>0||rect.bottom>area.bottom+12){
+      if(enough){
+        exposures.set(el,since);
+        if(remaining>0)delay=Math.min(delay,remaining);
+      }
+      continue;
+    }
+    countRead(m);
+    const id=epoch;
+    writeFeed("/api/decision",{source:m.source,mid:m.mid,label:"seen"}).catch(()=>{
+      if(id!==epoch||m.confirmedVote)return;
+      marked.delete(key);
+      changeCount(m.category,1);
+      setTimeout(()=>{if(id===epoch&&!viewTimer&&canRead())viewTimer=setTimeout(record,0)},4000);
+    });
+  }
+  if(!flush&&Number.isFinite(delay))viewTimer=setTimeout(record,Math.ceil(delay));
+}
 function record(){
   viewTimer=0;
-  if(!canRead()||!document.hasFocus()){sweep=null;return}
+  if(!canRead()||!document.hasFocus()){sweep=null;stopFeedClock();return}
+  if(news)return recordFeed();
   trackScroll();
   const r=sc.getBoundingClientRect();
-  const top=news&&groupTopics()?r.top+38:sweep?r.top+sweep.min-sc.scrollTop:r.top;
+  const top=sweep?r.top+sweep.min-sc.scrollTop:r.top;
   const bottom=sweep?r.bottom+sweep.max-sc.scrollTop:r.bottom;
   sweep=null;trackScroll();
   const batch=[];
   for(const el of posts.querySelectorAll("article")){
+    if(el.classList.contains("replyContext"))continue;
     const mid=el.dataset.mid||el.dataset.sponsor;
     const key=el.dataset.source+"/"+mid;
     // Reading any later Telegram message advances the whole inbox boundary.
@@ -1197,16 +1262,6 @@ function record(){
       if(el.dataset.sponsor)api("/api/visible/"+chat.id+"/"+mid,{}).catch(()=>lastSeen.delete(key));
       else batch.push({key,ids:el.message?.parts?.map(x=>x.mid)||[mid]});
     }
-    if(news&&groupTopics()&&!el.message.ad&&!marked.has(key)){
-      const m=el.message;
-      countRead(m);
-      const id=epoch;
-      writeFeed("/api/decision",{source:el.dataset.source,mid,label:"seen"}).catch(()=>{
-        if(id!==epoch||m.confirmedVote)return;
-        marked.delete(key);
-        changeCount(m.category,1);
-      });
-    }
   }
   while(batch.length){
     const chunk=[],id=epoch;
@@ -1224,15 +1279,21 @@ let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0,feedPrefetch;
 function nearEdge(){
   scrollFrame=0;
   if(!canRead())return;
+  if(news&&groupTopics()&&document.hasFocus()){
+    clearTimeout(viewTimer);viewTimer=0;
+    recordFeed();
+  }
   if(performance.now()-lastPreload>180)preload();
   if(loading)return;
   const h=sc.clientHeight,top=sc.scrollTop,bottom=sc.scrollHeight-h-top;
   if(news){
-    clearTimeout(feedPrefetch);
     const id=epoch;
-    // Let a click on the paging control win over scrolling it into view.
-    if(bottom<Math.max(h,450)&&feedCursor&&!ui("moreFeed")?.dataset.retry)
-      feedPrefetch=setTimeout(()=>{if(canRead())moreTimeline(id).catch(error)},140);
+    if(bottom<Math.max(3*h,700)&&feedCursor&&!ui("moreFeed")?.dataset.retry&&!feedPrefetch)
+      feedPrefetch=setTimeout(()=>{
+        feedPrefetch=0;
+        if(id===epoch&&canRead()&&sc.scrollHeight-sc.scrollTop-sc.clientHeight<Math.max(3*sc.clientHeight,700))
+          moreTimeline(id).catch(error);
+      },100);
     return;
   }
   if(!chat)return;
@@ -1243,10 +1304,9 @@ function nearEdge(){
 }
 function schedule(){
   clearTimeout(settle);
-  if(news){clearTimeout(viewTimer);viewTimer=0}
-  if(!canRead()){sweep=null;pauseVideos();return}
+  if(!canRead()){sweep=null;stopFeedClock();pauseVideos();return}
   settle=setTimeout(preload,85);
-  if(!viewTimer)viewTimer=setTimeout(record,news?1500:60);
+  if(!viewTimer)viewTimer=setTimeout(record,60);
   if(!scrollFrame)scrollFrame=requestAnimationFrame(nearEdge);
 }
 sc.addEventListener("scroll",()=>{
@@ -1256,9 +1316,9 @@ sc.addEventListener("scroll",()=>{
 },{passive:true});
 window.addEventListener("resize",()=>{sweep=null;schedule()});
 window.addEventListener("focus",schedule);
-window.addEventListener("blur",()=>{sweep=null;clearTimeout(viewTimer);viewTimer=0});
+window.addEventListener("blur",()=>{sweep=null;stopFeedClock()});
 document.addEventListener("visibilitychange",()=>{
-  if(document.hidden){warmPage=null;openings.clear();cancelRowTap()}
+  if(document.hidden){warmPage=null;aheadPage=null;openings.clear();cancelRowTap()}
   if(!document.hidden)watchUnread();
   if(document.hidden)for(const v of document.querySelectorAll("video"))stopVideo(v);
   schedule();
@@ -1385,7 +1445,7 @@ function pagedList(node,rows,render,key){
 function dialog(title,back){
   pauseVideos();
   picker.classList.remove("palette");
-  clearTimeout(viewTimer);viewTimer=0;
+  stopFeedClock();
   const id=++dialogRun;
   clearPhotos(pickerBody);pickerBody.replaceChildren();ui("dialogTitle").textContent=title;
   ui("goBack").hidden=!back;ui("goBack").onclick=back||null;
@@ -1622,7 +1682,7 @@ function knownRecipients(){
   return [...known.values()].sort((a,b)=>Number(!!b.saved)-Number(!!a.saved));
 }
 function forwardFrom(m,single=false,select=false,batch=null,story=null){
-  const related=batch||(single?[m]:[...posts.querySelectorAll("article[data-mid]")].map(el=>el.message).filter(x=>x?.source===m.source));
+  const related=batch||(single?[m]:[...posts.querySelectorAll("article[data-mid]:not(.replyContext)")].map(el=>el.message).filter(x=>x?.source===m.source));
   const selected=new Set(batch?batch.map(x=>x.mid):[m.mid]);
   const origin=selection;
   function selectMore(){
@@ -1871,7 +1931,7 @@ const viewer=ui("viewer"),canvas=ui("canvas");
 let gallery=null;
 function lightbox(item,post){
   pauseVideos();
-  clearTimeout(viewTimer);viewTimer=0;
+  stopFeedClock();
   if(item.richParent){
     const doc=item.richParent;
     const slides=doc.blocks.flatMap((b,i)=>/^(image|video)\//.test(b.media?.mime)?[richMedia(doc,b,i)]:[]);
@@ -1879,17 +1939,20 @@ function lightbox(item,post){
     viewer.showModal();showMedia(item);return;
   }
   const context=new Map(),items=new Map();
+  let contextOnly=false;
   for(const node of posts.querySelectorAll("article[data-mid]")){
     const m=node.message;
-    if(m?.source!==item.source)continue;
+    if(m?.source!==item.source||news&&m!==post)continue;
+    if(node.classList.contains("replyContext"))contextOnly=true;
     for(const part of m.parts||[m]){
       if(!/^(image|video)\//.test(part.media?.mime))continue;
       context.set(part.mid,m);
-      if(!news||m===post)items.set(part.mid,part);
+      items.set(part.mid,part);
     }
   }
   const keys=[...items.keys()];
-  gallery={context,items,source:item.source,tid:topic?.id||0,edge:[keys[0],keys.at(-1)],done:[false,false],revealed:new Set([item.mid])};
+  gallery={context,items,contextOnly,source:item.source,tid:topic?.id||0,edge:[keys[0],keys.at(-1)],
+    done:[contextOnly,contextOnly],revealed:new Set([item.mid])};
   viewer.showModal();showMedia(item);
 }
 function showMedia(item){
@@ -1929,7 +1992,7 @@ function showMedia(item){
   const save=ui("saveMedia");
   save.hidden=!!chat?.protected||!item.saveable||item.block!=null;
   save.href=portal.media("/media/download/"+item.source+"/"+item.mid,g.tid);
-  ui("shareMedia").hidden=!!chat?.protected||item.block!=null;
+  ui("shareMedia").hidden=!!chat?.protected||item.block!=null||g.contextOnly;
   updateArrows(g);
 }
 function adjacent(g,side){
@@ -2787,7 +2850,7 @@ function openMenu(el,m,trigger,event){
   }
 }
 window.addEventListener("resize",closeMenu);
-let feedMode="all",feedCursor=null,pilotStatus=null,activeSeconds=0,lastInput=0;
+let feedCategory="all",feedMode="all",feedCursor=null,pilotStatus=null,activeSeconds=0,lastInput=0;
 let sourceCount=null,sourceVersion=0,warmPage=null;
 function checkFeedRevision(previous,next){
   // A channel outside both the folder and the cached page can change the first result.
@@ -2814,7 +2877,60 @@ async function writeFeed(path,body){
   }
 }
 function timelineUrl(cursor=""){
-  return "/api/timeline?"+new URLSearchParams({mode:feedMode,category:ui("category").value,cursor,order:topicOrder.join(",")});
+  const params=new URLSearchParams({mode:feedMode,category:feedCategory,cursor,order:topicOrder.join(",")});
+  if(groupTopics())params.set("batch",cursor?"12":"4");
+  return "/api/timeline?"+params;
+}
+let aheadPage=null,feedCheckTimer=0;
+function stageNext(id){
+  if(!feedCursor||!pilotStatus?.signal||!groupTopics()||id!==epoch||!canRead())return;
+  const url=timelineUrl(feedCursor);
+  if(aheadPage?.url===url)return;
+  // One page of JSON in this window only. No DOM, media requests or read receipts.
+  const entry=aheadPage={url,until:performance.now()+15000};
+  entry.request=api(url+"&prefetch=true").catch(()=>null);
+  setTimeout(()=>{if(aheadPage===entry)aheadPage=null},15000);
+}
+function queueFeedCheck(id){
+  if(id!==epoch||!groupTopics()||!pilotStatus?.signal)return;
+  clearTimeout(feedCheckTimer);
+  const delay=pilotStatus.warming||!feedKeys.size||pilotStatus.retry?2200:pilotStatus.queued?5500:15000;
+  feedCheckTimer=setTimeout(()=>checkFeed(id),delay);
+}
+async function checkFeed(id){
+  if(id!==epoch||!groupTopics()||!pilotStatus?.signal)return;
+  if(loading||pendingWrites.size||!canRead()||!document.hasFocus())return queueFeedCheck(id);
+  const version=sourceVersion;
+  const ready=()=>id===epoch&&canRead()&&!pendingWrites.size&&version===sourceVersion&&document.hasFocus();
+  try{
+    const probe=await api("/api/timeline?check=true");
+    if(!ready()||loading||!probe.signal||(probe.signal===pilotStatus.signal&&!pilotStatus.retry))return;
+    loading=true;
+    try{
+      // Rewind the cursor when earlier topics become available, excluding mounted posts.
+      const known=[...posts.querySelectorAll("article:not(.replyContext)")].map(el=>el.message?.feedKey)
+        .filter(Boolean).slice(0,320).join("");
+      const page=await api(timelineUrl()+"&omit="+known+(pilotStatus.retry?"":"&prefetch=true"));
+      if(!ready())return;
+      const anchor=sc.scrollTop>0?[...posts.querySelectorAll("article")].find(el=>
+        !el.closest("[hidden]")&&el.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38):null;
+      const y=anchor?.getBoundingClientRect().top;
+      aheadPage=null;
+      topicCounts=page.topicCounts||{};
+      drawPriorities();
+      updateSources(page.sources);
+      appendTimeline(page,id,true);
+      if(anchor?.isConnected)sc.scrollTop+=anchor.getBoundingClientRect().top-y;
+    }finally{if(id===epoch)loading=false}
+  }catch(e){
+    if(id===epoch&&e.status===401)error(e);
+  }finally{queueFeedCheck(id)}
+}
+async function validatePage(page,id,url){
+  if(!page?.signal)return page;
+  if(id!==epoch||document.hidden||pilotStatus?.signal&&pilotStatus.signal!==page.signal)return null;
+  const state=await api(url+"&prefetch=true&check=true");
+  return id===epoch&&state.signal===page.signal&&state.pageStamp===page.pageStamp?page:null;
 }
 function primed(url){
   return warmPage?.url===url&&performance.now()<warmPage.until;
@@ -2878,34 +2994,35 @@ function confirmRead(m){
 function hidePromotion(card){
   const section=card.closest(".topicSection");
   const block=card.closest(".story")||card;
-  const rest=Array.from(block.querySelectorAll("article"),el=>el.message).filter(m=>m!==card.message);
+  const rest=Array.from(block.querySelectorAll("article:not(.replyContext)"),el=>el.message).filter(m=>m!==card.message);
   for(const media of block.querySelectorAll("video,audio"))media.pause();
   const replacement=rest.length?storyBlock(rest):create("div");
   if(!rest.length)replacement.hidden=true;
   block.replaceWith(replacement);
+  syncReplySeries();
   section.hidden=!section.querySelector(":scope > :is(article,.story):not([hidden])");
   schedule();
   return ()=>{
     if(!replacement.isConnected)return;
     section.hidden=false;
     replacement.replaceWith(block);
+    syncReplySeries();
     schedule();
   };
 }
-function fillTopics(){
-  const select=ui("category"),current=select.value;
-  select.replaceChildren(...["all",...topicOrder,"pending"].map(k=>new Option(topicName(k),k)));
-  select.value=current;
-}
-fillTopics();
 function topicRow(k){
   const row=create("div",null,"topicRow");
   row.dataset.section=k;
   const jump=button(topicName(k),()=>{
-    ui("category").value=k;
+    feedCategory=k;
+    if(picker.open){
+      const editor=picker.querySelector(".priorityEditor");
+      picker.close();
+      if(editor?.commit())return;
+    }
     return switchView(true);
   },"topicJump");
-  jump.setAttribute("aria-pressed",String(k===ui("category").value));
+  jump.setAttribute("aria-pressed",String(k===feedCategory));
   const n=k==="all"?Object.values(topicCounts).reduce((a,b)=>a+b,0):topicCounts[k];
   if(n)jump.append(create("small",n));
   row.append(jump);
@@ -2915,7 +3032,7 @@ function drawPriorities(){
   const rail=ui("priorityList");
   if(!groupTopics()||rail.querySelector(".dragging"))return;
   rail.replaceChildren(topicRow("all"),priorityEditor(false));
-  if(topicCounts.pending||ui("category").value==="pending")rail.append(topicRow("pending"));
+  if(topicCounts.pending||feedCategory==="pending")rail.append(topicRow("pending"));
 }
 function priorityEditor(mobile){
   const list=create("div",null,"priorityEditor");
@@ -2932,9 +3049,9 @@ function priorityEditor(mobile){
     if(next.join()===topicOrder.join())return;
     topicOrder=next;
     remember("topicOrder",topicOrder);
-    fillTopics();
     warmPage=null;
     switchView(true,true).catch(error);
+    return true;
   }
   function move(row,dir){
     const next=dir<0?row.previousElementSibling:row.nextElementSibling;
@@ -2951,7 +3068,6 @@ function priorityEditor(mobile){
     const grip=create("span",null,"grip");
     grip.title="Перетащить";grip.setAttribute("aria-hidden","true");
     if(mobile){
-      row.replaceChildren(create("span",topicName(k),"topicLabel"));
       for(const dir of [-1,1]){
         const b=button(dir<0?"↑":"↓",()=>move(row,dir),dir<0?"raise":"lower");
         b.setAttribute("aria-label",topicName(k)+(dir<0?" выше":" ниже"));row.append(b);
@@ -3007,10 +3123,11 @@ function priorityEditor(mobile){
   return list;
 }
 ui("orderTopics").onclick=()=>{
-  dialog("Порядок тем");
+  dialog("Темы ленты");
   const wrap=create("div",null,"prioritySheet");
   const editor=priorityEditor(true);
-  wrap.append(editor);
+  wrap.append(topicRow("all"),editor);
+  if(topicCounts.pending||feedCategory==="pending")wrap.append(topicRow("pending"));
   pickerBody.append(wrap,button("Готово",()=>{picker.close();editor.commit()},"primary"));
 };
 
@@ -3026,9 +3143,8 @@ function placeTopic(block,m){
   }
   block.dataset.date=m.published;
   section.hidden=false;
-  if(!section.lastElementChild.dataset.date||Number(section.lastElementChild.dataset.date)<=m.published)
-    section.append(block);
-  else section.insertBefore(block,Array.from(section.children).find(el=>Number(el.dataset.date)>m.published));
+  const later=Array.from(section.children).find(el=>Number(el.dataset.date)>m.published);
+  section.insertBefore(block,later||null);
 }
 function topicButtonLabel(b,m){
   b.textContent=topicName(m.category||"pending");
@@ -3037,7 +3153,7 @@ function topicButtonLabel(b,m){
 }
 function chooseTopic(el){
   const block=el.closest(".story")||el;
-  const cards=block===el?[el]:Array.from(block.querySelectorAll("article"));
+  const cards=block===el?[el]:Array.from(block.querySelectorAll("article:not(.replyContext)"));
   const items=cards.map(card=>card.message);
   const prev=items.map(m=>m.manualTopic??null);
   const first=items[0],original=first.category;
@@ -3089,20 +3205,21 @@ function chooseTopic(el){
       topicCounts[category]=(topicCounts[category]||0)+unread;
       drawPriorities();
       const previous=block.closest(".topicSection");
-      const anchor=Array.from(posts.querySelectorAll("article")).find(card=>
+      const anchor=Array.from(posts.querySelectorAll("article:not(.replyContext)")).find(card=>
         !block.contains(card)&&card.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38);
       const y=anchor?.getBoundingClientRect().top;
-      const filter=ui("category").value;
+      const filter=feedCategory;
       if(filter==="all"){
         placeTopic(block,first);
-        if(previous.childElementCount===1)previous.remove();
       }else{
         block.hidden=category!==filter;
         if(block.hidden)for(const media of block.querySelectorAll("audio,video"))media.pause();
-        previous.hidden=!previous.querySelector(":scope > :is(article,.story):not([hidden])");
+        previous.hidden=!previous.querySelector(":scope > :is(article,.story):not([hidden],.replyContext)");
         posts.querySelector(".topicEmpty")?.remove();
         if(previous.hidden&&!feedCursor)previous.after(create("p","В этой теме больше нет публикаций.","topicEmpty feedHint"));
       }
+      syncReplySeries();
+      if(filter==="all"&&!previous.querySelector("article:not(.replyContext)"))previous.remove();
       if(anchor)sc.scrollTop+=anchor.getBoundingClientRect().top-y;
       schedule();
     }
@@ -3134,7 +3251,6 @@ ui("modes").onclick=e=>{
   b.scrollIntoView({inline:"nearest",block:"nearest"});
   switchView(true).catch(error);
 };
-ui("category").onchange=()=>switchView(true).catch(error);
 ui("reloadFeed").onclick=()=>switchView(true,true).catch(error);
 ui("savedPosts").onclick=()=>{
   flushActivity();feedMode=feedMode==="saved"?"all":"saved";switchView(true).catch(error);
@@ -3162,6 +3278,7 @@ async function openTimeline(id,force){
     let page=slot?.page;
     if(force||sourceCount!==0){
       if(!page&&slot)page=await slot.request;
+      if(page?.signal)page=await validatePage(page,id,url);
       if(id!==epoch)return;
       if(!page)page=await api(url);
       if(id!==epoch)return;
@@ -3174,19 +3291,28 @@ async function openTimeline(id,force){
       pilotEmpty("Выбери первый канал","В Telegram нажми «Интересно» или «Неинтересно» под публикацией. Канал попадёт в «На разбор», а его непрочитанные посты появятся здесь.","Открыть Telegram",()=>switchView(false));
       return;
     }
-    pilotStatus={threshold:page.threshold,queued:page.queued};
+    pilotStatus={};
     if(feedMode==="saved")posts.append(create("p","Закладки · сохранённые оригиналы","feedHint"));
     else if(feedMode==="review")posts.append(create("p","Здесь и прочитанные посты без оценки. Прогноз скрыт, прокрутка не отмечает прочитанным.","feedHint"));
-    else if(page.queued)posts.append(create("p","В очереди на ПК · "+page.queued,"feedHint"));
-    appendTimeline(page,id);
+    appendTimeline(page,id,true);
   }catch(e){
     if(id!==epoch)return;
     posts.replaceChildren();pilotEmpty("Лента недоступна","Не удалось получить публикации. Оценки сохранены.","Повторить",()=>switchView(true));
+    if(groupTopics()&&(!e.status||e.status>=500)){
+      const retry=()=>{
+        if(id!==epoch||!news)return;
+        if(canRead()&&document.hasFocus())switchView(true,true).catch(error);
+        else feedCheckTimer=setTimeout(retry,4000);
+      };
+      feedCheckTimer=setTimeout(retry,4000);
+    }
     throw e;
   }finally{clearTimeout(slow)}
 }
 function originalCard(m){
   const el=article(m);
+  if(groupTopics())feedObserver.observe(el);
+  el.dataset.date=m.published;
   const save=button("",async()=>{
     save.disabled=true;
     try{
@@ -3261,7 +3387,8 @@ function storyBlock(group){
   const split=button("Разделить",async()=>{
     await api("/api/pilot/split?event="+encodeURIComponent(lead.story),{});
     if(!section.isConnected)return;
-    section.replaceWith(...section.querySelectorAll("article"));
+    section.replaceWith(...section.querySelectorAll("article:not(.replyContext)"));
+    syncReplySeries();
     toast("Публикации разделены",async()=>{
       await api("/api/pilot/split?undo=true&event="+encodeURIComponent(lead.story),{});
       await switchView(true);
@@ -3275,8 +3402,138 @@ function storyBlock(group){
   section.append(actions);
   return section;
 }
-function appendTimeline(page,id){
+const seriesLoads=new Map();
+let seriesObserver,seriesHeight=0,seriesActive=0;
+function observeSeries(){
+  const height=sc.clientHeight;
+  if(!height||height===seriesHeight)return;
+  seriesHeight=height;
+  seriesObserver?.disconnect();
+  seriesObserver=new IntersectionObserver(entries=>{
+    for(const {target,isIntersecting} of entries){
+      const job=seriesLoads.get(target);
+      if(job)job.near=isIntersecting;
+    }
+    drainSeries();
+  },{root:sc,rootMargin:height*2+"px 0px"});
+  for(const el of seriesLoads.keys())seriesObserver.observe(el);
+}
+function queueSeries(cards){
+  for(const el of seriesLoads.keys()){
+    if(!el.isConnected){seriesObserver?.unobserve(el);seriesLoads.delete(el)}
+  }
+  for(const el of cards){
+    const m=el.message;
+    if(typeof m.replyRef!=="string"||!m.replyRef||Array.isArray(m.replySeries)||seriesLoads.has(el))continue;
+    seriesLoads.set(el,{m,ref:m.replyRef,source:m.source,id:epoch});
+    seriesObserver?.observe(el);
+  }
+  if(seriesLoads.size)observeSeries();
+}
+function drainSeries(){
+  if(document.hidden)return;
+  for(const [el,job] of seriesLoads){
+    const {id,m,ref,source}=job;
+    if(!el.isConnected||id!==epoch||el.message!==m||m.source!==source||m.replyRef!==ref||Array.isArray(m.replySeries)){
+      seriesObserver.unobserve(el);seriesLoads.delete(el);
+      continue;
+    }
+    if(job.result){
+      seriesLoads.delete(el);seriesObserver.unobserve(el);
+      const anchor=sc.scrollTop>0?[...posts.querySelectorAll("article")].find(card=>
+        !card.closest("[hidden]")&&card.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38):null;
+      const top=anchor?.getBoundingClientRect().top;
+      m.replySeries=job.result;
+      if(m.replySeries.length){
+        syncReplySeries();
+        if(anchor?.isConnected)sc.scrollTop+=anchor.getBoundingClientRect().top-top;
+        schedule();
+      }
+    }else if(job.near&&!job.started&&seriesActive<2&&!el.closest("[hidden]")){
+      job.started=true;seriesActive++;
+      api("/api/timeline?series="+encodeURIComponent(ref)).then(data=>{
+        job.result=Array.isArray(data?.replySeries)?data.replySeries:[];
+      }).catch(()=>{job.result=[]}).finally(()=>{seriesActive--;drainSeries()});
+    }
+  }
+}
+new ResizeObserver(()=>{if(seriesLoads.size)observeSeries()}).observe(sc);
+document.addEventListener("visibilitychange",drainSeries);
+// Keep context as separate reading units. Only primary cards belong to a story,
+// a topic count or a page of results. A later page can promote a context card.
+function syncReplySeries(){
+  if(!["all","selected"].includes(feedMode))return;
+  const cards=[...posts.querySelectorAll("article:not(.replyContext)")].filter(el=>!el.closest("[hidden]"));
+  const previous=new Map();
+  for(const el of posts.querySelectorAll(".replyContext"))previous.set(el.dataset.source+"/"+el.dataset.mid,el);
+  const claimed=new Set(feedKeys);
+  const series=cards.map(el=>{
+    const m=el.message;
+    const entries=new Map([[m.mid,m]]);
+    const related=Array.isArray(m.replySeries)?m.replySeries.slice(0,5):[];
+    for(const item of related){
+      if(item?.source===m.source&&item.mid&&!entries.has(item.mid))entries.set(item.mid,item);
+    }
+    return entries;
+  });
+  for(let i=0;i<cards.length;i++){
+    const first=cards[i],source=first.message.source;
+    const entries=series[i],main=new Map([[first.message.mid,first]]);
+    // Join only adjacent cards in the same topic or story.
+    while(cards[i+1]?.parentElement===first.parentElement&&cards[i+1].message.source===source){
+      const next=series[i+1];
+      if(![...next.keys()].some(mid=>entries.has(mid)))break;
+      const card=cards[++i];
+      main.set(card.message.mid,card);
+      for(const [mid,item] of next)entries.set(mid,item);
+    }
+    const rows=[];
+    for(const [mid,item] of entries){
+      const key=source+"/"+mid;
+      if(main.has(mid))rows.push(main.get(mid));
+      else if(!claimed.has(key)){
+        claimed.add(key);
+        const old=previous.get(key);
+        if(old?.message===item)previous.delete(key);
+        rows.push(old?.message===item?old:article(item,true));
+      }
+    }
+    rows.sort((a,b)=>a.message.published-b.message.published||Number(a.dataset.mid)-Number(b.dataset.mid));
+    let cursor=first;
+    for(const [index,row] of rows.entries()){
+      row.classList.toggle("replyNext",index>0);
+      row.classList.toggle("replyContinues",index<rows.length-1);
+      row.classList.toggle("replyDay",index>0&&
+        new Date(row.message.published*1000).toDateString()!==new Date(rows[index-1].message.published*1000).toDateString());
+      if(row!==cursor)first.parentElement.insertBefore(row,cursor);
+      cursor=row.nextElementSibling;
+    }
+  }
+  for(const el of previous.values()){
+    clearPhotos(el);
+    for(const media of el.querySelectorAll("video,audio"))unload(media);
+    el.remove();
+  }
+  queueSeries(cards);
+}
+function appendTimeline(page,id,first=false){
+    posts.querySelectorAll(":scope > .feedEmpty,:scope > .feedEnd,#moreFeed").forEach(el=>el.remove());
     pilotStatus.threshold=page.threshold;
+    pilotStatus.queued=page.queued;
+    if(first){
+      pilotStatus.signal=page.signal;
+      pilotStatus.warming=page.warming;
+      pilotStatus.retry=!!page.retry;
+      ui("warmingFeed")?.remove();
+      if(groupTopics()&&(page.warming||(!feedKeys.size&&!page.items.length&&page.retry))){
+        const hint=create("p",page.warming?"Проверяем каналы. Новые посты появятся автоматически.":"Загружаем публикации повторно…","feedHint");
+        hint.id="warmingFeed";posts.prepend(hint);
+      }
+      queueFeedCheck(id);
+    }else if(page.retry){
+      pilotStatus.retry=true;
+      queueFeedCheck(id);
+    }
     const groups=new Map();
     for(const m of page.items){
       const key=m.source+"/"+m.mid;
@@ -3286,30 +3543,40 @@ function appendTimeline(page,id){
       if(!groups.has(story))groups.set(story,[]);
       groups.get(story).push(m);
     }
+    if(groups.size)posts.querySelector(".topicEmpty")?.remove();
     for(const group of groups.values()){
       const block=storyBlock(group);
       if(groupTopics())placeTopic(block,group[0]);
       else posts.append(block);
     }
+    syncReplySeries();
     feedCursor=page.next;
     if(feedCursor){
       const more=button("Показать ещё",()=>moreTimeline(id));
       more.id="moreFeed";posts.append(more);
+      stageNext(id);
+    }else if(!feedKeys.size&&(pilotStatus.warming||pilotStatus.retry)){
+      // Leave the channel verification notice visible, without claiming the feed is empty.
     }else if(!feedKeys.size){
       const wait=pilotStatus.queued&&["selected","missed"].includes(feedMode);
       pilotEmpty(wait?"Посты в обработке":"Здесь пока нет новых публикаций",
-        wait?"После расчёта на компьютере обнови ленту. Все непрочитанные доступны в разделе «Все».":"Можно сменить тему или вернуться к списку каналов.",
+        wait?"Готовые публикации появятся автоматически. Непрочитанные уже доступны в разделе «Все».":"Можно сменить тему или вернуться к списку каналов.",
         wait?"Все непрочитанные":"Открыть Telegram",()=>wait?ui("modes").firstElementChild.click():switchView(false));
-    }else posts.append(button("Обновить ленту",()=>switchView(true,true)));
+    }else posts.append(button("Обновить ленту",()=>switchView(true,true),"feedEnd"));
     schedule();
 }
 async function moreTimeline(id){
   if(loading||id!==epoch||!feedCursor)return;
-  clearTimeout(feedPrefetch);
+  clearTimeout(feedPrefetch);feedPrefetch=0;
   loading=true;
   ui("moreFeed")?.remove();
   try{
-    const page=await api(timelineUrl(feedCursor));
+    const url=timelineUrl(feedCursor),slot=aheadPage;
+    aheadPage=null;
+    let page;
+    if(slot?.url===url&&slot.until>performance.now())page=await validatePage(await slot.request,id,url);
+    if(id!==epoch)return;
+    if(!page)page=await api(url);
     if(id!==epoch)return;
     appendTimeline(page,id);
   }catch(e){
