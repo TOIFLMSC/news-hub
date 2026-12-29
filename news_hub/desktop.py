@@ -8,6 +8,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+from . import handoff
 from .worker import post
 
 
@@ -20,7 +21,14 @@ def request(route, body):
     )
 
 
-def snapshot(call, folder, version):
+def save_examples(folder, kept):
+    path = folder / "examples.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf8")
+    tmp.replace(path)
+
+
+def snapshot(call, folder, version, *, defer=False):
     path = folder / "examples.json"
     old = json.loads(path.read_text("utf8")) if path.exists() else {}
     fresh = {}
@@ -38,9 +46,8 @@ def snapshot(call, folder, version):
         offset = reply["next"]
     kept = {k: old[k] for k in labels if k in old}
     kept.update(fresh)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf8")
-    tmp.replace(path)
+    if not defer:
+        save_examples(folder, kept)
     return [dict(meta[k], label=labels[k], body=text) for k, text in kept.items()]
 
 
@@ -52,8 +59,11 @@ def cycle(call, folder, root, name, device="cuda"):
     state = call("pulse", {"state": "running"})
     version = state["version"]
     current = {"version": version}
-    examples = snapshot(call, folder, version)
-    manifest = call("begin", current)
+    examples = snapshot(call, folder, version, defer=True)
+    params = dict(current)
+    if state.get("generation"):
+        params["generation"] = state["generation"]
+    manifest = call("begin", params)
     current["run"] = manifest["run"]
     if manifest.get("topicSchema") != 2:
         for example in examples:
@@ -61,7 +71,8 @@ def cycle(call, folder, root, name, device="cuda"):
                 example["broadTopic"] = example.pop("topic")
     cache = Cache(folder / "vectors.sqlite3")
     try:
-        cache.prune(manifest["keys"])
+        if state.get("generation") != manifest.get("generation"):
+            raise RuntimeError("server restarted during sync")
         ranker = Ranker(Encoder(root, name, device), cache, examples) if examples else None
         total = 0
         while True:
@@ -101,7 +112,10 @@ def cycle(call, folder, root, name, device="cuda"):
             elapsed=round(time.monotonic() - start, 3),
             peak=peak,
         )
-        call("publish", report)
+        published = call("publish", report)
+        if handoff.can_prune(state, manifest, published):
+            cache.prune(manifest["keys"])
+            save_examples(folder, {e["key"]: e["body"] for e in examples})
         print(f"Accepted {total}, examples {len(examples)}, peak {peak} MiB", flush=True)
         return report
     except Exception:

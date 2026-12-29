@@ -296,6 +296,8 @@ class Reader:
         self.active = set()
         self.excluded = set()
         self.checked = set()
+        self.completed_scans = set()
+        self.scan_tokens = {}
         self.due = {}
         self.paused = False
         self.full = set()
@@ -555,6 +557,10 @@ class Reader:
             with store.transaction(self.path) as db:
                 store.read_to(db, str(cid), e["last_read_inbox_message_id"])
 
+    def invalidate_scan(self, cid):
+        self.completed_scans.discard(cid)
+        self.scan_tokens.pop(cid, None)
+
     def changed_content(self, cid, mid):
         with store.transaction(self.path) as db:
             src = str(cid)
@@ -565,7 +571,11 @@ class Reader:
                 store._refresh(db)
             if cid not in self.active:
                 return
+            if cid in self.scan_tokens:
+                self.invalidate_scan(cid)
+                self.due[cid] = 0
             if invalidate_album(db, cid, mid):
+                self.invalidate_scan(cid)
                 self.due[cid] = 0
                 return
             # TDLib supplies the real edit_date on the message, not in this event.
@@ -577,6 +587,7 @@ class Reader:
                     "UPDATE scans SET cursor=0,high=0,synced=min(synced,?) WHERE source=?",
                     (mid - 1, str(cid)),
                 )
+                self.invalidate_scan(cid)
                 self.due[cid] = 0
 
     @staticmethod
@@ -588,6 +599,9 @@ class Reader:
         return bool(changes)
 
     def purge_deleted(self, cid, mids):
+        if cid in self.active and cid in self.scan_tokens:
+            self.invalidate_scan(cid)
+            self.due[cid] = 0
         src = str(cid)
         with store.transaction(self.path) as db:
             affected = set(mids)
@@ -600,6 +614,7 @@ class Reader:
                     affected.add(part[0])
                     corrected |= self.clear_annotations(db, [(src, part[0])])
                     if cid in self.active and invalidate_album(db, cid, mid):
+                        self.invalidate_scan(cid)
                         self.due[cid] = 0
             keys = [(src, mid) for mid in affected]
             graded = db.executemany("DELETE FROM ratings WHERE source=? AND mid=?", keys).rowcount
@@ -621,6 +636,7 @@ class Reader:
         self.forwards.revoke(cid)
         self.active.discard(cid)
         self.excluded.discard(cid)
+        self.invalidate_scan(cid)
         self.checked.discard(cid)
         self.due.pop(cid, None)
         with store.transaction(self.path) as db:
@@ -1072,7 +1088,13 @@ class Reader:
             await asyncio.sleep(0.45)
 
     async def scan(self, cid):
+        # Access to a channel is known before page one. Reconciliation must
+        # wait for the last committed page, including after edits in flight.
+        self.completed_scans.discard(cid)
+        token = self.scan_tokens[cid] = object()
         chat = await self.chat(cid)
+        if self.scan_tokens.get(cid) is not token:
+            return
         src = str(cid)
         boundary = chat.get("last_read_inbox_message_id")
         if chat.get("has_protected_content"):
@@ -1092,7 +1114,11 @@ class Reader:
         msgs = await albums.complete_edges(
             msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
         )
-        if cid not in self.active or self.tg.state != "ready":
+        if (
+            cid not in self.active
+            or self.tg.state != "ready"
+            or self.scan_tokens.get(cid) is not token
+        ):
             return
         if cursor:
             msgs = [m for m in msgs if m["id"] < cursor]
@@ -1110,6 +1136,12 @@ class Reader:
             if not row or not store.room(db, self.path):
                 return
             stop = max(row[0], synced)
+            latest = (chat.get("last_message") or {}).get("id", 0)
+            if not cursor and latest > max(stop, high):
+                # The first page does not yet cover the known head of history.
+                # Keep the old watermark and retry, even if TDLib returned [].
+                self.due[cid] = time.monotonic() + 15
+                return
             for parts in albums.groups(msgs):
                 if not all(eligible(x) and x["chat_id"] == cid for x in parts):
                     continue
@@ -1127,6 +1159,12 @@ class Reader:
             else:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
+        self.scan_tokens.pop(cid, None)
+        if low <= stop:
+            if latest > max(high, stop):
+                self.due[cid] = 0
+            else:
+                self.completed_scans.add(cid)
 
     async def examples(self, known, *, offset=0, semantic=False, topics=False, ads=False):
         with store.transaction(self.path) as db:
