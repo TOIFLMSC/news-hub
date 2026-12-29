@@ -551,6 +551,7 @@ def register(app, path, tg):
                 db.execute("""UPDATE jobs SET pending=1
                               WHERE (SELECT requested FROM pilot)=1
                               OR (source,mid) IN (SELECT source,mid FROM workset)""")
+                store.retire_imported(db)
             else:
                 db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
             db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))

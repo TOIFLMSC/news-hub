@@ -309,12 +309,49 @@ def mark(db, source, mid):
     db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
 
 
+def retire_imported(db):
+    """Only a published score with a matching paid import can leave the queue."""
+    if not db.execute("SELECT 1 FROM cloud_control WHERE id=1").fetchone():
+        return 0
+    now = int(time.time())
+    rows = db.execute(
+        """SELECT j.source,j.mid,p.revision FROM jobs j JOIN posts p USING(source,mid)
+           JOIN sources s ON s.id=j.source JOIN predictions t USING(source,mid,revision)
+           WHERE j.pending AND j.score IS NOT NULL
+           AND ((j.lease IS NULL AND j.expires IS NULL)
+             OR (j.lease IS NOT NULL AND j.expires<=?
+                 AND NOT EXISTS(SELECT 1 FROM running WHERE expires>?)))
+           AND s.active AND NOT s.excluded AND NOT p.seen AND p.mid>s.read_until
+           AND NOT EXISTS(SELECT 1 FROM workset w WHERE (w.source,w.mid)=(j.source,j.mid))
+           AND NOT EXISTS(SELECT 1 FROM staging st WHERE (st.source,st.mid)=(j.source,j.mid))
+           AND NOT EXISTS(SELECT 1 FROM cloud_topics ct WHERE (ct.source,ct.mid)=(j.source,j.mid))
+           AND NOT EXISTS(SELECT 1 FROM cloud_cache cc WHERE (cc.source,cc.mid)=(j.source,j.mid))""",
+        (now, now),
+    ).fetchall()
+    retired = 0
+    for source, mid, revision in rows:
+        key = pilot.token(source, mid, revision)
+        if db.execute(
+            """SELECT 1 FROM cloud_attempts WHERE id=?
+               UNION ALL SELECT 1 FROM cloud_cache WHERE id=? LIMIT 1""",
+            (key, key),
+        ).fetchone():
+            continue
+        if vision_meter.Meter.confirmed_request(db, key):
+            retired += db.execute(
+                "UPDATE jobs SET pending=0,lease=NULL,expires=NULL WHERE source=? AND mid=?",
+                (source, mid),
+            ).rowcount
+    return retired
+
+
 def _refresh(db):
     # Keep the last published feed available while the desktop is offline.
     pilot.invalidate(db)
     db.execute(
         "UPDATE jobs SET pending=1,lease=NULL,expires=NULL WHERE pending=0 OR lease IS NOT NULL"
     )
+    retire_imported(db)
 
 
 def rate(db, source, mid, label):

@@ -12,15 +12,19 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import albums, pilot
+from . import albums, pilot, store
 from .interactions import message_stamp, paid_post
-from .reader import combined, eligible, media
+from .reader import combined, eligible, media, original
 from .telegram import TelegramError
 from .vision_meter import Paused
 
 
 class Scope(BaseModel, extra="forbid"):
     scope: Literal["bench", "feed"]
+
+
+class RevisionAdvanced(Exception):
+    """The previous key is retired. Start over with the newly ingested original."""
 
 
 class Pick(Scope):
@@ -55,7 +59,7 @@ def candidates(db, scope, reader, address=None):
     if address:
         where += " AND p.source=? AND p.mid=?"
     rows = db.execute(
-        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending
+        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score
         FROM posts p JOIN sources s ON p.source=s.id
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN broad_topics b USING(source,mid,revision)
@@ -131,6 +135,7 @@ def with_album(db, r):
     result = dict(r, album=members)
     # Queue progress is not part of the original or its sharing proof.
     result.pop("pending", None)
+    result.pop("score", None)
     return result
 
 
@@ -169,13 +174,48 @@ def parent_record(path, row, mid, scope, existing=None):
         return with_album(db, r) if r else None
 
 
-async def material(path, reader, item, address, *, can_bill=True, local_proof=False):
+def check_original(path, reader, item, row, parts, version, *, local_proof, child=None):
+    """Only a newer, fully eligible original with the same membership may advance."""
+    if not local_proof or item.scope != "feed" or not parts:
+        return check_parts(parts, row)
+    revision = max(p.get("edit_date") or p["date"] for p in parts)
+    if revision <= row["revision"]:
+        return check_parts(parts, row)
+    require(check_parts(parts, {**row, "revision": revision}))
+    cid = int(row["source"])
+    with store.transaction(path) as db:
+        require(
+            reader.tg.state == "ready"
+            and getattr(reader.tg, "connection", "Ready") == "Ready"
+            and reader.content_versions.get(cid, 0) == version
+        )
+        target = (row["source"], row["mid"])
+        old_key = pilot.token(*target, row["revision"])
+        live = candidates(db, "feed", reader, target).get(old_key)
+        require(live)
+        if child:
+            address = (child["source"], child["mid"])
+            reply = candidates(db, "feed", reader, address).get(item.key)
+            require(reply and with_album(db, reply) == child)
+            require(parent_record(path, child, row["mid"], "feed", db) == row)
+        else:
+            require(with_album(db, live) == row)
+        require(store.room(db, path))
+        original(db, parts)
+    reader.vision_proofs.pop(old_key, None)
+    reader.vision_proofs.pop(item.key, None)
+    raise RevisionAdvanced
+
+
+async def material(
+    path, reader, item, address, *, can_bill=True, local_proof=False, metadata_only=False
+):
     row = record(path, reader, item, address)
     cid = int(row["source"])
     address = (row["source"], row["mid"])
     version = reader.content_versions.get(cid, 0)
     parts = await reader.parts(await reader.message(cid, row["mid"]))
-    share = check_parts(parts, row)
+    share = check_original(path, reader, item, row, parts, version, local_proof=local_proof)
     require(share or item.scope == "feed")
     parent = albums.parent(parts)
     prior = parent_record(path, row, parent, item.scope)
@@ -183,9 +223,11 @@ async def material(path, reader, item, address, *, can_bill=True, local_proof=Fa
     share_parent = False
     if prior and share:
         parent_parts = await reader.parts(await reader.message(cid, prior["mid"]))
-        share_parent = check_parts(parent_parts, prior)
-        require(share_parent or item.scope == "feed")
         require(parent in {p["id"] for p in parent_parts})
+        share_parent = check_original(
+            path, reader, item, prior, parent_parts, version, local_proof=local_proof, child=row
+        )
+        require(share_parent or item.scope == "feed")
     files = []
     total = 0
     for part in parts:
@@ -223,6 +265,8 @@ async def material(path, reader, item, address, *, can_bill=True, local_proof=Fa
         )
 
     current()
+    if metadata_only:
+        return {"valid": True}
     if item.scope == "feed":
         old = reader.vision_proofs.get(item.key)
         if old and old[1] != stamp:
