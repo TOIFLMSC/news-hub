@@ -18,6 +18,7 @@ import uvicorn
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
+from news_hub import store
 from news_hub.api import create_app
 from news_hub.portal import AccountStep, CodeStep, PinStep, Setup
 from news_hub.protection import DAY, TRUST, Owner, required
@@ -366,6 +367,101 @@ class AccessTests(unittest.TestCase):
         self.request(url, 409, dict(change, cents=50), **a)
         self.assertEqual(json.loads(self.request(url, **a)[1])["revision"], 1)
         self.assertEqual(json.loads(self.request(url, **a)[1])["cents"], 0)
+
+    def test_categorization_settings_and_versioned_rollback(self):
+        url = "/api/settings/categorization"
+        undo = url + "/rollback"
+        change = {"expectedVersion": "v2"}
+        with store.transaction(self.path) as db:
+            db.execute("CREATE TABLE fixture(version TEXT)")
+            db.execute("INSERT INTO fixture VALUES ('v2')")
+
+        self.app.state.cloud = SimpleNamespace()
+        snapshot = {
+            "baseVersion": "v1",
+            "rules": ["Тестовое правило"],
+            "state": "waiting",
+            "reason": "waiting",
+            "nextScan": 1765101000,
+            "decisions": 19,
+            "totalDecisions": 27,
+            "errors": [{"before": "economy", "after": "politics", "count": 4}],
+            "history": [{
+                "id": 1, "created": 1765001000, "before": "economy", "after": "politics",
+                "baseline": "v1", "candidate": "v2", "state": "applied", "reason": "improved",
+                "rule": "Тестовое правило", "controls": "test-set",
+                "completed": 1765001100, "calls": 3, "spent": 0.04,
+                "reserved": 0.05, "elapsed": 12.5,
+                "scores": {"sol": {"paired": 12, "fixed": 2}, "luna": {"paired": 9, "fixed": 0}},
+            }],
+            "budget": {
+                "analysis": {"spent": 0.23, "reserved": 0, "calls": 1},
+                "evaluation": {"spent": 0.15, "reserved": 0.05, "calls": 2},
+                "limit": 4,
+            },
+        }
+
+        allowed = False
+
+        def status(db, cloud):
+            self.assertTrue(db.in_transaction)
+            self.assertIs(cloud, self.app.state.cloud)
+            version = db.execute("SELECT version FROM fixture").fetchone()[0]
+            return dict(
+                snapshot, activeVersion=version, rules=snapshot["rules"] if version == "v2" else [],
+                history=[dict(snapshot["history"][0])], rollbackAllowed=allowed and version == "v2",
+            )
+
+        def active(db, cloud):
+            return [{"baseline": "v1"}] if status(db, cloud)["rules"] else []
+
+        def rollback(db, cloud, expected):
+            if not allowed or status(db, cloud)["activeVersion"] != expected:
+                raise HTTPException(409)
+            db.execute("UPDATE fixture SET version='v1'")
+            return "v1"
+
+        module = SimpleNamespace(
+            status=status, active=active, rollback=rollback, evidence=lambda db, trial: {1, 2, 3},
+            prompt_controls=SimpleNamespace(controls=lambda: ("test-set", {})),
+        )
+        with patch("news_hub.categorization.learning", return_value=module):
+            self.start()
+            self.request(url, 401)
+            self.request(undo, 401, change)
+            a, _ = self.unlock(self.codes[1])
+            self.request(url, 401, Cookie=a["Cookie"])
+            self.request(undo, 401, change, Cookie=a["Cookie"])
+            self.request(undo, 403, change, Origin="https://other.example.org", **a)
+            self.request(undo, 403, change, **(a | {"X-Hub": "0"}))
+            self.request(undo, 404, **a)
+            self.request(url, 404, change, **a)
+            for value in (None, True, 2, "", "v 2", "x" * 129):
+                self.request(undo, 422, {"expectedVersion": value}, **a)
+            self.request(undo, 422, dict(change, target="v1"), **a)
+            history = [dict(snapshot["history"][0], examples=3)]
+            initial = dict(
+                snapshot, activeVersion="v2", rollbackVersion="v1", rollbackAllowed=True,
+                history=history,
+            )
+            blocked = dict(initial, rollbackAllowed=False, rollbackVersion=None)
+            self.assertEqual(json.loads(self.request(url, **a)[1]), blocked)
+            self.request(undo, 409, change, **a)
+            allowed = True
+            self.assertEqual(json.loads(self.request(url, **a)[1]), initial)
+            updated = dict(
+                initial, activeVersion="v1", rules=[], rollbackVersion=None, rollbackAllowed=False
+            )
+            self.assertEqual(json.loads(self.request(undo, body=change, **a)[1]), updated)
+            self.request(undo, 409, change, **a)
+            self.assertEqual(json.loads(self.request(url, **a)[1]), updated)
+            module.prompt_controls.controls = lambda: ("revised-set", {})
+            previous = json.loads(self.request(url, **a)[1])["history"][0]
+            self.assertEqual(previous["controls"], "test-set")
+            self.assertIsNone(previous["scores"])
+            self.request("/access/lock", body={}, **a)
+            self.request(url, 401, **a)
+            self.request(undo, 401, change, **a)
 
     def test_public_surface(self):
         self.start()

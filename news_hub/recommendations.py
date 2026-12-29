@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import albums, cloud, handoff, pilot, store
+from . import albums, cloud, handoff, pilot, prompt_memory, store
 from .interactions import message_stamp
 from .reader import combined, eligible, original
 from .reply_series import Series, editable_series, filter_quote
@@ -255,12 +255,13 @@ def register(app, path, tg):
 
     @app.post("/api/pilot/topic")
     async def topic(change: Change):
+        if len({(item.source, item.mid) for item in change.items}) != len(change.items):
+            raise HTTPException(409, "Публикация повторяется.")
         if change.series:
             if (
                 not tg
                 or len(change.items) < 2
                 or len({item.source for item in change.items}) != 1
-                or len({item.mid for item in change.items}) != len(change.items)
                 or any(
                     not item.stamp or "expected" not in item.model_fields_set
                     for item in change.items
@@ -270,8 +271,9 @@ def register(app, path, tg):
         elif len(change.items) > 8:
             raise HTTPException(422)
         valid, verified = await check_originals(change.items)
-        changed = False
+        changed = []
         with store.transaction(path) as db:
+            previous = prompt_memory.previous(db, app.state.cloud, change)
             if change.series and not editable_series(db, verified.values()):
                 raise HTTPException(409, "Состав серии изменился. Обнови ленту.")
             for item in change.items:
@@ -348,7 +350,7 @@ def register(app, path, tg):
                 if row[0] == item.category and broad == bool(row[2]):
                     continue
                 db.execute("DELETE FROM broad_topics WHERE source=? AND mid=?", key[:2])
-                changed = True
+                changed.append(item)
                 if item.category is None:
                     db.execute("DELETE FROM corrections WHERE source=? AND mid=?", key[:2])
                     if change.series:
@@ -365,7 +367,10 @@ def register(app, path, tg):
                         )
                 else:
                     db.execute(
-                        "INSERT OR REPLACE INTO corrections VALUES(?,?,?,?)", (*key, item.category)
+                        """INSERT INTO corrections VALUES(?,?,?,?)
+                           ON CONFLICT(source,mid) DO UPDATE SET
+                           revision=excluded.revision,category=excluded.category""",
+                        (*key, item.category),
                     )
                     if broad:
                         db.execute(
@@ -376,6 +381,7 @@ def register(app, path, tg):
                     (item.category or row[1], *key[:2]),
                 )
             if changed:
+                prompt_memory.record(db, app.state.cloud, change, verified, changed, previous)
                 store._refresh(db)
             if change.series:
                 return pilot.series_topics(

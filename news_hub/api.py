@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import cloud, recommendations, store
+from . import categorization, cloud, recommendations, store
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
 from .telegram import Telegram, TelegramError, parameters
@@ -68,6 +68,7 @@ def create_app(path, revision, telegram=None):
 
     vision_source.register(app, path, tg)
     runner = cloud.register(app, path, tg)
+    categorization.register(app, path)
     tokens = {k: os.getenv(f"NEWS_HUB_{k}_TOKEN", "") for k in ("UI", "WORKER")}
     if tokens["UI"] and tokens["UI"] == tokens["WORKER"]:
         raise RuntimeError("separate credentials required")

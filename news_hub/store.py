@@ -66,6 +66,70 @@ CREATE TRIGGER IF NOT EXISTS cloud_retire AFTER DELETE ON jobs BEGIN
 END;
 PRAGMA user_version=1;
 """
+
+PROMPT_SCHEMA = """
+-- The billing identity is independent of the exact instruction revision.
+CREATE TABLE IF NOT EXISTS prompt_calls(
+ request TEXT PRIMARY KEY REFERENCES calls(id), version TEXT NOT NULL, examples INTEGER NOT NULL);
+-- Short-lived provenance must survive retirement of the job and its cache.
+CREATE TABLE IF NOT EXISTS prompt_origins(
+ source TEXT NOT NULL, mid INTEGER NOT NULL, revision INTEGER NOT NULL,
+ parent INTEGER, created INTEGER NOT NULL, data BLOB NOT NULL, parts TEXT NOT NULL,
+ PRIMARY KEY(source,mid));
+CREATE TABLE IF NOT EXISTS prompt_pending(
+ id TEXT NOT NULL, stamp TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(id,stamp));
+CREATE TRIGGER IF NOT EXISTS prompt_cache_retired AFTER DELETE ON cloud_cache BEGIN
+ DELETE FROM prompt_pending WHERE id=OLD.id AND stamp=OLD.stamp;
+END;
+CREATE INDEX IF NOT EXISTS prompt_origin_parent ON prompt_origins(source,parent);
+CREATE TABLE IF NOT EXISTS prompt_decisions(
+ id TEXT PRIMARY KEY, source TEXT NOT NULL, created INTEGER NOT NULL, data BLOB NOT NULL,
+ category TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS prompt_recent ON prompt_decisions(created DESC);
+CREATE TABLE IF NOT EXISTS prompt_members(
+ source TEXT NOT NULL, mid INTEGER NOT NULL, revision INTEGER NOT NULL, parent INTEGER,
+ decision TEXT NOT NULL REFERENCES prompt_decisions ON DELETE CASCADE, parts TEXT NOT NULL,
+ PRIMARY KEY(source,mid));
+CREATE INDEX IF NOT EXISTS prompt_group ON prompt_members(decision);
+CREATE INDEX IF NOT EXISTS prompt_parent ON prompt_members(source,parent);
+CREATE TABLE IF NOT EXISTS prompt_trials(
+ id TEXT PRIMARY KEY, created INTEGER NOT NULL, parent TEXT, baseline TEXT NOT NULL,
+ controls TEXT NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL, state TEXT NOT NULL,
+ reason TEXT, action TEXT, subject TEXT, candidate TEXT, completed INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_running ON prompt_trials((1))
+ WHERE state IN ('analyzing','checking');
+CREATE TABLE IF NOT EXISTS prompt_evidence(
+ trial TEXT NOT NULL REFERENCES prompt_trials, decision TEXT NOT NULL,
+ PRIMARY KEY(trial,decision));
+CREATE INDEX IF NOT EXISTS prompt_used ON prompt_evidence(decision);
+CREATE TABLE IF NOT EXISTS prompt_work(
+ request TEXT PRIMARY KEY REFERENCES calls(id), trial TEXT NOT NULL REFERENCES prompt_trials,
+ phase TEXT NOT NULL, route TEXT NOT NULL, item INTEGER NOT NULL, label TEXT, uncertain INTEGER);
+CREATE INDEX IF NOT EXISTS prompt_work_order ON prompt_work(trial,route,item,phase);
+CREATE TABLE IF NOT EXISTS prompt_schedule(
+ id INTEGER PRIMARY KEY CHECK(id=1), next_scan INTEGER NOT NULL, reason TEXT NOT NULL);
+INSERT OR IGNORE INTO prompt_schedule VALUES(1,0,'waiting');
+CREATE TRIGGER IF NOT EXISTS prompt_correction_removed AFTER DELETE ON corrections BEGIN
+ DELETE FROM prompt_decisions WHERE id IN
+   (SELECT decision FROM prompt_members WHERE source=OLD.source AND mid=OLD.mid);
+END;
+CREATE TRIGGER IF NOT EXISTS prompt_correction_changed AFTER UPDATE ON corrections BEGIN
+ DELETE FROM prompt_decisions WHERE id IN
+   (SELECT decision FROM prompt_members WHERE source=OLD.source AND mid=OLD.mid);
+END;
+CREATE TRIGGER IF NOT EXISTS prompt_source_revoked AFTER UPDATE ON sources
+WHEN NEW.excluded OR NOT NEW.active BEGIN
+ DELETE FROM prompt_origins WHERE source=OLD.id;
+ DELETE FROM prompt_decisions WHERE source=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS prompt_revision_changed AFTER UPDATE OF revision ON posts
+WHEN NEW.revision!=OLD.revision BEGIN
+ DELETE FROM prompt_origins WHERE source=OLD.source AND (mid=OLD.mid OR parent=OLD.mid);
+ DELETE FROM prompt_decisions WHERE id IN
+   (SELECT decision FROM prompt_members WHERE source=OLD.source AND parent=OLD.mid);
+END;
+"""
+
 LABELS = {"like", "dislike", "topic", "repeat", "style", "ad"}
 
 
@@ -114,7 +178,27 @@ def migrate(path):
     with closing(sqlite3.connect(path)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
             raise ValueError("unsupported schema")
-        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + "COMMIT;")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + PROMPT_SCHEMA)
+        # Older writers can replace a correction without firing a DELETE trigger.
+        # Legacy snapshots lack a verifiable target or the complete album membership.
+        for table, field in (
+            ("prompt_decisions", "category"),
+            ("prompt_origins", "parts"),
+            ("prompt_members", "parts"),
+        ):
+            if field not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
+        db.execute("DELETE FROM prompt_origins WHERE parts IS NULL")
+        db.execute(
+            """DELETE FROM prompt_decisions WHERE category IS NULL OR id IN (
+               SELECT m.decision FROM prompt_members m
+               JOIN prompt_decisions d ON d.id=m.decision
+               LEFT JOIN corrections c USING(source,mid,revision)
+               LEFT JOIN broad_topics b USING(source,mid,revision)
+               WHERE m.parts IS NULL OR c.category IS NOT d.category OR b.mid IS NOT NULL)"""
+        )
+        db.commit()
 
 
 @contextmanager
@@ -178,6 +262,21 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         _enqueue(db, source, mid)
 
 
+def invalidate_prompt(db, source, mid):
+    # A Telegram edit or permanent deletion can arrive after read compaction.
+    db.execute(
+        """DELETE FROM prompt_origins WHERE source=? AND
+           (mid=? OR parent=? OR ? IN (SELECT value FROM json_each(parts)))""",
+        (source, mid, mid, mid),
+    )
+    db.execute(
+        """DELETE FROM prompt_decisions WHERE id IN
+           (SELECT decision FROM prompt_members WHERE source=? AND
+            (mid=? OR parent=? OR ? IN (SELECT value FROM json_each(parts))))""",
+        (source, mid, mid, mid),
+    )
+
+
 def read_to(db, source, boundary):
     previous = db.execute("SELECT read_until FROM sources WHERE id=?", (source,)).fetchone()
     if previous and previous[0] is not None and previous[0] >= boundary:
@@ -226,6 +325,7 @@ def rate(db, source, mid, label):
     if label not in LABELS:
         raise ValueError("unknown signal")
     if label == "ad":
+        invalidate_prompt(db, source, mid)
         db.execute("DELETE FROM ad_exceptions WHERE source=? AND mid=?", (source, mid))
     state = db.execute("SELECT excluded FROM sources WHERE id=?", (source,)).fetchone()
     if state and state["excluded"]:

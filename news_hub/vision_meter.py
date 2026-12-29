@@ -21,6 +21,10 @@ DOLLAR = 10**9
 LIMITS = {"probe": DOLLAR, "bench": 10 * DOLLAR, "feed": 40 * DOLLAR}
 
 
+def improvement_cap(cap):
+    return min(4 * DOLLAR, cap // 10)
+
+
 class Paused(RuntimeError):
     pass
 
@@ -47,7 +51,49 @@ class Meter:
             )
         )
 
-    def reserve(self, kind, identifier, body, identity=None):
+    def check_limit(self, db, kind, month, extra, work):
+        if db.execute("SELECT 1 FROM calls WHERE cost>reserved").fetchone():
+            raise Paused("rate_check")
+        cap = self.feed_limit(db) if kind == "feed" and self.feed_limit else LIMITS[kind]
+        totals = dict(
+            db.execute(
+                """SELECT kind,sum(coalesce(cost,reserved)) FROM calls
+                   WHERE kind!='feed' OR month=? GROUP BY kind""",
+                (month,),
+            )
+        )
+        used = totals.get(kind, 0)
+        if kind == "bench":
+            used += totals.get("probe", 0)
+        if used + extra > cap or (
+            kind == "probe" and used + totals.get("bench", 0) + extra > LIMITS["bench"]
+        ):
+            raise Paused("budget")
+        if work:
+            spent = db.execute(
+                """SELECT coalesce(sum(coalesce(cost,reserved)),0)
+                   FROM prompt_work JOIN calls ON id=request WHERE month=?""",
+                (month,),
+            ).fetchone()[0]
+            if spent + extra > improvement_cap(cap):
+                raise Paused("improvement_budget")
+
+    def confirm_reservation(self, identifier, kind, work):
+        # Re-read the current limit after the last permission check. The
+        # committed reservation already participates in both sums.
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            month = datetime.now(UTC).strftime("%Y-%m")
+            if not db.execute(
+                """SELECT 1 FROM calls WHERE id=? AND month=? AND kind=?
+                   AND state='pending' AND cost IS NULL""",
+                (identifier, month, kind),
+            ).fetchone():
+                raise Paused("budget")
+            self.check_limit(db, kind, month, 0, work)
+            db.commit()
+
+    def reserve(self, kind, identifier, body, identity=None, *, prompt=None, work=None):
         if self.paused() or kind not in LIMITS:
             raise Paused("paused")
         model = body["model"]
@@ -55,30 +101,17 @@ class Meter:
         # UTF-8 byte bound on user text and schema, extra framing margin and a
         # conservative allowance per 1024px still. Reasoning counts in output.
         upper = 8192 + len(body["input"][0]["content"][0]["text"].encode()) + 8192 * frames
+        upper += len(body.get("instructions", "").encode())
         pi, _, po = vision.PRICES[model]
         reserved = upper * pi + body["max_output_tokens"] * po
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM calls WHERE id=?", (identifier,)).fetchone():
                 raise Paused("duplicate")
-            if db.execute("SELECT 1 FROM calls WHERE cost>reserved").fetchone():
-                raise Paused("rate_check")
             month = datetime.now(UTC).strftime("%Y-%m")
-            cap = self.feed_limit(db) if kind == "feed" and self.feed_limit else LIMITS[kind]
-            totals = dict(
-                db.execute(
-                    """SELECT kind,sum(coalesce(cost,reserved)) FROM calls
-                WHERE kind!='feed' OR month=? GROUP BY kind""",
-                    (month,),
-                )
-            )
-            used = totals.get(kind, 0)
-            if kind == "bench":
-                used += totals.get("probe", 0)
-            if used + reserved > cap or (
-                kind == "probe" and used + totals.get("bench", 0) + reserved > LIMITS["bench"]
-            ):
-                raise Paused("budget")
+            if work and (kind != "feed" or identity or not prompt):
+                raise ValueError("invalid improvement route")
+            self.check_limit(db, kind, month, reserved, work)
             db.execute(
                 """INSERT INTO calls(id,kind,month,model,started,frames,reserved)
                        VALUES(?,?,?,?,?,?,?)""",
@@ -86,6 +119,17 @@ class Meter:
             )
             if identity:
                 db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (identifier, *identity))
+            if prompt:
+                db.execute(
+                    "INSERT INTO prompt_calls VALUES(?,?,?)",
+                    (identifier, prompt.version, len(prompt.decisions)),
+                )
+            if work:
+                db.execute(
+                    """INSERT INTO prompt_work(request,trial,phase,route,item)
+                       VALUES(?,?,?,?,?)""",
+                    (identifier, *work),
+                )
             db.commit()
 
     @staticmethod
@@ -132,26 +176,35 @@ class Meter:
         *,
         stage=None,
         identity=None,
+        prompt=None,
+        work=None,
     ):
         if stage is not None and kind != "feed":
             raise ValueError("only the feed may stage results")
-        body = vision.payload(model, post)
-        if self.instructions:
+        rule = work and work.phase == "analysis"
+        body = vision.rule_payload(model, post) if rule else vision.payload(model, post)
+        if prompt:
+            body["instructions"] = prompt.instructions
+        elif self.instructions:
             body["instructions"] = self.instructions
         identifier = self.identifier(kind, tag, model)
         if not valid():
             raise Paused("revoked")
-        self.reserve(kind, identifier, body, identity)
+        self.reserve(kind, identifier, body, identity, prompt=prompt, work=work)
         started = time.perf_counter()
         state = "unknown"
         actual = None
         usage = (None,) * 5
         result = None
         try:
-            if self.paused() or not valid():
+            try:
+                if self.paused() or not valid():
+                    raise Paused("cancelled")
+                self.confirm_reservation(identifier, kind, work)
+            except Paused:
                 state = "cancelled"
                 usage = (0,) * 5
-                raise Paused("cancelled")
+                raise
             status, answer = transport(key, body)
             if status != 200:
                 state = f"http_{status}"
@@ -171,7 +224,7 @@ class Meter:
                 raise vision.Invalid(state)
             usage = vision.billed(model, answer)
             actual = answer["model"]
-            result = vision.parse(answer, post)
+            result = vision.parse_rule(answer) if rule else vision.parse(answer, post)
             # A feed answer must reach disk before any more network I/O.
             # Its source stamp is checked again before it may be used.
             if stage is None and not valid():

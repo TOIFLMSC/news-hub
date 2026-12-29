@@ -169,7 +169,7 @@ def parent_record(path, row, mid, scope, existing=None):
         return with_album(db, r) if r else None
 
 
-async def material(path, reader, item, address, *, can_bill=True):
+async def material(path, reader, item, address, *, can_bill=True, local_proof=False):
     row = record(path, reader, item, address)
     cid = int(row["source"])
     address = (row["source"], row["mid"])
@@ -261,7 +261,7 @@ async def material(path, reader, item, address, *, can_bill=True):
         require(len(blob) == size)
         photos.append(base64.b64encode(blob).decode("ascii"))
     current()
-    return {
+    material = {
         "text": combined(parts),
         "parent": combined(parent_parts) if share_parent else "",
         "photos": photos,
@@ -269,6 +269,10 @@ async def material(path, reader, item, address, *, can_bill=True):
         "key": item.key,
         "author": pilot.token(row["source"]),
     }
+    if local_proof:
+        material["original_stamp"] = message_stamp(parts)
+        material["parent_stamp"] = message_stamp(parent_parts) if parent_parts else None
+    return material
 
 
 def valid_rows(path, db, tg, stamps):
