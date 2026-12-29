@@ -11,10 +11,10 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import pilot, store
+from . import albums, pilot, store
 from .interactions import message_stamp
 from .reader import combined, eligible, original
-from .reply_series import Series, filter_quote
+from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
@@ -30,10 +30,12 @@ class Original(BaseModel):
 
 class Correction(Original):
     category: pilot.Topic | None
+    expected: pilot.Topic | None = None
 
 
 class Change(BaseModel):
-    items: list[Correction] = Field(min_length=1, max_length=8)
+    items: list[Correction] = Field(min_length=1, max_length=32)
+    series: Literal["all", "selected"] | None = None
 
 
 class Version(BaseModel):
@@ -210,9 +212,25 @@ def register(app, path, tg):
 
     @app.post("/api/pilot/topic")
     async def topic(change: Change):
+        if change.series:
+            if (
+                not tg
+                or len(change.items) < 2
+                or len({item.source for item in change.items}) != 1
+                or len({item.mid for item in change.items}) != len(change.items)
+                or any(
+                    not item.stamp or "expected" not in item.model_fields_set
+                    for item in change.items
+                )
+            ):
+                raise HTTPException(409, "Состав серии изменился. Обнови ленту.")
+        elif len(change.items) > 8:
+            raise HTTPException(422)
         valid, verified = await check_originals(change.items)
         changed = False
         with store.transaction(path) as db:
+            if change.series and not editable_series(db, verified.values()):
+                raise HTTPException(409, "Состав серии изменился. Обнови ленту.")
             for item in change.items:
                 key = (item.source, item.mid, item.revision)
                 if tg:
@@ -228,9 +246,34 @@ def register(app, path, tg):
                     if state[0] != item.revision:
                         # Telegram may have advanced the inbox boundary and compacted the
                         # row while its card was open. Never requeue a retired original.
+                        if change.series and state[0] is None and item.category is None:
+                            if item.expected is not None:
+                                raise HTTPException(409, "Тему серии уже изменили. Обнови ленту.")
+                            continue
                         if not store.room(db, path):
                             raise HTTPException(507)
-                        original(db, verified[key[:2]])
+                        if change.series and state[0] is None:
+                            # Missing context is feedback only. Do not enqueue or mark it read.
+                            parts = verified[key[:2]]
+                            db.execute(
+                                "INSERT INTO posts(source,mid,revision,published,body) VALUES(?,?,?,?,'')",
+                                (*key, parts[0]["date"]),
+                            )
+                            db.execute(
+                                "INSERT INTO tags VALUES(?,?,?)",
+                                (*key[:2], int(parts[-1]["content"]["@type"] != "messageText")),
+                            )
+                            if albums.key(parts[-1]):
+                                for part in parts:
+                                    if not db.execute(
+                                        "INSERT OR IGNORE INTO album_parts VALUES(?,?,?)",
+                                        (item.source, part["id"], item.mid),
+                                    ).rowcount:
+                                        raise HTTPException(
+                                            409, "Состав альбома изменился. Обнови ленту."
+                                        )
+                        else:
+                            original(db, verified[key[:2]])
                         if state[1] or item.mid <= (state[2] or 0):
                             store.mark(db, *key[:2])
                 row = db.execute(
@@ -245,11 +288,25 @@ def register(app, path, tg):
                 ).fetchone()
                 if not row:
                     raise HTTPException(409, "Публикация изменилась. Обнови ленту.")
+                if change.series and row[0] != item.expected:
+                    raise HTTPException(409, "Тему серии уже изменили. Обнови ленту.")
                 if row[0] == item.category:
                     continue
                 changed = True
                 if item.category is None:
                     db.execute("DELETE FROM corrections WHERE source=? AND mid=?", key[:2])
+                    if change.series:
+                        # An empty feedback-only row would block a future scan of this revision.
+                        db.execute(
+                            """DELETE FROM posts WHERE (source,mid,revision)=(?,?,?)
+                            AND NOT seen AND body='' AND NOT EXISTS(
+                              SELECT 1 FROM jobs WHERE source=posts.source AND mid=posts.mid)
+                            AND NOT EXISTS(
+                              SELECT 1 FROM annotations WHERE source=posts.source AND mid=posts.mid)
+                            AND NOT EXISTS(
+                              SELECT 1 FROM ratings WHERE source=posts.source AND mid=posts.mid)""",
+                            key,
+                        )
                 else:
                     db.execute(
                         "INSERT OR REPLACE INTO corrections VALUES(?,?,?,?)", (*key, item.category)
@@ -260,6 +317,14 @@ def register(app, path, tg):
                 )
             if changed:
                 store._refresh(db)
+            if change.series:
+                return pilot.series_topics(
+                    db,
+                    change.series,
+                    valid,
+                    change.items[0].source,
+                    [item.mid for item in change.items],
+                )
         return {"ok": True}
 
     @app.post("/api/pilot/bookmark")

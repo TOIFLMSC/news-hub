@@ -2876,8 +2876,13 @@ async function writeFeed(path,body){
     sourceVersion++;
   }
 }
+function mountedFeedKeys(){
+  return [...posts.querySelectorAll("article:not(.replyContext)")].map(el=>el.message?.feedKey)
+    .filter(Boolean).slice(0,320).join("");
+}
 function timelineUrl(cursor=""){
-  const params=new URLSearchParams({mode:feedMode,category:feedCategory,cursor,order:topicOrder.join(",")});
+  const params=new URLSearchParams({mode:feedMode,category:feedCategory,cursor:cursor.rewind?"":cursor,order:topicOrder.join(",")});
+  if(cursor.rewind)params.set("omit",mountedFeedKeys());
   if(groupTopics())params.set("batch",cursor?"12":"4");
   return "/api/timeline?"+params;
 }
@@ -2908,8 +2913,7 @@ async function checkFeed(id){
     loading=true;
     try{
       // Rewind the cursor when earlier topics become available, excluding mounted posts.
-      const known=[...posts.querySelectorAll("article:not(.replyContext)")].map(el=>el.message?.feedKey)
-        .filter(Boolean).slice(0,320).join("");
+      const known=mountedFeedKeys();
       const page=await api(timelineUrl()+"&omit="+known+(pilotStatus.retry?"":"&prefetch=true"));
       if(!ready())return;
       const anchor=sc.scrollTop>0?[...posts.querySelectorAll("article")].find(el=>
@@ -3151,28 +3155,103 @@ function topicButtonLabel(b,m){
   b.title="Изменить тему"+(m.manualTopic?" · выбрана вручную":"");
   b.setAttribute("aria-label",b.title+" · "+b.textContent);
 }
+function refreshSeriesTopics(items,labels,{topicCounts:counts,topics},original){
+  // A context row can become a primary card while the request is in flight.
+  const changes=new Map(items.map((m,i)=>[m.source+"/"+m.mid,{m,label:labels[i]}]));
+  const blocks=new Set(),sections=new Set();
+  const update=m=>{
+    const change=changes.get(m.source+"/"+m.mid);
+    if(!change||change.m.revision!==m.revision)return false;
+    m.manualTopic=change.label;
+    return true;
+  };
+  for(const card of posts.querySelectorAll("article:not(.replyContext)")){
+    const m=card.message;
+    for(const entry of m.replySeries||[])update(entry);
+    if(update(m))blocks.add(card.closest(".story")||card);
+  }
+  const anchor=[...posts.querySelectorAll("article:not(.replyContext)")].find(card=>
+    !card.closest("[hidden]")&&!blocks.has(card.closest(".story")||card)&&
+    card.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38);
+  const top=anchor?.getBoundingClientRect().top;
+  for(const block of blocks){
+    const cards=block.matches("article")?[block]:[...block.querySelectorAll("article:not(.replyContext)")];
+    const first=cards[0].message;
+    const resolved=cards.find(c=>c.message.source===items[0].source&&topics?.[c.message.mid]);
+    const topic=resolved?topics[resolved.message.mid]:
+      cards.find(c=>c.message.manualTopic)?.message.manualTopic||first.predicted||original;
+    sections.add(block.closest(".topicSection"));
+    for(const card of cards){
+      card.message.category=topic;
+      topicButtonLabel(card.querySelector(".editTopic"),card.message);
+    }
+    if(feedCategory==="all")placeTopic(block,first);
+    else{
+      block.hidden=topic!==feedCategory;
+      if(block.hidden)for(const media of block.querySelectorAll("audio,video"))media.pause();
+    }
+  }
+  if(counts){topicCounts=counts;drawPriorities()}
+  // Make restored anchors visible before rebuilding their context.
+  for(const section of sections)section.hidden=false;
+  syncReplySeries();
+  posts.querySelector(".topicEmpty")?.remove();
+  for(const section of sections){
+    if(section.querySelector(":scope > :is(article,.story):not([hidden],.replyContext)"))section.hidden=false;
+    else if(feedCategory==="all")section.remove();
+    else{
+      section.hidden=true;
+      if(!feedCursor)section.after(create("p","В этой теме больше нет публикаций.","topicEmpty feedHint"));
+    }
+  }
+  if(anchor?.isConnected)sc.scrollTop+=anchor.getBoundingClientRect().top-top;
+  schedule();
+}
 function chooseTopic(el){
+  const job=seriesLoads.get(el);
+  if(job){
+    job.near=true;
+    job.openTopic=dialogRun;
+    drainSeries();
+    return;
+  }
   const block=el.closest(".story")||el;
-  const cards=block===el?[el]:Array.from(block.querySelectorAll("article:not(.replyContext)"));
+  const series=el.topicSeries;
+  const cards=series||(block===el?[el]:Array.from(block.querySelectorAll("article:not(.replyContext)")));
   const items=cards.map(card=>card.message);
   const prev=items.map(m=>m.manualTopic??null);
-  const first=items[0],original=first.category;
-  const title=items.length>1?"Тема сюжета · "+items.length+" постов":"Изменить тему";
+  const first=(series?cards.find(c=>!c.matches(".replyContext")):cards[0]).message;
+  const original=first.category,mode=feedMode,view=epoch;
+  const title=series?"Тема серии · "+items.length:
+    items.length>1?"Тема сюжета · "+items.length+" постов":"Изменить тему";
   const run=dialog(title),box=create("div",null,"topicChooser");
   pickerBody.append(box);
   const revisions=items.map(m=>m.revision);
   const stamps=items.map(m=>m.topicStamp??m.menuStamp);
+  let expected=prev;
   async function apply(labels,category,undo=false){
     if(box.inert&&!undo)return;
+    if(!undo&&(series||el.topicSeries)&&(
+      !el.isConnected||el.topicSeries?.length!==cards.length||cards.some((c,i)=>c!==el.topicSeries?.[i])
+    )){
+      ui("problem").textContent="Состав серии изменился. Открой выбор темы ещё раз.";
+      return;
+    }
     if(run===dialogRun)ui("problem").textContent="";
     box.querySelector(".topicUpdate")?.remove();
     box.inert=true;
+    let result;
     try{
-      await writeFeed("/api/pilot/topic",{items:items.map(({source,mid},i)=>({
-        source,mid,revision:revisions[i],stamp:stamps[i],category:labels[i]
+      result=await writeFeed("/api/pilot/topic",{series:series?mode:undefined,items:items.map(({source,mid},i)=>({
+        source,mid,revision:revisions[i],stamp:stamps[i],category:labels[i],expected:series?expected[i]:undefined
       }))});
     }catch(e){
       box.inert=false;
+      if(series&&e.status===409&&e.detail?.reason==="edited"){
+        const msg="Один из постов изменился. Обнови ленту и проверь серию.";
+        if(run===dialogRun)ui("problem").textContent=msg;else toast(msg);
+        return;
+      }
       if(e.status===409&&e.detail?.reason==="edited"&&run===dialogRun){
         const d=e.detail,i=items.findIndex(m=>m.source===d.source&&String(m.mid)===d.mid);
         if(i>=0){
@@ -3193,6 +3272,19 @@ function chooseTopic(el){
       return;
     }
     if(run===dialogRun)picker.close();
+    if(series){
+      if(view!==epoch)return;
+      expected=labels;
+      aheadPage=null;
+      refreshSeriesTopics(items,labels,result,original);
+      if(feedCursor){
+        feedCursor={rewind:true};
+        moreTimeline(view).catch(error);
+      }
+      if(undo)toast("Темы серии восстановлены");
+      else toast("Тема серии · "+topicName(category),()=>apply(prev,original,true));
+      return;
+    }
     if(!block.isConnected)return;
     const old=first.category;
     cards.forEach((card,i)=>{
@@ -3449,6 +3541,7 @@ function drainSeries(){
         if(anchor?.isConnected)sc.scrollTop+=anchor.getBoundingClientRect().top-top;
         schedule();
       }
+      if(job.openTopic===dialogRun&&!picker.open&&!el.closest("[hidden]"))chooseTopic(el);
     }else if(job.near&&!job.started&&seriesActive<2&&!el.closest("[hidden]")){
       job.started=true;seriesActive++;
       api("/api/timeline?series="+encodeURIComponent(ref)).then(data=>{
@@ -3459,6 +3552,26 @@ function drainSeries(){
 }
 new ResizeObserver(()=>{if(seriesLoads.size)observeSeries()}).observe(sc);
 document.addEventListener("visibilitychange",drainSeries);
+// An earlier primary in another section can cut the reply path. Never offer
+// disconnected context as part of a series, or claim it from its own anchor.
+function replyComponents(entries,main,claimed,source){
+  const owners=new Map(),roots=new Map(),groups=new Map();
+  for(const [mid,m] of entries){
+    if(!main.has(mid)&&claimed.has(source+"/"+mid))continue;
+    owners.set(mid,mid);
+    for(const part of m.parts||[])owners.set(part.mid,mid);
+  }
+  for(const [mid,m] of [...entries].sort(([a],[b])=>Number(a)-Number(b))){
+    if(!main.has(mid)&&claimed.has(source+"/"+mid))continue;
+    const q=m.replyTo;
+    const parent=q?.source===source&&!m.forwarded?owners.get(q.mid):null;
+    const root=roots.get(parent)||mid;
+    roots.set(mid,root);
+    if(!groups.has(root))groups.set(root,[]);
+    groups.get(root).push(mid);
+  }
+  return [...groups.values()].filter(group=>group.some(mid=>main.has(mid)));
+}
 // Keep context as separate reading units. Only primary cards belong to a story,
 // a topic count or a page of results. A later page can promote a context card.
 function syncReplySeries(){
@@ -3482,25 +3595,33 @@ function syncReplySeries(){
     // Join only adjacent cards in the same topic or story.
     while(cards[i+1]?.parentElement===first.parentElement&&cards[i+1].message.source===source){
       const next=series[i+1];
-      if(![...next.keys()].some(mid=>entries.has(mid)))break;
+      if(![...next.keys()].some(mid=>entries.has(mid))||new Set([...entries.keys(),...next.keys()]).size>32)break;
       const card=cards[++i];
       main.set(card.message.mid,card);
       for(const [mid,item] of next)entries.set(mid,item);
     }
     const rows=[];
-    for(const [mid,item] of entries){
-      const key=source+"/"+mid;
-      if(main.has(mid))rows.push(main.get(mid));
-      else if(!claimed.has(key)){
+    for(const [mid,card] of main)entries.set(mid,card.message);
+    for(const component of replyComponents(entries,main,claimed,source)){
+      const members=component.map(mid=>{
+        if(main.has(mid))return main.get(mid);
+        const item=entries.get(mid),key=source+"/"+mid;
         claimed.add(key);
         const old=previous.get(key);
-        if(old?.message===item)previous.delete(key);
-        rows.push(old?.message===item?old:article(item,true));
-      }
+        if(old?.message===item){previous.delete(key);return old}
+        return article(item,true);
+      });
+      for(const card of members)card.topicSeries=members.length>1?members:null;
+      rows.push(...members);
     }
     rows.sort((a,b)=>a.message.published-b.message.published||Number(a.dataset.mid)-Number(b.dataset.mid));
     let cursor=first;
     for(const [index,row] of rows.entries()){
+      if(row.matches(".replyContext")){
+        let edit=row.querySelector(".editTopic");
+        if(!edit){edit=button("",()=>chooseTopic(row),"editTopic");row.append(edit)}
+        topicButtonLabel(edit,{category:row.message.manualTopic||first.message.category,manualTopic:row.message.manualTopic});
+      }
       row.classList.toggle("replyNext",index>0);
       row.classList.toggle("replyContinues",index<rows.length-1);
       row.classList.toggle("replyDay",index>0&&
@@ -3571,14 +3692,23 @@ async function moreTimeline(id){
   loading=true;
   ui("moreFeed")?.remove();
   try{
-    const url=timelineUrl(feedCursor),slot=aheadPage;
-    aheadPage=null;
-    let page;
-    if(slot?.url===url&&slot.until>performance.now())page=await validatePage(await slot.request,id,url);
-    if(id!==epoch)return;
-    if(!page)page=await api(url);
-    if(id!==epoch)return;
+    let page,cursor;
+    do{
+      cursor=feedCursor;
+      const url=timelineUrl(cursor),slot=aheadPage;
+      aheadPage=null;
+      page=null;
+      if(slot?.url===url&&slot.until>performance.now())page=await validatePage(await slot.request,id,url);
+      if(id!==epoch)return;
+      if(!page&&cursor===feedCursor)page=await api(url);
+      if(id!==epoch)return;
+      // A correction can move the next original ahead of a page already in flight.
+    }while(cursor!==feedCursor);
+    const anchor=cursor.rewind?[...posts.querySelectorAll("article:not(.replyContext)")].find(card=>
+      !card.closest("[hidden]")&&card.getBoundingClientRect().bottom>sc.getBoundingClientRect().top+38):null;
+    const y=anchor?.getBoundingClientRect().top;
     appendTimeline(page,id);
+    if(anchor?.isConnected)sc.scrollTop+=anchor.getBoundingClientRect().top-y;
   }catch(e){
     if(id===epoch){
       const retry=button("Повторить загрузку",()=>moreTimeline(id));

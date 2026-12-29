@@ -11,12 +11,12 @@ const media={mime:"image/jpeg",width:500,height:360};
 const photo=mid=>({...post(mid),kind:"messagePhoto",media,saveable:true});
 const older={...post(2),published:1699913600,body:"Начало ".repeat(1200),
   forwarded:{name:"Первоисточник",chat:"42",mid:"70"},replyTo:quote(99,"42")};
-const album={...post(4),album:"80",parts:[photo(3),photo(4)],replyTo:quote(2),interactive:true};
+const album={...post(4),manualTopic:"ai",album:"80",parts:[photo(3),photo(4)],replyTo:quote(2),interactive:true};
 const later={...post(6),replyTo:quote(5),body:"Продолжение ".repeat(1200)};
 const anchor={...post(5),replyTo:quote(3),replySeries:[older,album,later,post(7,"99")]};
-const promoted={...post(6),replyTo:quote(5),replySeries:[older,album,post(5),post(7)]};
+const promoted={...post(6),replyTo:quote(5),replySeries:[older,album,post(5),{...post(7),replyTo:quote(6)}]};
 const other={...post(5,"22"),published:1700000008,replyTo:quote(101,"22")};
-const event={...post(10),story:"event",replySeries:[{...post(9),blocks:[{kind:"paragraph",body:"Полный текст"}]}]};
+const event={...post(10),replyTo:quote(9),story:"event",replySeries:[{...post(9),blocks:[{kind:"paragraph",body:"Полный текст"}]}]};
 const pair={...post(10,"22"),story:"event"};
 const first=[anchor,other,event,pair];
 const second=[promoted,anchor,{...post(11),replySeries:[post(9),post(10)]}];
@@ -49,6 +49,17 @@ async function test(browser,width,deferred=false){
     if(path==="/api/timeline"){
       const next=url.searchParams.get("cursor");
       const mode=url.searchParams.get("mode");
+      if(deferred==="rewind"){
+        const early={...post(1),feedKey:"a".repeat(16)};
+        const middle={...post(2),replyTo:quote(1),category:"science",feedKey:"b".repeat(16),replySeries:[early]};
+        const parent={...post(3),replyTo:quote(2)};
+        const lead={...post(4),replyTo:quote(3),feedKey:"c".repeat(16),replySeries:[early,middle,parent]};
+        if(url.searchParams.has("omit")){
+          requests.push(url.searchParams.get("omit"));
+          return send({json:{items:[{...parent,category:"politics",manualTopic:"politics"}],threshold:.5,queued:0}});
+        }
+        return send({json:{items:[lead,middle],next:"old",threshold:.5,queued:0,topicCounts:{tech:1,science:1}}});
+      }
       if(deferred){
         const ref=url.searchParams.get("series");
         if(ref){
@@ -58,10 +69,13 @@ async function test(browser,width,deferred=false){
           if(ref==="missing")return send({status:404,json:{}});
           return send({json:result});
         }
-        const items=refs.map((replyRef,i)=>({...post(10+i*10),replyRef,
+        const items=refs.map((replyRef,i)=>({...post(10+i*10),replyRef,replyTo:quote(9+i*10),
           body:i===3?"Длинная публикация ".repeat(900):"Пост "+i}));
         return send({json:{items,threshold:.5,sources:2,queued:0,topicCounts:{tech:5}}});
       }
+      if(url.searchParams.get("category")==="tech")return send({json:{
+        items:[anchor],threshold:.5,sources:2,queued:0,topicCounts:{tech:1}
+      }});
       json={items:next?second:first,threshold:.5,sources:2,queued:0,topicCounts:{tech:6},
         next:!next&&mode==="all"?"second":null};
     }
@@ -76,6 +90,21 @@ async function test(browser,width,deferred=false){
   const scroll=async(mid,block)=>card(mid).evaluate((el,block)=>el.scrollIntoView({block,behavior:"instant"}),block);
   await page.goto("http://127.0.0.1:18902/#ticket=test");
   await click("#news");
+  if(deferred==="rewind"){
+    await card(4).locator(".editTopic").waitFor();
+    assert.equal(await card(1).evaluate(el=>el.closest(".topicSection").dataset.section),"science");
+    await card(4).locator(".editTopic").click();
+    await click(".topicChooser [data-section=politics]");
+    await card(3).locator(".savePost").waitFor();
+    assert.deepEqual(requests,["c".repeat(16)+"b".repeat(16)]);
+    assert.deepEqual(topics[0].map(m=>m.mid),["3","4"]);
+    assert.equal(await card(3).count(),1);
+    assert.equal(await card(1).evaluate(el=>el.closest(".topicSection").dataset.section),"science");
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log("Series cursor OK");
+    return;
+  }
   if(deferred){
     await card(10).locator(".votes").waitFor();
     const until=async fn=>{
@@ -160,13 +189,36 @@ async function test(browser,width,deferred=false){
   assert.equal(await card(6).locator(".contextLabel").count(),0);
   assert.equal(await card(5,22).locator(".savePost").count(),1);
   assert.equal(await page.locator("#posts .contextLabel").count(),4);
+  await card(5).locator(".editTopic").click();
+  assert.match(await page.locator("#dialogTitle").innerText(),/Тема серии.*5/);
+  await click(".topicChooser [data-section=science]");
+  await page.locator(".topicSection[data-section=science] article[data-mid='6']").waitFor();
+  assert.deepEqual(topics[0].map(m=>m.source+"/"+m.mid),["11/2","11/4","11/5","11/6","11/7"]);
+  assert.deepEqual(topics[0].map(m=>m.expected),[null,"ai",null,null,null]);
+  assert.ok(topics[0].every(m=>m.category==="science"));
+  assert.equal(await page.locator(".topicSection[data-section=science] article").count(),5);
+  assert.equal(await card(5,22).evaluate(el=>el.message.category),"tech");
+  await click("#toast button");
+  await page.locator(".topicSection[data-section=science]").waitFor({state:"detached"});
+  assert.deepEqual(topics[1].map(m=>m.category),[null,"ai",null,null,null]);
+  assert.ok(topics[1].every(m=>m.expected==="science"));
+  await card(4).locator(".editTopic").click();
+  assert.match(await page.locator("#dialogTitle").innerText(),/Тема серии.*5/);
+  await page.keyboard.press("Escape");
   await click(".story .storyActions button");
   assert.equal(await page.locator("#picker .pickRow").count(),2);
   await page.keyboard.press("Escape");
-  await click(".story .editTopic");
+  await card(10).locator(".editTopic").click();
+  await click(".topicChooser [data-section=economy]");
+  await page.locator(".topicSection[data-section=economy] .story").waitFor();
+  assert.deepEqual(topics.at(-1).map(m=>m.source+"/"+m.mid),["11/9","11/10"]);
+  assert.equal(await card(10,22).evaluate(el=>el.message.manualTopic),undefined);
+  await click("#toast button");
+  await page.locator(".topicSection[data-section=tech] .story").waitFor();
+  await card(10,22).locator(".editTopic").click();
   await click(".topicChooser [data-section=science]");
   await page.locator(".topicSection[data-section=science] .story").waitFor();
-  assert.deepEqual(topics[0].map(m=>m.source+"/"+m.mid),["11/10","22/10"]);
+  assert.deepEqual(topics.at(-1).map(m=>m.source+"/"+m.mid),["11/10","22/10"]);
   await click(".story .storyHeading button");
   await page.locator(".story").waitFor({state:"detached"});
   assert.equal(await card(9).count(),1);
@@ -174,6 +226,18 @@ async function test(browser,width,deferred=false){
   await click('#modes [data-mode="selected"]');
   await card(5).locator(".rankNote small").waitFor();
   assert.equal(await page.locator("#posts .contextLabel").count(),4);
+  if(width===1280){
+    await click('#priorityList [data-section=tech] .topicJump');
+    await card(10).waitFor({state:"detached"});
+    await card(5).locator(".editTopic").click();
+    await click(".topicChooser [data-section=games]");
+    await page.locator(".topicSection[hidden]").waitFor({state:"attached"});
+    await click("#toast button");
+    await card(4).locator(".editTopic").waitFor();
+    assert.equal(await page.locator(".replyContext").count(),3);
+    await click('#priorityList [data-section=all] .topicJump');
+    await card(10).waitFor();
+  }
   await click('#modes [data-mode="missed"]');
   await card(5).locator(".rankNote small").waitFor();
   assert.equal(await page.locator("#posts .contextLabel").count(),0);
@@ -194,6 +258,7 @@ async function test(browser,width,deferred=false){
   try{
     for(const width of [390,768,1280])await test(browser,width);
     await test(browser,768,true);
+    await test(browser,768,"rewind");
   }
   finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
