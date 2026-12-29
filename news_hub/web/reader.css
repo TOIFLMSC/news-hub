@@ -500,9 +500,9 @@ body{color:var(--text)}
 .swatches [data-paper=default]{background-color:var(--bg)}
 .swatches [data-key=plain] span,#scroll[data-paper=plain]{background-color:color-mix(in srgb,var(--bg) 92%,#73879b)}
 
-/* Reorder with the folder icon. A touch on the label scrolls the folder rail. */
-#folders{user-select:none}
-#folders .folderIcon{touch-action:none;cursor:grab}
+/* Allow native scrolling from every part of a folder until a long press. */
+#folders{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:pan-y pinch-zoom}
+#folders .folderIcon{cursor:grab}
 #folders .moving{opacity:.25}
 .folderGhost:disabled{position:fixed;z-index:10;opacity:.98;pointer-events:none;color:var(--blue);background:var(--panel);box-shadow:0 4px 16px #102b494d;font-size:13px;padding:4px;overflow-wrap:anywhere}
 #posts .messageMenu{color:var(--sub);width:28px;height:28px;flex:none;padding:4px;display:grid;place-items:center}
@@ -531,7 +531,7 @@ body{color:var(--text)}
   :root[data-theme] aside #folders{
     display:flex;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
     width:100%;padding:0 4px;background:var(--panel);border-bottom:1px solid var(--line);
-    touch-action:pan-x pinch-zoom;-webkit-touch-callout:none;-webkit-user-select:none
+    touch-action:pan-x pinch-zoom
   }
   #folders button,.folderGhost:disabled{
     display:flex;align-items:center;gap:6px;flex:none;width:auto;min-height:44px;
