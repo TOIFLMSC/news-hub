@@ -32,6 +32,32 @@ class Pilot(unittest.IsolatedAsyncioTestCase):
             category="tech",
         )
 
+    def test_topic_split_snapshots_old_feedback_once_and_projects_old_tabs(self):
+        with store.transaction(self.path) as db:
+            db.execute("DROP TRIGGER clear_broad")
+            db.execute("DROP TABLE broad_topics")
+            for i, topic in enumerate(("politics", "tech", "games"), 1):
+                db.execute("INSERT INTO corrections VALUES('a',?,1,?)", (i, topic))
+        store.migrate(self.path)
+        with store.transaction(self.path) as db:
+            for i, topic in enumerate(("military", "it", "tech"), 1):
+                db.execute("INSERT INTO corrections VALUES('b',?,1,?)", (i, topic))
+        store.migrate(self.path)
+        with store.transaction(self.path) as db:
+            self.assertEqual([r["broad"] for r in pilot.examples(db, True, 0)], [1, 1, 0, 0, 0, 0])
+            counts = {}
+            legacy = [k for k in pilot.TOPICS if k not in ("it", "military")]
+            rows, _ = pilot.page(db, "all", "all", (-1, "", -1), order=legacy, counts=counts)
+            self.assertEqual(counts, {"politics": 2, "tech": 3, "games": 1})
+            self.assertEqual(len(rows), 6)
+            counts = {}
+            rows, _ = pilot.page(db, "all", "all", (-1, "", -1), counts=counts)
+            self.assertEqual(counts, {"politics": 1, "military": 1, "tech": 2, "it": 1, "games": 1})
+            self.assertEqual([r["mid"] for r in rows if r["broadTopic"]], ["1", "2"])
+            db.execute("DELETE FROM corrections WHERE source='a' AND mid=1")
+            store.ingest(db, "a", 2, 20, "updated", 2, kind="channel")
+            self.assertEqual(db.execute("SELECT count(*) FROM broad_topics").fetchone()[0], 0)
+
     def test_topic_order_groups_before_pagination(self):
         import json
 

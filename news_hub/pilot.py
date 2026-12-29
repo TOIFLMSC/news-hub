@@ -6,7 +6,18 @@ import time
 from typing import Literal, get_args
 
 Topic = Literal[
-    "politics", "economy", "ai", "tech", "science", "health", "games", "humor", "society", "other"
+    "politics",
+    "military",
+    "economy",
+    "ai",
+    "tech",
+    "it",
+    "science",
+    "health",
+    "games",
+    "humor",
+    "society",
+    "other",
 ]
 TOPICS = get_args(Topic)
 
@@ -52,6 +63,14 @@ CREATE TABLE IF NOT EXISTS separated(event TEXT PRIMARY KEY,created INTEGER);
 CREATE TABLE IF NOT EXISTS corrections(
  source TEXT,mid INTEGER,revision INTEGER,category TEXT NOT NULL,PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+-- Snapshot only the choices that predate the split. CREATE AS runs once,
+-- including for a fresh, empty database. Do not copy post bodies or votes.
+CREATE TABLE IF NOT EXISTS broad_topics AS
+ SELECT source,mid,revision,category FROM corrections WHERE category IN ('politics','tech');
+CREATE UNIQUE INDEX IF NOT EXISTS broad_key ON broad_topics(source,mid);
+CREATE TRIGGER IF NOT EXISTS clear_broad AFTER DELETE ON corrections BEGIN
+ DELETE FROM broad_topics WHERE source=OLD.source AND mid=OLD.mid;
+END;
 CREATE VIEW IF NOT EXISTS annotations AS
  SELECT source,mid,revision FROM corrections UNION ALL SELECT source,mid,revision FROM ad_exceptions;
 CREATE TRIGGER IF NOT EXISTS reset_topic AFTER UPDATE OF revision ON posts
@@ -238,9 +257,11 @@ def stats(db):
 
 def examples(db, topics, offset, ads=False):
     return db.execute(
-        """SELECT p.*,r.label,t.media,s.active,c.category topic,e.mid IS NOT NULL not_ad FROM posts p
+        """SELECT p.*,r.label,t.media,s.active,c.category topic,
+      b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
+      LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_exceptions e USING(source,mid,revision)
       WHERE (? OR r.label IS NOT 'ad')
         AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))
@@ -249,21 +270,25 @@ def examples(db, topics, offset, ads=False):
     ).fetchall()
 
 
-def _grouped(mode, verified):
+def _grouped(mode, verified, legacy=False):
     query = """WITH eligible AS (
       SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
         coalesce(c.category,t.category,'pending') own,c.category manualTopic,
+        b.mid IS NOT NULL broadTopic,
         coalesce(t.category,'pending') predicted,
         CASE WHEN f.mid IS NULL AND x.event IS NULL AND t.event IS NOT NULL THEN t.event
              ELSE p.source||':'||p.mid END story
       FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
       LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
       LEFT JOIN corrections c USING(source,mid,revision)
+      LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_flags f USING(source,mid)
       WHERE s.active AND NOT p.seen AND p.mid>s.read_until
         AND (f.mid IS NULL OR ?='missed')
         AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
-      themed AS (SELECT *,first_value(own) OVER
+      themed AS (SELECT *,first_value(
+          CASE WHEN ? THEN CASE own WHEN 'military' THEN 'politics' WHEN 'it' THEN 'tech' ELSE own END
+          ELSE own END) OVER
           (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
       grouped AS (SELECT themed.*,
           first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
@@ -271,13 +296,14 @@ def _grouped(mode, verified):
           WHERE (?='all' OR (?='selected' AND score>=threshold)
              OR (?='missed' AND (score<threshold OR ad)))
           WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
-    args = (mode, verified, verified, mode, mode, mode)
+    # Collapse split topics before grouping and pagination for an already open ten-topic tab.
+    args = (mode, verified, verified, legacy, mode, mode, mode)
     return query, args
 
 
-def series_topics(db, mode, verified, source, mids):
+def series_topics(db, mode, verified, source, mids, *, legacy=False):
     """Project after grouping. A story can have an earlier lead outside the selection."""
-    query, args = _grouped(mode, verified)
+    query, args = _grouped(mode, verified, legacy)
     counts, topics = {}, {}
     for category, size, members in db.execute(
         query
@@ -292,21 +318,28 @@ def series_topics(db, mode, verified, source, mids):
 
 
 def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None, known=None):
+    legacy = "military" not in order
+    if mode in ("saved", "review"):
+        aliases = {"military": "politics", "it": "tech"} if legacy else {}
+        compatible = {v: k for k, v in aliases.items()}.get(category, category)
     if mode == "saved":
         rows = db.execute(
             """SELECT b.*,0 revision,b.source||':'||b.mid story
           FROM bookmarks b JOIN sources s ON s.id=b.source WHERE s.active
           AND (? IS NULL OR b.source IN (SELECT value FROM json_each(?)))
-          AND (?='all' OR b.category=?) AND (b.published,b.source,b.mid)>(?,?,?)
+          AND (?='all' OR b.category IN (?,?)) AND (b.published,b.source,b.mid)>(?,?,?)
           ORDER BY b.published,b.source,b.mid LIMIT ?""",
-            (verified, verified, category, category, *after, limit + 1),
+            (verified, verified, category, category, compatible, *after, limit + 1),
         ).fetchall()
         cursor = (
             json.dumps([rows[limit - 1][k] for k in ("published", "source", "mid")])
             if len(rows) > limit
             else None
         )
-        return [dict(r, mid=str(r["mid"])) for r in rows[:limit]], cursor
+        return [
+            dict(r, mid=str(r["mid"]), category=aliases.get(r["category"], r["category"]))
+            for r in rows[:limit]
+        ], cursor
     if mode == "review":
         # Explicit blind audit can revisit already read posts. The journal retains IDs only.
         rows = db.execute(
@@ -314,17 +347,20 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
              a.source||':'||a.mid story,a.score,a.model FROM audit a
              JOIN sources s ON s.id=a.source LEFT JOIN ratings r USING(source,mid,revision)
              WHERE s.active AND r.label IS NULL AND (? IS NULL OR a.source IN (SELECT value FROM json_each(?)))
-             AND (?='all' OR a.category=?) AND (a.published,a.source,a.mid)>(?,?,?)
+             AND (?='all' OR a.category IN (?,?)) AND (a.published,a.source,a.mid)>(?,?,?)
              ORDER BY a.published,a.source,a.mid LIMIT ?""",
-            (verified, verified, category, category, *after, limit + 1),
+            (verified, verified, category, category, compatible, *after, limit + 1),
         ).fetchall()
         cursor = None
         if len(rows) > limit:
             last = rows[limit - 1]
             cursor = json.dumps([last["published"], last["source"], last["mid"]])
-        return [dict(r, mid=str(r["mid"])) for r in rows[:limit]], cursor
+        return [
+            dict(r, mid=str(r["mid"]), category=aliases.get(r["category"], r["category"]))
+            for r in rows[:limit]
+        ], cursor
     # Order complete groups by their earliest eligible original before applying a cursor.
-    query, args = _grouped(mode, verified)
+    query, args = _grouped(mode, verified, legacy="military" not in order)
     if counts is not None:
         counts.update(
             db.execute(query + "SELECT category,count(*) FROM grouped GROUP BY category", args)

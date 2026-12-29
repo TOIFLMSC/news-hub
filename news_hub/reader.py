@@ -1149,7 +1149,7 @@ class Reader:
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
             if topics and r["topic"]:
-                meta[key]["topic"] = r["topic"]
+                meta[key]["broadTopic" if r["broad"] else "topic"] = r["topic"]
             if ads and r["not_ad"]:
                 meta[key]["notAd"] = True
             if key in known or len(fresh) >= 16 or not chat or not r["active"]:

@@ -95,12 +95,36 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         items = await self.sequence(anchor["replyRef"])
         items.insert(3, anchor)
         return Change(
+            topicSchema=2,
             series="selected",
             items=[
                 dict(m, stamp=m["menuStamp"], category="politics", expected=m["manualTopic"])
                 for m in items
             ],
         )
+
+    async def test_confirm_legacy_context_and_preserve_history_on_undo(self):
+        with store.transaction(self.path) as db:
+            db.execute(
+                "INSERT INTO corrections SELECT source,mid,revision,'politics' FROM posts WHERE mid=3"
+            )
+            db.execute("INSERT INTO broad_topics SELECT * FROM corrections")
+        context = await self.sequence(await self.ref())
+        self.assertTrue(next(m for m in context if m["mid"] == "3")["broadTopic"])
+        change = await self.series_change()
+        target = next(item for item in change.items if item.mid == 3)
+        target.expectedBroad = False
+        with self.assertRaises(HTTPException):
+            await self.topic(change)
+        target.expectedBroad = True
+        await self.topic(change)
+        for item in change.items:
+            item.category, item.expected = item.expected, item.category
+            item.expectedBroad = False
+        target.restoreBroad = True
+        await self.topic(change)
+        snap = await self.r.examples(set(), semantic=True, topics=True)
+        self.assertEqual([v["broadTopic"] for v in snap["meta"].values()], ["politics"])
 
     async def test_series_corrections_undo_and_learning_without_votes(self):
         with store.transaction(self.path) as db:

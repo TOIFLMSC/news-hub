@@ -303,19 +303,35 @@ class Ranker:
             rows = [r for r in examples if r.get("topic") == topic and r["body"].strip()]
             if rows:
                 self.corrections[i] = cache.vectors(encoder, rows)
+        # Pre-split corrections identify a family, never one side of a split.
+        self.families = []
+        for old, new in (("politics", "military"), ("tech", "it")):
+            rows = [r for r in examples if r.get("broadTopic") == old and r["body"].strip()]
+            if rows:
+                pair = [tuple(SEEDS).index(k) for k in (old, new)]
+                self.families.append((pair, cache.vectors(encoder, rows)))
         digest = hashlib.sha256()
         for r in sorted(examples, key=lambda r: r["key"]):
             digest.update(
                 json.dumps(
-                    [r["key"], r.get("label"), r.get("topic"), bool(r.get("notAd"))]
+                    [
+                        r["key"],
+                        r.get("label"),
+                        r.get("topic"),
+                        r.get("broadTopic"),
+                        bool(r.get("notAd")),
+                    ]
                 ).encode()
             )
-        self.model = f"{encoder.version}-{self.profile.mode}-t4-{digest.hexdigest()[:12]}"
+        self.model = f"{encoder.version}-{self.profile.mode}-t5-{digest.hexdigest()[:12]}"
 
     def topic_scores(self, vectors):
         # Balance category-wide evidence with the two closest examples.
         sims = (vectors @ self.categories.T).reshape(len(vectors), len(SEEDS), -1)
         scores = (sims.mean(2) + np.sort(sims, axis=2)[:, :, -2:].mean(2)) / 2
+        for pair, examples in self.families:
+            nearest = (vectors @ examples.T).max(1)
+            scores[:, pair] += 0.325 * np.maximum(nearest - 0.35, 0)[:, None]
         for i, examples in self.corrections.items():
             # Only the closest correction votes, so frequent topics cannot swamp rare ones.
             nearest = (vectors @ examples.T).max(1)
@@ -339,7 +355,7 @@ class Ranker:
             own = (1 - weight) * own + weight * parent[1]
             if short and ((parent[2] and operation) or (military and parent[3])):
                 # Bounded support, not a hard label. Stronger evidence still wins.
-                own[tuple(SEEDS).index("politics")] += 0.19
+                own[tuple(SEEDS).index("military")] += 0.19
         return tuple(SEEDS)[own.argmax()]
 
     def predict(self, items):

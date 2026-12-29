@@ -1,7 +1,7 @@
 // Local Chrome only. All API calls, including read receipts, stay inside the fixture.
 const {chromium}=require("playwright");
 const assert=require("node:assert/strict");
-const labels=["politics","economy","ai","tech","science","health","games","humor","society","other"];
+const labels=["politics","military","economy","ai","tech","it","science","health","games","humor","society","other"];
 const sample=[
  ["politics","Мировая повестка","Делегации договорились о встрече в пятницу. На повестке — новый порядок пересечения границы и открытие двух пунктов пропуска."],
  ["economy","Деловая среда","Биржа продлевает вечернюю сессию на час. Новый график вступит в силу в понедельник и затронет торги акциями и облигациями."],
@@ -55,12 +55,26 @@ async function test(browser,width){
     return route.fulfill({json}).catch(()=>{});
   });
   const theme=({1024:"mist",761:"night",390:"day"})[width]||"glass";
-  await page.addInitScript(t=>localStorage.setItem("hub.theme",JSON.stringify(t)),theme);
+  await page.addInitScript(({theme,labels,width})=>{
+    localStorage.setItem("hub.theme",JSON.stringify(theme));
+    if(width===375||width===1280){
+      const old=labels.filter(k=>!["military","it"].includes(k));
+      [old[4],old[3]]=[old[3],old[4]];
+      localStorage.setItem("hub.topicOrder",JSON.stringify(old));
+    }
+  },{theme,labels,width});
   await page.goto("http://127.0.0.1:18902/#ticket=test");
   const click=selector=>page.locator(selector).first().click();
   await click("#news");
   const first=()=>page.locator(".topicSection").first().getAttribute("data-section");
   assert.equal(await first(),"politics");
+  const order=await page.locator("#priorityList .priorityEditor .topicRow").evaluateAll(rows=>rows.map(r=>r.dataset.section));
+  if(!mobile){
+    assert.equal(order.length,12);
+    assert.equal(order[order.indexOf("politics")+1],"military");
+    assert.equal(order[order.indexOf("tech")+1],"it");
+    if(width===1280)assert.ok(order.indexOf("science")<order.indexOf("tech"));
+  }
   assert.equal(await page.locator("#feedBar select").count(),0);
   assert.equal(await page.locator("#orderTopics").isVisible(),mobile);
   assert.ok((await page.locator("#feedBar").boundingBox()).height<=50);
@@ -72,19 +86,19 @@ async function test(browser,width){
     if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/order"+width+".png"});
     if(width===761||width===390){
       const cdp=await page.context().newCDPSession(page);
-      const rect=await page.locator(".prioritySheet .grip").first().boundingBox();
-      for(const dy of [0,10,20,40,64,70,71]){
+      const rect=await page.locator(".prioritySheet [data-section=economy] .grip").boundingBox();
+      for(const dy of [0,-10,-20,-40,-64,-80,-95,-108]){
         await cdp.send("Input.dispatchTouchEvent",{type:dy===0?"touchStart":"touchMove",
           touchPoints:[{x:rect.x+16,y:rect.y+14+dy}]});
         await page.waitForTimeout(40);
       }
       await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
-    }else await page.tap(".prioritySheet .lower");
+    }else for(let i=0;i<2;i++)await page.tap(".prioritySheet [data-section=economy] .raise");
     await page.tap(".prioritySheet+.primary");
   }else{
     const row=page.locator("#priorityList .priorityEditor .topicRow");
     assert.equal(await row.count(),labels.length);
-    const a=await row.nth(1).boundingBox(),b=await row.nth(0).boundingBox();
+    const a=await row.nth(2).boundingBox(),b=await row.nth(0).boundingBox();
     await page.mouse.move(a.x+82,a.y+20);await page.mouse.down();
     await page.mouse.move(b.x+85,b.y+3,{steps:12});await page.mouse.up();
   }
@@ -92,8 +106,11 @@ async function test(browser,width){
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem("hub.topicOrder"))[0]),"economy");
   await click(".editTopic");
   if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/change"+width+".png"});
+  for(const [key,label] of Object.entries({politics:"Политика",military:"Военное",it:"IT",tech:"Технологии",games:"Игры и кино",humor:"Юмор"}))
+    assert.equal(await page.locator(".topicChooser [data-section="+key+"]").innerText(),label);
   await click(".topicChooser [data-section=science]");
   await page.waitForSelector('.topicSection[data-section=science]');
+  assert.equal(changes[0].topicSchema,2);
   assert.deepEqual(changes[0].items,[{source:"2",mid:"21",revision:3,category:"science"}]);
   await click("#toast button");await page.waitForSelector('.topicSection[data-section=economy]');
   assert.equal(changes[1].items[0].category,null);

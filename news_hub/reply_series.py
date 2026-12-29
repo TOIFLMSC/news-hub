@@ -114,7 +114,7 @@ class Series:
         self.refs = OrderedDict()
         self.slots = asyncio.Semaphore(3)
 
-    def offer(self, msg, parts, selected):
+    def offer(self, msg, parts, selected, *, legacy=False):
         if not msg.get("replyTo"):
             return
         q = msg["replyTo"]
@@ -131,6 +131,7 @@ class Series:
             parts[-1]["chat_id"],
             parts[-1]["id"],
             msg["revision"],
+            legacy,
         )
         if len(self.refs) > 1024:
             self.refs.popitem(last=False)
@@ -140,7 +141,7 @@ class Series:
         ticket = self.refs.get(ref)
         if not ticket or ticket[0] != window_id.get() or ticket[1] <= time.monotonic():
             return []
-        cid, mid, revision = ticket[2:]
+        cid, mid, revision, legacy = ticket[2:]
         if not available(reader, cid):
             return []
         version = reader.content_versions.get(cid, 0)
@@ -216,13 +217,16 @@ class Series:
                         if not permitted(db, parts):
                             del side[i:]
                             break
-                manual = dict(
-                    db.execute(
-                        """SELECT mid,category FROM corrections c JOIN posts USING(source,mid,revision)
-                       WHERE source=? AND mid IN (SELECT value FROM json_each(?))""",
+                manual = {
+                    mid: (category, bool(broad))
+                    for mid, category, broad in db.execute(
+                        """SELECT c.mid,c.category,b.mid IS NOT NULL
+                        FROM corrections c JOIN posts USING(source,mid,revision)
+                        LEFT JOIN broad_topics b USING(source,mid,revision,category)
+                        WHERE c.source=? AND c.mid IN (SELECT value FROM json_each(?))""",
                         (str(cid), json.dumps([g[-1]["id"] for g in older + newer])),
                     )
-                )
+                }
         except sqlite3.OperationalError:
             return []
         index = {(cid, p["id"]): p for group in [anchor, *older, *newer] for p in group}
@@ -234,6 +238,10 @@ class Series:
                     msg.update(replyTo=None, reply="")
                 else:
                     q["pending"] = False
-            msg["manualTopic"] = manual.get(group[-1]["id"])
+            msg["manualTopic"], msg["broadTopic"] = manual.get(group[-1]["id"], (None, False))
+            if legacy:
+                msg["manualTopic"] = {"military": "politics", "it": "tech"}.get(
+                    msg["manualTopic"], msg["manualTopic"]
+                )
             result.append(dict(msg, name=reader.chats[cid]["name"], rateable=False))
         return result
