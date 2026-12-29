@@ -22,11 +22,12 @@ from .http_reader import WEB
 from .protection import COOKIE, LOCK, TRUST, Owner, digest, required
 
 GET = re.compile(
-    r"/api/(?:settings/budget|chats|unread|emoji|timeline|(?:topics|preview|sponsors|history|keyboard|changes)/-?\d+"
+    r"/api/(?:settings/(?:budget|categorization)|chats|unread|emoji|timeline"
+    r"|(?:topics|preview|sponsors|history|keyboard|changes)/-?\d+"
     r"|(?:original|rich|gallery|reply|menu|reactions|updated)/-?\d+/\d+)"
 )
 POST = re.compile(
-    r"/api/(?:settings/budget|resume|exclude|decision|compose|send|emoji/custom|story/preview"
+    r"/api/(?:settings/(?:budget|categorization/rollback)|resume|exclude|decision|compose|send|emoji/custom|story/preview"
     r"|forward/(?:preview|confirm|status)|pilot/(?:topic|not-ad|bookmark|time|split)"
     r"|(?:read-all|open)/-?\d+|(?:visible|sponsor|menu|reactions|buttons)/-?\d+/\d+)"
 )

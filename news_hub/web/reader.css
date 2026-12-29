@@ -530,9 +530,9 @@ body{color:var(--text)}
 }
 #history[data-paper=file] .empty,#history[data-paper=sky] .empty{width:fit-content;margin:auto;background:var(--panel);border-radius:12px}
 .appearanceBody{padding:4px 18px 20px;overflow:auto;display:grid;gap:10px}
-.appearanceBody #openBudget,.budgetLine{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.appearanceBody #openBudget{font-size:16px;border-bottom:1px solid var(--line);border-radius:0;min-height:44px}
-#openBudget span{font-size:24px;line-height:1}
+.appearanceBody .settingsLink,.budgetLine{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.appearanceBody .settingsLink{font-size:16px;border-bottom:1px solid var(--line);border-radius:0;min-height:44px}
+.settingsLink span{font-size:24px;line-height:1}
 .budgetBody{padding:0 20px 18px;overflow:auto;font-variant-numeric:tabular-nums}
 .budgetBody small{display:block;font-size:14px;color:var(--sub);margin-top:7px}
 .budgetLine{min-height:32px;font-size:15px}
@@ -694,6 +694,16 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
 .pilotBody .primary{width:100%;margin:10px 0 2px}
 .pilotBody details{margin-top:10px;border-top:1px solid var(--line);padding:10px 0}
 .pilotBody summary,.cutoff button{cursor:pointer;color:var(--blue)}
+.categorization{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.categorization p{margin:4px 0 10px}
+.categorization .statRow b{min-width:0}
+.categorization :is(button,summary){min-height:44px}
+.categorization summary{padding:10px 0}
+.categorization .rollback{color:var(--danger);padding-inline:0}
+.categorization [role=status]:not(:empty){margin:6px 0;color:var(--blue)}
+.categorization .version{color:inherit;font-size:14px}
+.categorization details{padding:0}
+.categorization details h4{margin:10px 0 4px}
 .cutoff input{flex:1;accent-color:var(--blue);padding:0}
 .cutoff button{padding:8px 0}
 #topicRail{flex:none;width:clamp(254px,22vw,294px);padding:16px 10px 22px;background:var(--panel);border-right:1px solid var(--line);overflow:auto;scrollbar-width:thin}

@@ -68,6 +68,14 @@ class ApiTest(unittest.TestCase):
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
 
+    def test_categorization_rejects_worker_and_missing_module(self):
+        url = "/api/settings/categorization"
+        with patch.dict("sys.modules", {"news_hub.prompt_learning": None}):
+            for path, body in ((url, None), (url + "/rollback", {"expectedVersion": "v2"})):
+                self.request(path, self.worker, 401, body)
+                self.request(path, self.ui, 403, body, Origin="https://other.example.org")
+                self.request(path, self.ui, 503, body)
+
     def test_confirm_or_undo_a_legacy_topic(self):
         self.request("/api/decision", self.ui, payload={"source": "a", "mid": 1, "label": "like"})
         with store.transaction(self.path) as db:

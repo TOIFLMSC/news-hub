@@ -136,6 +136,8 @@ class Telegram:
                     self.authorization(event["authorization_state"])
                 elif event.get("@type") == "updateConnectionState":
                     self.connection = event["state"]["@type"].removeprefix("connectionState")
+                    if self.reader_state and self.connection != "Ready":
+                        self.reader_state.reset_prompt_proofs()
                 elif event.get("@type") == "updateOption":
                     if event["name"] in ("version", "commit_hash"):
                         setattr(

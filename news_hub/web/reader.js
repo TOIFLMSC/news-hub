@@ -2690,6 +2690,11 @@ async function applyWallpaper(){
     historyPanel.style.backgroundImage='url("'+wallURL+'")';
   }catch{if(id===wallRun)toast("Не удалось открыть фон")}
 }
+function money(n){
+  return n>0&&n<.0001?"< 0,0001 $":n.toLocaleString("ru-RU",{
+    style:"currency",currency:"USD",currencyDisplay:"narrowSymbol",minimumFractionDigits:2,maximumFractionDigits:4
+  });
+}
 async function showBudget(){
   const id=dialog("Лимит OpenAI",()=>{
     ui("appearance").click();
@@ -2699,9 +2704,6 @@ async function showBudget(){
   const url="/api/settings/budget";
   const box=create("div",null,"budgetBody");
   pickerBody.append(box);
-  const money=n=>n>0&&n<.0001?"< 0,0001 $":n.toLocaleString("ru-RU",{
-    style:"currency",currency:"USD",currencyDisplay:"narrowSymbol",minimumFractionDigits:2,maximumFractionDigits:4
-  });
   function issue(text){
     ui("problem").textContent=text;
     box.append(button("Обновить данные",showBudget,"budgetReload"));
@@ -2792,12 +2794,189 @@ async function showBudget(){
     box.replaceChildren();issue("Не удалось загрузить расходы.");
   }
 }
+const categorizationURL="/api/settings/categorization";
+let rollbackPending=null;
+function categorizationDate(value){
+  return new Date(value*1000).toLocaleString("ru-RU",{
+    day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"
+  });
+}
+function renderEvaluation(host,entry){
+  if(!entry.candidate)return;
+  host.append(create("h4","Синтетическая контрольная выборка"),
+    create("small","Версия набора"),create("p",entry.controls,"version"));
+  if(entry.scores===null){
+    host.append(create("p","Метрики прежнего контрольного набора недоступны."));
+    return;
+  }
+  for(const [key,title] of [["sol","Sol · текст"],["luna","Luna · изображение и подпись"]]){
+    const scores=entry.scores?.[key];
+    if(!scores)continue;
+    host.append(create("h4",title));
+    statRow(host,"Примеров",scores.total);
+    statRow(host,"Полных пар",scores.paired);
+    if(scores.paired){
+      const before=scores.correct+scores.regressed,after=scores.correct+scores.fixed;
+      statRow(host,"Верных ответов до → после",before+" → "+after);
+    }
+    statRow(host,"Исправлено ошибок",scores.fixed);
+    statRow(host,"Из них по нужной теме",scores.targetFixed);
+    statRow(host,"Новых ошибок",scores.regressed);
+    statRow(host,"Оба ответа верны",scores.correct);
+    statRow(host,"Оба ответа ошибочны",scores.wrong);
+    statRow(host,"Пропуски",scores.missing);
+    statRow(host,"Отказы",scores.refused);
+    statRow(host,"Неопределённые ответы",scores.uncertain);
+    statRow(host,"Разные модели или версии",scores.mismatch);
+  }
+}
+function renderCategorization(box,data,actions){
+  const states={waiting:"Ожидание",offline:"Нет связи",analyzing:"Анализ исправлений",checking:"Идёт проверка",
+    applied:"Правило добавлено",rejected:"Правило отклонено",rolled_back:"Откат",expired:"Проверка устарела"};
+  const reasons={
+    offline:"Категоризация недоступна. Проверь подключение и обнови данные.",
+    scan:"Ждём проверки доступа к каналам и актуальности исправлений в Telegram.",
+    waiting:"Ждём новых независимых исправлений.",rule_limit:"Достигнут предел числа правил.",
+    owner:"Откат по запросу владельца.",baseline_changed:"Изменилась исходная версия.",
+    stale:"Данные для проверки устарели.",unsupported:"Недостаточно примеров для правила.",
+    no_coverage:"В контрольном наборе нет подходящей пары примеров для проверки правила.",
+    boundary:"Модель ошиблась на целевом примере или контрпримере.",
+    duplicate:"Такое правило уже есть.",length:"Превышена длина инструкции.",
+    incomplete:"Не для всех примеров удалось сравнить оба ответа.",regression:"Появились новые ошибки.",
+    no_gain:"Правило не исправило целевую ошибку.",improved:"Целевая ошибка исправлена.",
+    unconfirmed:"Результат запроса не подтверждён.",refusal:"Модель отказалась отвечать.",
+    paused:"Обработка приостановлена.",rate_check:"Расход превысил резерв. Нужна проверка тарифов.",
+    budget:"Лимита ленты не хватает на запрос.",improvement_budget:"Лимита на улучшение правил не хватает на запрос.",
+    cooldown:"Ждём повторной попытки после ограничения частоты запросов.",
+    revoked:"Условия для отправки запроса изменились.",cancelled:"Запрос отменён."
+  };
+  function reasonText({state,reason}){
+    if(reason==="duplicate"&&(state==="analyzing"||state==="checking"))return "Такой запрос уже зарегистрирован.";
+    return Object.hasOwn(reasons,reason)?reasons[reason]:"Причина неизвестна.";
+  }
+  const head=create("div",null,"budgetLine");
+  head.append(create("b",states[data.state]||"Состояние неизвестно"),button("Обновить",showCategorization,"budgetReload"));
+  box.append(head);
+  if(data.reason)box.append(create("p",reasonText(data)));
+  statRow(box,"Решений за 30 дней",data.totalDecisions??"—");
+  statRow(box,"Активных проверенных решений",data.decisions);
+  if(data.state!=="offline"&&data.nextScan)statRow(box,"Следующая проверка",categorizationDate(data.nextScan));
+  const {analysis,evaluation,limit}=data.budget;
+  const reserved=analysis.reserved+evaluation.reserved;
+  statRow(box,"Расход за месяц UTC",money(analysis.spent+evaluation.spent));
+  const costs=create("details");
+  costs.append(create("summary","Расходы на улучшение правил"));
+  statRow(costs,"Анализ · "+analysis.calls+" зап.",money(analysis.spent));
+  statRow(costs,"Проверка · "+evaluation.calls+" зап.",money(evaluation.spent));
+  statRow(costs,"Лимит на месяц",money(limit));
+  statRow(costs,"В резерве",money(reserved));
+  box.append(costs);
+  if(data.state!=="offline"){
+    box.append(create("h3","Активная версия"),create("p",data.activeVersion,"version"),
+      create("h3","Правила"));
+    for(const rule of data.rules)box.append(create("p",rule,"version"));
+    if(!data.rules.length)box.append(create("p","Действуют базовые правила."));
+    box.append(actions,create("h3","По исправленным постам"));
+    if(data.errors.length)box.append(create("small","Частые ошибки · исходная тема → выбранная"));
+    for(const row of data.errors){
+      statRow(box,topicName(row.before)+" → "+topicName(row.after),row.count);
+    }
+    if(!data.errors.length)box.append(create("p","Пока нет повторяющихся ошибок."));
+  }
+  box.append(create("h3","История"));
+  if(!data.history.length)box.append(create("p","Проверок ещё не было."));
+  for(const entry of data.history){
+    const item=create("details");
+    item.append(create("summary",categorizationDate(entry.created)+" · "+(states[entry.state]||"Состояние неизвестно")));
+    if(entry.reason)item.append(create("p",reasonText(entry)));
+    if(entry.completed)statRow(item,"Завершено",categorizationDate(entry.completed));
+    statRow(item,"Запросов",entry.calls);
+    statRow(item,"Расход",money(entry.spent));
+    statRow(item,"В резерве",entry.reserved==null?"—":money(entry.reserved));
+    statRow(item,"Суммарное время запросов",entry.elapsed.toLocaleString("ru-RU",{maximumFractionDigits:2})+" с");
+    item.append(create("h4","Исправленные посты"),
+      create("p",topicName(entry.before)+" → "+topicName(entry.after)));
+    statRow(item,"Примеров для анализа",entry.examples);
+    if(entry.rule)item.append(create("p",entry.rule,"version"));
+    item.append(create("small","Исходная версия"),create("p",entry.baseline,"version"));
+    if(entry.candidate)item.append(create("small","Версия с новым правилом"),create("p",entry.candidate,"version"));
+    renderEvaluation(item,entry);
+    box.append(item);
+  }
+}
+async function showCategorization(){
+  const id=dialog("Категоризация",()=>{
+    ui("appearance").click();
+    ui("openCategorization").focus();
+  });
+  const current=()=>id===dialogRun&&picker.open;
+  const box=create("div",null,"pilotBody categorization");
+  const note=create("div","Загружаем данные…");
+  note.setAttribute("role","status");
+  pickerBody.append(box);
+  box.append(note);
+  function issue(e,writing){
+    if(e.status===401)return error(e);
+    if(!current()){
+      if(writing)toast("Проверь активную версию в настройках");
+      return;
+    }
+    note.textContent=e.detail==="not linked"?"Telegram недоступен. Проверь подключение.":
+      writing&&e.status===409?"Версия изменилась. Обнови данные перед откатом.":
+      writing?"Не удалось подтвердить откат. Обнови данные и проверь активную версию.":
+      e.status===503?"Категоризация временно недоступна.":"Не удалось загрузить данные.";
+    const retry=button("Обновить данные",showCategorization,"budgetReload");
+    box.replaceChildren(note,retry);
+    retry.focus();
+  }
+  function render(data,saved=false){
+    if(!current()){
+      if(saved)toast("Откат выполнен");
+      return;
+    }
+    note.textContent=saved?"Откат выполнен.":"";
+    box.replaceChildren(note);
+    const actions=create("div");
+    renderCategorization(box,data,actions);
+    if(data.rollbackAllowed===true&&data.rollbackVersion){
+      const undo=button("Откатить последнее правило",()=>{
+        const cancel=button("Отмена",()=>{
+          actions.replaceChildren(undo);
+          undo.focus();
+        },"budgetReload");
+        const confirm=button("Подтвердить откат",async()=>{
+          if(!current()||rollbackPending)return;
+          cancel.disabled=confirm.disabled=true;
+          confirm.textContent="Выполняем откат…";
+          rollbackPending=api(categorizationURL+"/rollback",{expectedVersion:data.activeVersion});
+          try{render(await rollbackPending,true)}
+          catch(e){issue(e,true)}
+          finally{rollbackPending=null}
+        },"primary");
+        actions.replaceChildren(create("h3","Откатить последнее правило?"),
+          create("small","Активная версия"),create("p",data.activeVersion,"version"),
+          create("small","После отката"),create("p",data.rollbackVersion,"version"),
+          cancel,confirm);
+        cancel.focus();
+      },"rollback");
+      actions.append(undo);
+    }
+    if(saved){box.scrollTop=0;ui("close").focus()}
+  }
+  try{
+    if(rollbackPending)await rollbackPending.catch(()=>{});
+    if(current())render(await api(categorizationURL));
+  }catch(e){issue(e,false)}
+}
 ui("appearance").onclick=()=>{
   const run=dialog("Настройки"),wrap=create("div",null,"appearanceBody");
   pickerBody.append(wrap);
-  const budgetLink=button("Лимит OpenAI",showBudget,"prefLink");
-  budgetLink.id="openBudget";budgetLink.append(create("span","›"));
-  wrap.append(budgetLink);
+  for(const [id,title,open] of [["openBudget","Лимит OpenAI",showBudget],
+    ["openCategorization","Категоризация",showCategorization]]){
+    const link=button(title,open,"prefLink settingsLink");
+    link.id=id;link.append(create("span","›"));
+    wrap.append(link);
+  }
   if(portal.enabled||canEnroll)portal.settings(wrap);
   const choices=create("div",null,"themes");
   wrap.append(create("b","Тема приложения"),choices);

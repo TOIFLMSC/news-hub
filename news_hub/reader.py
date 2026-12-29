@@ -290,6 +290,10 @@ class Reader:
         self.read_changes = {}
         self.previews = {}
         self.content_versions = {}
+        self.prompt_epoch = object()
+        self.prompt_verified = set()
+        self.prompt_retry = {}
+        self.prompt_origins = set()
         self.read_event = asyncio.Event()
         self.warming = False
         self.chats = {}
@@ -305,6 +309,7 @@ class Reader:
         self.loads = set()
 
     def start(self):
+        self.reset_prompt_proofs()
         for cid, c in self.chats.items():
             c["saved"] = cid == self.tg.me
         with store.transaction(self.path) as db:
@@ -325,6 +330,12 @@ class Reader:
         if self.folders and not self.warming and self.tg.state == "ready":
             self.warming = True
             self.tg.background(self.load_folders())
+
+    def reset_prompt_proofs(self):
+        self.prompt_epoch = object()
+        self.prompt_verified.clear()
+        self.prompt_retry.clear()
+        self.prompt_origins.clear()
 
     async def load_folders(self):
         attempted = set()
@@ -585,6 +596,9 @@ class Reader:
         elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
             if cid in self.active or cid in self.excluded:
                 self.purge_deleted(cid, e["message_ids"])
+        elif typ == "updateMessageEdited" and (cid in self.active or cid in self.excluded):
+            with store.transaction(self.path) as db:
+                self.invalidate_prompt(db, str(cid), e["message_id"])
         elif typ == "updateMessageContent" and (cid in self.active or cid in self.excluded):
             self.changed_content(cid, e["message_id"])
         elif cid not in self.active:
@@ -599,12 +613,20 @@ class Reader:
         self.completed_scans.discard(cid)
         self.scan_tokens.pop(cid, None)
 
+    @staticmethod
+    def invalidate_prompt(db, src, mid):
+        store.invalidate_prompt(db, src, mid)
+        album = db.execute(
+            "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
+        ).fetchone()
+        if album and album[0] != mid:
+            store.invalidate_prompt(db, src, album[0])
+        return album
+
     def changed_content(self, cid, mid):
         with store.transaction(self.path) as db:
             src = str(cid)
-            album = db.execute(
-                "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
-            ).fetchone()
+            album = self.invalidate_prompt(db, src, mid)
             if self.clear_annotations(db, [(src, album[0] if album else mid)]):
                 store._refresh(db)
             if cid not in self.active:
@@ -645,9 +667,7 @@ class Reader:
             affected = set(mids)
             corrected = False
             for mid in mids:
-                part = db.execute(
-                    "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
-                ).fetchone()
+                part = self.invalidate_prompt(db, src, mid)
                 if part:
                     affected.add(part[0])
                     corrected |= self.clear_annotations(db, [(src, part[0])])

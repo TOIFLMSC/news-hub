@@ -1,6 +1,7 @@
 """The server owns the paid queue. The desktop can only rank verified input."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -12,11 +13,21 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import budget, pilot, store, vision, vision_input
+from . import (
+    budget,
+    pilot,
+    prompt_learning,
+    prompt_memory,
+    store,
+    topic_prompt,
+    vision,
+    vision_input,
+)
 from . import vision_source as source
 from .vision_meter import DOLLAR, Meter, Paused
 
 TTL = 48 * 3600
+# Historical billing namespace. An instruction change alone must never buy a post again.
 VERSION = "topics12.2"
 PHOTO, TEXT = "gpt-6-luna", "gpt-6.2-sol"
 log = logging.getLogger(__name__)
@@ -70,12 +81,16 @@ class Cloud:
         self.cipher = Fernet(config["storage"].encode("ascii"))
         self.stopping = asyncio.Event()
         self.meter = Meter(self.path, self.paused, create=False)
-        self.meter.instructions = config["instructions"]
+        self.instructions = config["instructions"]
+        topic_prompt.compose(self.instructions)
         self.meter.feed_limit = budget.limit
         self.budget_retry = {}
         self.period = None
         self.transport = vision.request
         self.task = None
+        self.refresh_task = None
+        self.learning_task = None
+        self.slots = asyncio.Semaphore(2)
         self.retry = {}
 
     def paused(self):
@@ -106,6 +121,7 @@ class Cloud:
             if not row or not source.valid_keys(self.path, db, self.tg, {key: row[0]}):
                 raise HTTPException(409, "Context expired")
             item["context"] = self.unpack(key, *row)
+            item["context"].pop("origin", None)
 
     def checked(self, key, stamp):
         if self.stopping.is_set() or self.tg.state != "ready":
@@ -149,9 +165,40 @@ class Cloud:
                 "INSERT OR IGNORE INTO cloud_cache VALUES(?,?,?,?,?,?,?)",
                 (key, stamp, int(time.time()), blob, *address, parent["mid"] if parent else None),
             )
+            if result:
+                origin = {
+                    "stamp": raw["original_stamp"],
+                    "parent_stamp": raw["parent_stamp"],
+                    "fingerprint": pilot.token(
+                        " ".join(post.text.casefold().split()),
+                        " ".join(post.parent.casefold().split()),
+                        *(hashlib.sha256(photo).hexdigest() for photo in post.photos),
+                    ),
+                    "reply": parent_id,
+                    "parts": row["album"] + (parent["album"] if parent else []),
+                    "parent": topic_prompt.features(post.parent),
+                    "photo": topic_prompt.features(result["media_summary"]),
+                }
+                db.execute(
+                    "INSERT OR IGNORE INTO prompt_pending VALUES(?,?,?)",
+                    (key, stamp, prompt_memory.encrypt(self, origin)),
+                )
+
+        prompt = None
 
         async def confirm():
-            return self.checked(key, stamp)
+            if not self.checked(key, stamp):
+                return False
+            if prompt:
+                with source.reading(self.path) as db:
+                    if prompt_learning.compose(db, self, examples).version != prompt.version:
+                        return False
+                    if prompt.decisions:
+                        live = {
+                            d["id"] for d in prompt_memory.decisions(db, self, only=prompt.decisions)
+                        }
+                        return set(prompt.decisions) <= live
+            return True
 
         def valid():
             return asyncio.run_coroutine_threadsafe(confirm(), loop).result(timeout=8)
@@ -177,6 +224,12 @@ class Cloud:
                 tag = self.meter.next_tag([*base, "changed", stamp], models)
             if not tag:
                 return
+            with source.reading(self.path) as db:
+                row, _, parent = proof
+                examples = prompt_memory.similar(
+                    db, self, post, (row["source"], row["mid"]), parent["mid"] if parent else None
+                )
+                prompt = prompt_learning.compose(db, self, examples)
             try:
                 self.meter.analyze(
                     "feed",
@@ -188,6 +241,7 @@ class Cloud:
                     valid=valid,
                     stage=stage,
                     identity=(key, stamp),
+                    prompt=prompt,
                 )
                 return
             except vision.Invalid as exc:
@@ -211,6 +265,7 @@ class Cloud:
                     source.Pick(scope="feed", key=key, stamp=stamp),
                     address,
                     can_bill=can_bill,
+                    local_proof=True,
                 )
 
         with source.reading(self.path) as db:
@@ -258,7 +313,8 @@ class Cloud:
             proof = reader.vision_proofs[key]
             if proof[1] != stamp:
                 return False
-            await asyncio.to_thread(self.analyze, raw, asyncio.get_running_loop(), proof[3:])
+            async with self.slots:
+                await asyncio.to_thread(self.analyze, raw, asyncio.get_running_loop(), proof[3:])
             if self.stopping.is_set():
                 return False
             await read(stamp)
@@ -279,13 +335,17 @@ class Cloud:
                     (key, stamp, data["category"], *address),
                 )
                 db.execute("UPDATE cloud_control SET changes=changes+1")
+                prompt_memory.publish(db, self, address, key, stamp, data)
         return True
 
-    async def wave(self):
+    async def wave(self, *, improve=False):
         with store.transaction(self.path) as db:
             db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
+            prompt_memory.expire(db)
         if self.paused() or self.tg.state != "ready":
             return 15
+        if not self.refresh_task or self.refresh_task.done():
+            self.refresh_task = asyncio.create_task(prompt_memory.refresh(self))
         now = time.monotonic()
         self.retry = {k: v for k, v in self.retry.items() if v > now}
         with source.reading(self.path) as db:
@@ -369,12 +429,21 @@ class Cloud:
                         backoff = True
             if backoff:
                 return 60
+        if improve and not work and (not self.learning_task or self.learning_task.done()):
+            self.learning_task = asyncio.create_task(self.improve())
         return 1 if len(work) > 32 else 20
+
+    async def improve(self):
+        try:
+            async with self.slots:
+                await asyncio.to_thread(prompt_learning.step, self)
+        except (Paused, vision.Invalid, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            log.warning("Prompt improvement deferred (%s)", type(exc).__name__)
 
     async def run(self):
         while not self.stopping.is_set():
             try:
-                delay = await self.wave()
+                delay = await self.wave(improve=True)
             except (
                 sqlite3.Error,
                 OSError,
@@ -389,6 +458,11 @@ class Cloud:
                 await asyncio.wait_for(self.stopping.wait(), delay)
             except TimeoutError:
                 pass
+        if self.refresh_task:
+            self.refresh_task.cancel()
+            await asyncio.gather(self.refresh_task, return_exceptions=True)
+        if self.learning_task:
+            await asyncio.gather(self.learning_task, return_exceptions=True)
 
 
 def register(app, path, tg):
