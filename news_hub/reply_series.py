@@ -1,6 +1,7 @@
 """Optional reply context for selected channel posts. No read receipts or ingestion."""
 
 import asyncio
+import json
 import secrets
 import sqlite3
 import time
@@ -41,7 +42,7 @@ def valid(parts, cid, mid, since):
     )
 
 
-def permitted(db, parts, *, anchor=False):
+def permitted(db, parts, *, anchor=False, editing=False):
     """Recheck live flags and revision. A compacted post has no stored body."""
     m = parts[-1]
     key = str(m["chat_id"]), m["id"]
@@ -65,9 +66,23 @@ def permitted(db, parts, *, anchor=False):
         # A read receipt can remove the job while we are resolving the thread.
         if row[8] is not None and not row[9]:
             return False
-    elif row[6] or key[1] <= (row[7] or 0):
+    elif not editing and (row[6] or key[1] <= (row[7] or 0)):
         return False
     return bool(row[5]) or not (row[4] or promotions.signals(combined(parts))[0])
+
+
+def editable_series(db, originals):
+    """One connected component of direct replies, including replies to album parts."""
+    members = set()
+    for i, parts in enumerate(sorted(originals, key=lambda g: g[0]["id"])):
+        if i and parent(parts) not in members:
+            return False
+        if not permitted(db, parts, editing=True) or any(
+            p["content"].get("is_secret") or p["id"] in members for p in parts
+        ):
+            return False
+        members.update(p["id"] for p in parts)
+    return bool(members)
 
 
 def filter_quote(db, msg):
@@ -201,6 +216,13 @@ class Series:
                         if not permitted(db, parts):
                             del side[i:]
                             break
+                manual = dict(
+                    db.execute(
+                        """SELECT mid,category FROM corrections c JOIN posts USING(source,mid,revision)
+                       WHERE source=? AND mid IN (SELECT value FROM json_each(?))""",
+                        (str(cid), json.dumps([g[-1]["id"] for g in older + newer])),
+                    )
+                )
         except sqlite3.OperationalError:
             return []
         index = {(cid, p["id"]): p for group in [anchor, *older, *newer] for p in group}
@@ -212,5 +234,6 @@ class Series:
                     msg.update(replyTo=None, reply="")
                 else:
                     q["pending"] = False
+            msg["manualTopic"] = manual.get(group[-1]["id"])
             result.append(dict(msg, name=reader.chats[cid]["name"], rateable=False))
         return result

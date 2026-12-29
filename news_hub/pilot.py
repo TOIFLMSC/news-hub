@@ -249,6 +249,48 @@ def examples(db, topics, offset, ads=False):
     ).fetchall()
 
 
+def _grouped(mode, verified):
+    query = """WITH eligible AS (
+      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
+        coalesce(c.category,t.category,'pending') own,c.category manualTopic,
+        coalesce(t.category,'pending') predicted,
+        CASE WHEN f.mid IS NULL AND x.event IS NULL AND t.event IS NOT NULL THEN t.event
+             ELSE p.source||':'||p.mid END story
+      FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
+      LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
+      LEFT JOIN corrections c USING(source,mid,revision)
+      LEFT JOIN ad_flags f USING(source,mid)
+      WHERE s.active AND NOT p.seen AND p.mid>s.read_until
+        AND (f.mid IS NULL OR ?='missed')
+        AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
+      themed AS (SELECT *,first_value(own) OVER
+          (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
+      grouped AS (SELECT themed.*,
+          first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
+          first_value(mid) OVER w AS ident FROM themed CROSS JOIN pilot
+          WHERE (?='all' OR (?='selected' AND score>=threshold)
+             OR (?='missed' AND (score<threshold OR ad)))
+          WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
+    args = (mode, verified, verified, mode, mode, mode)
+    return query, args
+
+
+def series_topics(db, mode, verified, source, mids):
+    """Project after grouping. A story can have an earlier lead outside the selection."""
+    query, args = _grouped(mode, verified)
+    counts, topics = {}, {}
+    for category, size, members in db.execute(
+        query
+        + """SELECT category, count(*), json_group_array(CAST(mid AS TEXT))
+            FILTER (WHERE source=? AND mid IN (SELECT value FROM json_each(?)))
+            FROM grouped GROUP BY category""",
+        (*args, source, json.dumps(mids)),
+    ):
+        counts[category] = size
+        topics.update(dict.fromkeys(json.loads(members), category))
+    return {"ok": True, "topicCounts": counts, "topics": topics}
+
+
 def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None, known=None):
     if mode == "saved":
         rows = db.execute(
@@ -282,28 +324,7 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
             cursor = json.dumps([last["published"], last["source"], last["mid"]])
         return [dict(r, mid=str(r["mid"])) for r in rows[:limit]], cursor
     # Order complete groups by their earliest eligible original before applying a cursor.
-    query = """WITH eligible AS (
-      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
-        coalesce(c.category,t.category,'pending') own,c.category manualTopic,
-        coalesce(t.category,'pending') predicted,
-        CASE WHEN f.mid IS NULL AND x.event IS NULL AND t.event IS NOT NULL THEN t.event
-             ELSE p.source||':'||p.mid END story
-      FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
-      LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
-      LEFT JOIN corrections c USING(source,mid,revision)
-      LEFT JOIN ad_flags f USING(source,mid)
-      WHERE s.active AND NOT p.seen AND p.mid>s.read_until
-        AND (f.mid IS NULL OR ?='missed')
-        AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
-      themed AS (SELECT *,first_value(own) OVER
-          (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
-      grouped AS (SELECT themed.*,
-          first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
-          first_value(mid) OVER w AS ident FROM themed CROSS JOIN pilot
-          WHERE (?='all' OR (?='selected' AND score>=threshold)
-             OR (?='missed' AND (score<threshold OR ad)))
-          WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
-    args = (mode, verified, verified, mode, mode, mode)
+    query, args = _grouped(mode, verified)
     if counts is not None:
         counts.update(
             db.execute(query + "SELECT category,count(*) FROM grouped GROUP BY category", args)

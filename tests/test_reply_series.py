@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from news_hub import albums, store
 from news_hub.api import create_app
 from news_hub.reader import original, window_id
+from news_hub.recommendations import Change
 from news_hub.telegram import TelegramError
 
 
@@ -43,6 +44,7 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         tg = SimpleNamespace(me=5, path=self.path, state="ready", call=AsyncMock())
         app = create_app(self.path, "test", tg)
         self.timeline = next(r.endpoint for r in app.routes if r.path == "/api/timeline")
+        self.topic = next(r.endpoint for r in app.routes if r.path == "/api/pilot/topic")
         self.r = r = tg.reader_state
         r.active.add(101)
         r.checked.add(101)
@@ -87,6 +89,129 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
             store.mark(db, "101", 3)
         self.assertEqual(await self.sequence(ref), [])
         self.r.tg.call.assert_not_called()
+
+    async def series_change(self):
+        anchor = (await self.timeline(mode="selected"))["items"][0]
+        items = await self.sequence(anchor["replyRef"])
+        items.insert(3, anchor)
+        return Change(
+            series="selected",
+            items=[
+                dict(m, stamp=m["menuStamp"], category="politics", expected=m["manualTopic"])
+                for m in items
+            ],
+        )
+
+    async def test_series_corrections_undo_and_learning_without_votes(self):
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM posts WHERE mid=1")
+            db.execute(
+                "INSERT INTO corrections SELECT source,mid,revision,'ai' FROM posts WHERE mid=2"
+            )
+            db.execute(
+                "INSERT INTO bookmarks SELECT source,mid,published,'ai' FROM posts WHERE mid=2"
+            )
+            version = db.execute("SELECT version FROM pilot").fetchone()[0]
+        change = await self.series_change()
+        self.assertEqual(change.items[1].expected, "ai")
+        result = await self.topic(change)
+        self.assertEqual(result["topicCounts"], {"politics": 1})
+        snapshot = await self.r.examples(set(), semantic=True, topics=True)
+        self.assertEqual(snapshot["version"], version + 1)
+        self.assertEqual([v["topic"] for v in snapshot["meta"].values()], ["politics"] * 6)
+        self.assertEqual(list(snapshot["labels"].values()), [None] * 6)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 7)
+            self.assertEqual(db.execute("SELECT category FROM bookmarks").fetchone()[0], "politics")
+            store.mark(db, "101", 4)
+        for item in change.items:
+            item.category, item.expected = item.expected, item.category
+        await self.topic(change)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM corrections").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT category FROM bookmarks").fetchone()[0], "ai")
+            self.assertEqual(db.execute("SELECT sum(seen) FROM posts").fetchone()[0], 1)
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM jobs WHERE mid IN (1,4)").fetchone()[0], 0
+            )
+
+            original(db, [self.rows[1]])
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE mid=1").fetchone()[0], 1)
+
+    async def test_context_album_is_one_example_and_edits_retire_it(self):
+        self.rows[1]["media_album_id"] = self.rows[2]["media_album_id"] = "123"
+        self.rows[2].pop("reply_to")
+        self.rows[3]["reply_to"]["message_id"] = 1
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM posts WHERE mid IN (1,2)")
+        change = await self.series_change()
+        self.assertEqual(sorted(item.mid for item in change.items), [2, 3, 4, 5, 6, 7])
+        await self.topic(change)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM corrections WHERE mid=2").fetchone()[0], 1
+            )
+        self.r.changed_content(101, 1)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM corrections WHERE mid=2").fetchone()[0], 0
+            )
+
+    async def test_series_in_story_keeps_unrelated_manual_topic_and_visible_counts(self):
+        self.r.active.add(102)
+        self.r.checked.add(102)
+        self.r.chats[102] = {"channel": True, "name": "Other", "avatar": None}
+        with store.transaction(self.path) as db:
+            store.read_to(db, "102", 0)
+            db.execute("UPDATE sources SET active=1")
+            original(db, [dict(message(4), chat_id=102, date=self.rows[4]["date"] - 10)])
+            db.execute("UPDATE jobs SET score=.05 WHERE source='102'")
+            db.execute(
+                "INSERT INTO predictions SELECT source,mid,revision,1,'tech','event' FROM posts WHERE mid=4"
+            )
+            db.execute(
+                "INSERT INTO corrections SELECT source,mid,revision,'economy' FROM posts WHERE source='102'"
+            )
+        result = await self.topic(await self.series_change())
+        self.assertEqual(result["topics"], {"4": "economy"})
+        self.assertEqual(result["topicCounts"], {"economy": 1})
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                [
+                    tuple(r)
+                    for r in db.execute(
+                        "SELECT source,category FROM corrections WHERE mid=4 ORDER BY source"
+                    )
+                ],
+                [("101", "politics"), ("102", "economy")],
+            )
+
+    async def test_series_preconditions_rollback_every_member(self):
+        change = await self.series_change()
+        for failure in ("foreign", "duplicate", "broken", "edited", "ad", "concurrent"):
+            trial = change.model_copy(deep=True)
+            last = trial.items[-1]
+            self.rows[6] = message(6, 5)
+            self.rows[6]["date"] = last.revision
+            if failure == "foreign":
+                last.source = "102"
+            elif failure == "duplicate":
+                last.mid = 2
+            elif failure == "broken":
+                self.rows[6]["reply_to"]["message_id"] = 99
+            elif failure == "edited":
+                self.rows[6]["edit_date"] = last.revision + 1
+            elif failure == "ad":
+                with store.transaction(self.path) as db:
+                    db.execute("INSERT INTO ad_flags VALUES('101',6)")
+            else:
+                last.expected = "ai"
+            with self.assertRaises(HTTPException, msg=failure) as exc:
+                await self.topic(trial)
+            self.assertEqual(exc.exception.status_code, 409)
+            with store.transaction(self.path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM corrections").fetchone()[0], 0)
+                db.execute("DELETE FROM ad_flags")
 
     async def test_redaction_of_excluded_ancestor_and_own_quote(self):
         ref = await self.ref()
