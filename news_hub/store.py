@@ -58,6 +58,26 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE TABLE IF NOT EXISTS worker_state(
  id INTEGER PRIMARY KEY CHECK(id=1), last_poll INTEGER);
 CREATE INDEX IF NOT EXISTS waiting ON jobs(pending,expires);
+-- Persist feed impressions until a Telegram inbox update confirms the boundary.
+CREATE TABLE IF NOT EXISTS feed_read_state(
+ id INTEGER PRIMARY KEY CHECK(id=1), sent INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS feed_reads(
+ source TEXT NOT NULL, mid INTEGER NOT NULL, revision INTEGER NOT NULL,
+ stamp TEXT, parts TEXT NOT NULL, submitted INTEGER NOT NULL DEFAULT 0,
+ legacy INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+ CHECK((legacy=1 AND stamp IS NULL) OR (legacy=0 AND stamp IS NOT NULL)),
+ PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS feed_reads_boundary AFTER UPDATE OF read_until ON sources BEGIN
+ DELETE FROM feed_reads WHERE source=NEW.id AND mid<=NEW.read_until;
+END;
+CREATE TRIGGER IF NOT EXISTS feed_reads_excluded AFTER UPDATE ON sources
+WHEN NEW.excluded OR NOT NEW.active BEGIN
+ DELETE FROM feed_reads WHERE source=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS feed_reads_edited AFTER UPDATE OF revision ON posts
+WHEN NEW.revision!=OLD.revision BEGIN
+ DELETE FROM feed_reads WHERE source=OLD.source AND mid=OLD.mid;
+END;
 CREATE TABLE IF NOT EXISTS topic_replies(
  source TEXT, mid INTEGER, parent INTEGER NOT NULL, PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
@@ -198,6 +218,31 @@ def migrate(path):
                LEFT JOIN broad_topics b USING(source,mid,revision)
                WHERE m.parts IS NULL OR c.category IS NOT d.category OR b.mid IS NOT NULL)"""
         )
+        if "legacy" not in {r[1] for r in db.execute("PRAGMA table_info(feed_reads)")}:
+            # Earlier queues mixed unstamped client requests with imported views.
+            db.execute("ALTER TABLE feed_reads ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE feed_reads ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
+            db.execute("DELETE FROM feed_reads WHERE stamp IS NULL")
+        if db.execute("INSERT OR IGNORE INTO feed_read_state(id) VALUES(1)").rowcount:
+            # Import once. An old vote also set seen, so any rating is ambiguous.
+            # A withdrawn vote that left no rating cannot be distinguished from a view.
+            db.execute(
+                """INSERT INTO feed_reads(source,mid,revision,legacy,parts)
+                   SELECT p.source,p.mid,p.revision,1,json_array(p.mid)
+                   FROM posts p JOIN sources s ON s.id=p.source
+                   JOIN audit USING(source,mid,revision)
+                   LEFT JOIN ratings r USING(source,mid)
+                   LEFT JOIN ad_flags f USING(source,mid)
+                   LEFT JOIN ad_audit a USING(source,mid,revision)
+                   LEFT JOIN jobs j USING(source,mid)
+                   WHERE p.seen AND p.body='' AND p.revision>0 AND p.mid>s.read_until
+                   AND s.active AND NOT s.excluded AND r.mid IS NULL AND j.mid IS NULL
+                   AND f.mid IS NULL AND a.mid IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM album_parts b WHERE b.source=p.source
+                                  AND b.mid=p.mid)
+                   AND NOT EXISTS(SELECT 1 FROM audit old WHERE old.source=p.source
+                                  AND old.mid=p.mid AND old.revision!=p.revision)"""
+            )
         db.commit()
 
 
@@ -362,6 +407,7 @@ def rate(db, source, mid, label):
     if label not in LABELS:
         raise ValueError("unknown signal")
     if label == "ad":
+        db.execute("DELETE FROM feed_reads WHERE source=? AND mid=?", (source, mid))
         invalidate_prompt(db, source, mid)
         db.execute("DELETE FROM ad_exceptions WHERE source=? AND mid=?", (source, mid))
     state = db.execute("SELECT excluded FROM sources WHERE id=?", (source,)).fetchone()
@@ -488,5 +534,9 @@ def status(db):
         db.execute("""SELECT (SELECT count(*) FROM sources WHERE active) AS sources,
         (SELECT count(*) FROM jobs WHERE pending) AS queued,
         (SELECT count(*) FROM jobs LEFT JOIN ad_flags f USING(source,mid) WHERE score>=0.5 AND f.mid IS NULL) AS ready,
-        (SELECT last_poll FROM worker_state) AS last_poll""").fetchone()
+        (SELECT last_poll FROM worker_state) AS last_poll,
+        (SELECT sent FROM feed_read_state WHERE id=1) AS feedReadSent,
+        (SELECT count(*) FROM feed_reads WHERE NOT submitted) AS feedReadWaiting,
+        (SELECT count(*) FROM feed_reads WHERE submitted) AS feedReadAwaitingAck,
+        (SELECT count(*) FROM feed_reads WHERE legacy) AS feedReadLegacy""").fetchone()
     )

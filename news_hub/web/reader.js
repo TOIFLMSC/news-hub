@@ -413,7 +413,7 @@ function reset(){
   ui("readHere")?.remove();
   stopFeedClock();clearTimeout(feedCheckTimer);clearTimeout(feedPrefetch);feedPrefetch=0;
   epoch++;loading=false;topEnd=end=gap=afterStalled=false;lastSeen.clear();marked.clear();sweep=null;
-  feedObserver.disconnect();onScreen.clear();aheadPage=null;
+  feedObserver.disconnect();onScreen.clear();sentViews.clear();aheadPage=null;
   ui("toast").hidden=true;
   clearTimeout(settle);clearTimeout(viewTimer);viewTimer=0;
   for(const el of posts.querySelectorAll("video,audio"))unload(el);
@@ -1099,8 +1099,12 @@ function actions(el,m){
   const card=el.closest("article");
   async function vote(label,undo=true,prev=m.label??null){
     foot.inert=true;
+    if(label==="ad")m.pendingAd=true;
     try{await writeFeed("/api/decision",{source:m.source,mid:m.mid,label:label||"remove"})}
-    finally{foot.inert=false}
+    finally{
+      foot.inert=false;
+      if(label==="ad"){m.pendingAd=false;schedule()}
+    }
     m.label=label;draw();
     if(!card.isConnected)return;
     if(news&&groupTopics()&&label)confirmRead(m);
@@ -1367,8 +1371,8 @@ function trackScroll(){
   if(!sweep||sweep.height!==h)sweep={height:h,min:y,max:y};
   sweep.min=Math.min(sweep.min,y);sweep.max=Math.max(sweep.max,y);
 }
-// Reading the feed never advances a Telegram chat's inbox boundary.
-const seenAfter=320,exposures=new Map(),onScreen=new Set();
+// Only confirmed feed views can advance a verified, uninterrupted unread prefix.
+const seenAfter=320,exposures=new Map(),onScreen=new Set(),sentViews=new Set();
 const feedObserver=new IntersectionObserver(entries=>{
   for(const {target,isIntersecting} of entries){
     if(isIntersecting&&target.isConnected)onScreen.add(target);
@@ -1394,9 +1398,9 @@ function recordFeed(flush=false){
     const m=el.message,started=exposures.get(el);
     exposures.delete(el);
     if(flush&&started==null)continue;
-    if(!el.isConnected||!m||m.partial||m.ad||m.contextOnly||el.classList.contains("replyContext"))continue;
+    if(!el.isConnected||!m||m.partial||m.ad||m.pendingAd||m.label==="ad"||m.contextOnly||el.classList.contains("replyContext"))continue;
     const key=m.source+"/"+m.mid;
-    if(marked.has(key))continue;
+    if(sentViews.has(key))continue;
     const rect=el.getBoundingClientRect();
     if(!rect.height)continue;
     const visible=Math.min(rect.bottom,area.bottom)-Math.max(rect.top,top);
@@ -1411,13 +1415,18 @@ function recordFeed(flush=false){
       }
       continue;
     }
+    sentViews.add(key);
     countRead(m);
     const id=epoch;
-    writeFeed("/api/decision",{source:m.source,mid:m.mid,label:"seen"}).catch(()=>{
-      if(id!==epoch||m.confirmedVote)return;
-      marked.delete(key);
-      changeCount(m.category,1);
-      setTimeout(()=>{if(id===epoch&&!viewTimer&&canRead())viewTimer=setTimeout(record,0)},4000);
+    writeFeed("/api/decision",{source:m.source,mid:m.mid,label:"seen",
+      revision:m.revision,stamp:m.topicStamp??m.menuStamp}).catch(()=>{
+      if(id!==epoch)return;
+      if(!m.confirmedVote&&marked.delete(key))changeCount(m.category,1);
+      setTimeout(()=>{
+        if(id!==epoch)return;
+        sentViews.delete(key);
+        if(!viewTimer&&canRead())viewTimer=setTimeout(record,0);
+      },4000);
     });
   }
   if(!flush&&Number.isFinite(delay))viewTimer=setTimeout(record,Math.ceil(delay));

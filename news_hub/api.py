@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import categorization, cloud, recommendations, store
+from . import categorization, cloud, feed_reads, recommendations, store
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
 from .telegram import Telegram, TelegramError, parameters
@@ -26,6 +26,8 @@ class Decision(BaseModel):
     source: str
     mid: int
     label: Literal["like", "dislike", "topic", "repeat", "style", "ad", "remove", "seen"]
+    revision: int | None = Field(default=None, ge=0, lt=2**63)
+    stamp: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def create_app(path, revision, telegram=None):
@@ -185,6 +187,8 @@ def create_app(path, revision, telegram=None):
                 return status()
             with store.transaction(path) as db:
                 if item.label == "seen":
+                    if tg and item.revision is not None:
+                        feed_reads.record(db, tg.reader_state, item)
                     store.mark(db, item.source, item.mid)
                 else:
                     store.rate(

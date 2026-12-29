@@ -545,6 +545,7 @@ class Reader:
                     "updateMessageContent",
                     "updateChatLastMessage",
                     "updateChatHasProtectedContent",
+                    "updateChatIsMarkedAsUnread",
                     "updateChatReadInbox",
                 )
                 or (typ == "updateDeleteMessages" and not e.get("from_cache"))
@@ -598,7 +599,7 @@ class Reader:
                 self.purge_deleted(cid, e["message_ids"])
         elif typ == "updateMessageEdited" and (cid in self.active or cid in self.excluded):
             with store.transaction(self.path) as db:
-                self.invalidate_prompt(db, str(cid), e["message_id"])
+                self.invalidate_original(db, str(cid), e["message_id"])
         elif typ == "updateMessageContent" and (cid in self.active or cid in self.excluded):
             self.changed_content(cid, e["message_id"])
         elif cid not in self.active:
@@ -614,7 +615,12 @@ class Reader:
         self.scan_tokens.pop(cid, None)
 
     @staticmethod
-    def invalidate_prompt(db, src, mid):
+    def invalidate_original(db, src, mid):
+        db.execute(
+            """DELETE FROM feed_reads WHERE source=? AND
+               (mid=? OR ? IN (SELECT value FROM json_each(parts)))""",
+            (src, mid, mid),
+        )
         store.invalidate_prompt(db, src, mid)
         album = db.execute(
             "SELECT mid FROM album_parts WHERE source=? AND part=?", (src, mid)
@@ -626,7 +632,7 @@ class Reader:
     def changed_content(self, cid, mid):
         with store.transaction(self.path) as db:
             src = str(cid)
-            album = self.invalidate_prompt(db, src, mid)
+            album = self.invalidate_original(db, src, mid)
             if self.clear_annotations(db, [(src, album[0] if album else mid)]):
                 store._refresh(db)
             if cid not in self.active:
@@ -667,7 +673,7 @@ class Reader:
             affected = set(mids)
             corrected = False
             for mid in mids:
-                part = self.invalidate_prompt(db, src, mid)
+                part = self.invalidate_original(db, src, mid)
                 if part:
                     affected.add(part[0])
                     corrected |= self.clear_annotations(db, [(src, part[0])])
@@ -1229,6 +1235,9 @@ class Reader:
                 self.due[cid] = 0
             else:
                 self.completed_scans.add(cid)
+                from .feed_reads import flush
+
+                await flush(self, cid)
 
     async def examples(self, known, *, offset=0, semantic=False, topics=False, ads=False):
         with store.transaction(self.path) as db:
