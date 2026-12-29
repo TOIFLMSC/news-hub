@@ -53,6 +53,57 @@ aside{display:flex;width:clamp(368px,33%,480px);border-right:1px solid var(--lin
 #back{display:none}
 #scroll{flex:1;overflow-anchor:none}
 #posts{max-width:704px;margin:auto;padding:18px 12px 48px}
+#history{
+  position:relative;overflow:hidden;display:flex;flex-direction:column;flex:1;min-height:0;
+  --rise:0px;--travel:calc(76px + max(12px,env(safe-area-inset-bottom)))
+}
+#history:has(#channelPull.active){
+  --remaining:calc(1 - var(--progress));
+  --rise:calc((1 - var(--remaining) * var(--remaining) * var(--remaining)) * var(--travel))
+}
+/* Move the viewport and the preview together. The posts stay in the same
+   coordinates relative to the viewport used by record() and pagination. */
+#scroll{transform:translateY(calc(-1 * var(--rise)));transition:transform .25s ease}
+#history.channel #scroll{padding-bottom:env(safe-area-inset-bottom)}
+#nextChannel{
+  display:flex;align-items:center;gap:9px;width:max-content;max-width:min(90%,330px);
+  height:44px;margin:-44px auto 0;color:var(--text);font-size:14px;
+  background:var(--panel);border-radius:22px;padding:5px 13px 5px 6px
+}
+#nextChannel:hover{background:var(--hover)}
+#nextChannel .avatar{width:32px;height:32px}
+#nextChannel b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#nextChannel svg{width:20px;flex:none;fill:none;stroke:var(--blue);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#history:has(#channelPull.active) #nextChannel{visibility:hidden}
+#channelPull{
+  position:absolute;top:100%;left:50%;
+  width:min(calc(100% - 24px),288px);height:76px;display:flex;
+  align-items:center;gap:12px;padding:9px 19px 9px 9px;
+  background:var(--panel);border:1px solid var(--line);border-radius:38px;
+  box-shadow:0 8px 28px #0004;pointer-events:none;visibility:hidden;opacity:0;
+  transform:translate(-50%,calc(-1 * var(--rise)));transition:transform .25s ease,opacity .2s,visibility 0s .25s
+}
+#history.instant #scroll,#history.instant #channelPull,#history:has(#channelPull.active) #scroll{transition:none}
+#channelPull.active{
+  visibility:visible;opacity:1;transition:opacity .13s,border-color .17s,box-shadow .17s;
+}
+#channelPull .pullRing{
+  flex:none;border-radius:50%;padding:4px;
+  background:conic-gradient(var(--blue) calc(var(--progress) * 1turn),var(--line) 0)
+}
+#channelPull .avatar{border:2px solid var(--panel);width:48px;height:48px}
+#channelPull div{min-width:0}
+#channelPull b,#channelPull small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#channelPull small{transition:color .17s}
+#channelPull.ready{
+  border-color:var(--blue);
+  box-shadow:0 8px 28px #0004,0 0 0 3px color-mix(in srgb,var(--blue) 28%,transparent)
+}
+#channelPull.ready small{color:var(--blue)}
+@media(prefers-reduced-motion:reduce){
+  #history:has(#channelPull.active){--rise:var(--travel)}
+  #scroll,#channelPull,#channelPull.active,#channelPull small{transition:none}
+}
 article{overflow:hidden;background:#1b2a3a;border-radius:14px;margin-bottom:12px}
 article p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 16px}
 /* Telegram's rich text can already include blank lines inside one paragraph. */
@@ -433,7 +484,7 @@ aside:has(.drilled){width:348px}
 [data-theme=mist] article.outgoing{background:#346383}
 [data-theme=mist] :is(.quote,.linkCard){background:#122c473d}
 [data-theme=mist] article a{color:#a5dfff}
-[data-theme=mist] #scroll[data-paper=default]{background:linear-gradient(155deg,#293f53,#1d3042)}
+[data-theme=mist] #history[data-paper=default]{background:linear-gradient(155deg,#293f53,#1d3042)}
 body{color:var(--text)}
 #appearance{padding:8px;display:grid;place-items:center;color:var(--sub)}
 #appearance svg,.menuItem svg{width:21px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7}
@@ -460,7 +511,7 @@ body{color:var(--text)}
 :root:is([data-theme=day],[data-theme=glass]) #threads button:hover:not(.selected){background:var(--hover)}
 :root:is([data-theme=day],[data-theme=glass]) #threads .selected :is(small,time){color:var(--sub)}
 :root:is([data-theme=day],[data-theme=glass]) #posts .tile button:not(.expand,.noteSound){color:#bde3ff}
-#scroll,[data-paper]{background-position:center;background-size:cover}
+[data-paper]{background-position:center;background-size:cover}
 [data-paper=plain]{background-color:var(--bg)}
 [data-paper=coast]{background-image:linear-gradient(138deg,#cfe5f5,#a9d9dc 52%,#e5f0d3)}
 [data-paper=lilac]{background-image:linear-gradient(42deg,#cec4e8,#e8def5 52%,#b3d6ed)}
@@ -477,7 +528,7 @@ body{color:var(--text)}
     [data-theme=glass] :is(#picker,#context){box-shadow:0 8px 32px #223c672b}
   }
 }
-#scroll[data-paper=file] .empty,#scroll[data-paper=sky] .empty{width:fit-content;margin:auto;background:var(--panel);border-radius:12px}
+#history[data-paper=file] .empty,#history[data-paper=sky] .empty{width:fit-content;margin:auto;background:var(--panel);border-radius:12px}
 .appearanceBody{padding:4px 18px 20px;overflow:auto;display:grid;gap:10px}
 .appearanceBody #openBudget,.budgetLine{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .appearanceBody #openBudget{font-size:16px;border-bottom:1px solid var(--line);border-radius:0;min-height:44px}
@@ -521,7 +572,7 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
 .swatches span{height:32px}
 .swatches span{border:1px solid var(--line)}
 .swatches [data-paper=default]{background-color:var(--bg)}
-.swatches [data-key=plain] span,#scroll[data-paper=plain]{background-color:color-mix(in srgb,var(--bg) 92%,#73879b)}
+.swatches [data-key=plain] span,#history[data-paper=plain]{background-color:color-mix(in srgb,var(--bg) 92%,#73879b)}
 
 /* Allow native scrolling from every part of a folder until a long press. */
 #folders{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:pan-y pinch-zoom}
@@ -590,13 +641,13 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
   #selectionBar{padding-inline:4px}
   #selectionBar button{padding-inline:6px;font-size:15px}
 }
-[data-theme=glass] #scroll[data-paper=default]{background-image:
+[data-theme=glass] #history[data-paper=default]{background-image:
   radial-gradient(ellipse 96% 58% at 108% -4%,transparent 92%,#ffffff61 99%,#ffffffa8 99.5%,transparent 100%),
   radial-gradient(ellipse 109% 80% at -20% 120%,#9edfe6 70%,#d6faf2b3 95%,#ffffffc7 99.5%,transparent 100%),
   radial-gradient(ellipse at 5% 30%,#ccfff1,transparent 58%),radial-gradient(ellipse at 83% 82%,#f7def9,transparent 50%),linear-gradient(145deg,#82b3ed,#aaa4ef 54%,#83c9dd)}
 @media(prefers-reduced-transparency:no-preference){
-  [data-theme=glass] #scroll:not([data-paper=file]) article{background:#ffffffe0;box-shadow:inset 0 1px #fff,0 2px 8px #36485f14}
-  [data-theme=glass] #scroll:not([data-paper=file]) article.outgoing{background:#e3fce7e6}
+  [data-theme=glass] #history:not([data-paper=file]) article{background:#ffffffe0;box-shadow:inset 0 1px #fff,0 2px 8px #36485f14}
+  [data-theme=glass] #history:not([data-paper=file]) article.outgoing{background:#e3fce7e6}
 }
 @media(max-height:650px){.appearanceBody{gap:6px}.sample{height:40px;padding:4px}}
 

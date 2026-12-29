@@ -6,6 +6,7 @@ import shutil
 import time
 from contextlib import suppress
 from contextvars import ContextVar
+from heapq import nlargest
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -354,14 +355,48 @@ class Reader:
             if not (self.forums.badge(cid) or c.get("marked")):
                 continue
             counts["active"] += int(cid in self.active)
-            # A temporary position (e.g. promoted chat) need not be a membership.
-            keys = self.memberships.get(cid)
-            if keys is None:
-                keys = {key for key, order in c["positions"].items() if order}
-            for key in keys:
+            for key in self.chat_lists(cid):
                 if key in counts:
                     counts[key] += 1
         return counts
+
+    def chat_lists(self, cid):
+        # A temporary position (e.g. promoted chat) need not be a membership.
+        if cid in self.memberships:
+            return self.memberships[cid]
+        return {key for key, order in self.chats[cid].get("positions", {}).items() if order}
+
+    def next_channels(self, *, limit=8):
+        # Include the current channel and allow for several pending read receipts.
+        candidates = (
+            (cid, c)
+            for cid, c in self.chats.items()
+            if c.get("channel")
+            and c.get("unread", 0) > 0
+            and c.get("date")
+            and int(c.get("lastMid", 0)) > (c.get("boundary") or 0)
+            and (lists := self.chat_lists(cid))
+            and "archive" not in lists
+        )
+        fields = ("id", "name", "avatar", "channel", "unread", "date", "lastMid", "protected")
+        return [
+            dict({key: c[key] for key in fields}, active=cid in self.active)
+            for cid, c in nlargest(limit, candidates, key=lambda item: (item[1]["date"], item[0]))
+        ]
+
+    def latest_changes(self, after, folder):
+        latest = {}
+        for cid, rev in self.read_changes.items():
+            if rev <= after or cid not in self.chats:
+                continue
+            c = self.chats[cid]
+            included = cid in self.active if folder == "active" else c.get("positions", {}).get(folder)
+            if included:
+                latest[str(cid)] = self.forums.last_message(cid)
+            if c.get("channel") and "lastMid" in c:
+                # An open channel can be outside the displayed folder.
+                latest.setdefault(str(cid), {})["lastMid"] = c["lastMid"]
+        return latest
 
     async def unread(self, after, folder="main"):
         if after == self.read_revision:
@@ -376,6 +411,7 @@ class Reader:
             "readRevision": self.read_revision,
             "feedRevision": self.feed_revision(),
             "counts": self.folder_counts(),
+            "nextChannels": self.next_channels(),
             "marked": {
                 str(cid): self.chats[cid]["marked"]
                 for cid, rev in self.read_changes.items()
@@ -387,17 +423,7 @@ class Reader:
                 if self.read_changes.get(cid, 0) > after
                 and self.chats.get(cid, {}).get("positions", {}).get(folder)
             },
-            "latest": {
-                str(cid): self.forums.last_message(cid)
-                for cid, rev in self.read_changes.items()
-                if rev > after
-                and cid in self.chats
-                and (
-                    cid in self.active
-                    if folder == "active"
-                    else self.chats[cid]["positions"].get(folder)
-                )
-            },
+            "latest": self.latest_changes(after, folder),
             "changed": {
                 str(cid): self.forums.badge(cid)
                 for cid, rev in self.read_changes.items()
@@ -456,6 +482,7 @@ class Reader:
             "positions": {folder_key(p["list"]): int(p["order"]) for p in c.get("positions", [])},
             "preview": self.preview(c.get("last_message"), meta["group"]),
             "date": (c.get("last_message") or {}).get("date", 0),
+            "lastMid": str((c.get("last_message") or {}).get("id", 0)),
             "replyMarkup": str(c.get("reply_markup_message_id") or 0),
         }
         if (
@@ -463,6 +490,10 @@ class Reader:
             or old_lists != self.memberships.get(cid)
             or previous.get("unread") != c["unread_count"]
             or previous.get("date") != self.chats[cid]["date"]
+            or previous.get("lastMid") != self.chats[cid]["lastMid"]
+            or previous.get("boundary") != self.chats[cid]["boundary"]
+            or previous.get("name") != self.chats[cid]["name"]
+            or previous.get("avatar") != self.chats[cid]["avatar"]
             or previous.get("preview") != self.chats[cid]["preview"]
             or previous.get("positions") != self.chats[cid]["positions"]
             or previous.get("marked") != self.chats[cid]["marked"]
@@ -528,10 +559,17 @@ class Reader:
             if typ == "updateChatLastMessage":
                 c["preview"] = self.preview(e.get("last_message"), c["group"])
                 c["date"] = (e.get("last_message") or {}).get("date", 0)
+                c["lastMid"] = str((e.get("last_message") or {}).get("id", 0))
                 c["positions"] = {folder_key(p["list"]): int(p["order"]) for p in e["positions"]}
                 self.read_changed(cid)
             if typ == "updateChatTitle":
                 c["name"] = e["title"]
+            if c.get("channel") and typ in (
+                "updateChatTitle",
+                "updateChatPhoto",
+                "updateChatHasProtectedContent",
+            ):
+                self.read_changed(cid)
             if typ == "updateChatReadInbox":
                 c.update(boundary=e["last_read_inbox_message_id"], unread=e["unread_count"])
                 self.read_changed(cid)
@@ -664,6 +702,11 @@ class Reader:
             self.loads.discard(key)
 
     def directory(self, key):
+        if key == "unread":
+            return {
+                "nextChannels": self.next_channels(limit=len(self.chats)),
+                "readRevision": self.read_revision,
+            }
         if key == "targets":
             rows = sorted(
                 self.chats.values(),
@@ -710,6 +753,7 @@ class Reader:
             "order": order,
             "folders": self.folders,
             "counts": self.folder_counts(),
+            "nextChannels": self.next_channels(),
             "readRevision": self.read_revision,
             "feedRevision": self.feed_revision(),
             "total": len(self.active),

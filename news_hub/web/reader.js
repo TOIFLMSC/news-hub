@@ -112,8 +112,9 @@ async function boot(){
   if(!session){authState("Unofficial Telegram Hub","Открой ярлык Telegram Hub на своём компьютере, чтобы начать защищённый сеанс.");return}
   await poll();
 }
-const sc=ui("scroll"),posts=ui("posts");
+const sc=ui("scroll"),posts=ui("posts"),historyPanel=ui("history");
 let folder="main",directory,chat=null,news=false,epoch=0,loading=false,end=false,topEnd=false,gap=false;
+let afterStalled=false;
 let redraw=0,settle=0,viewTimer=0,lastSeen=new Set(),marked=new Set();
 function setUnread(b,c){
   let counter=b.querySelector("em");
@@ -160,6 +161,7 @@ async function watchUnread(){
     if(delta.feedRevision!=null)d.feedRevision=delta.feedRevision;
     if(!delta.counts)return;
     d.counts=delta.counts;
+    if(delta.nextChannels)d.nextChannels=delta.nextChannels;
     folderCounts(delta.counts);
     for(const c of d.chats){
       if(!Object.hasOwn(delta.changed,c.id))continue;
@@ -177,6 +179,7 @@ async function watchUnread(){
       const b=ui("chats").querySelector('[data-cid="'+c.id+'"]');
       if(b)chatRow(b,c);
     }
+    syncNextChannel(delta.latest?.[chat?.id]);
   }catch{delay=2200}
   finally{watching=false;setTimeout(watchUnread,delay)}
 }
@@ -360,16 +363,22 @@ async function refresh(){
     // A long poll can finish while the compressed directory is still in transit.
     // Merge newer counters and replay the delta for any newly visible chats.
     d.counts=directory.counts;
+    d.nextChannels=directory.nextChannels;
     const newer=new Map(directory.chats.filter(c=>c.deltaRevision>d.readRevision).map(c=>[c.id,c]));
     for(const c of d.chats){
       const live=newer.get(c.id);
       if(live)Object.assign(c,{unread:live.unread,marked:live.marked,topicUnread:live.topicUnread,
-        topicPage:live.topicPage,date:live.date,preview:live.preview,deltaRevision:live.deltaRevision});
+        topicPage:live.topicPage,date:live.date,lastMid:live.lastMid,preview:live.preview,deltaRevision:live.deltaRevision});
     }
+  }
+  if(directory?.extendedRevision!=null&&directory.extendedRevision===d.readRevision&&directory.readRevision===d.readRevision){
+    d.nextChannels=directory.nextChannels;
+    d.extendedRevision=directory.extendedRevision;
   }
   const warmup=!d.loading&&(!directory||directory.loading);
   if(directory)checkFeedRevision(directory,d);
   directory=d;
+  syncNextChannel(d.chats.find(c=>c.id===chat?.id)||d.nextChannels?.find(c=>c.id===chat?.id));
   if(forum)syncTopics(d.chats.find(c=>c.id===forum.id));
   directoryVersion=id;
   if(warmup)prepareRecipients()?.catch(()=>{});
@@ -383,6 +392,11 @@ async function refresh(){
 ui("search").oninput=()=>{cancelRowTap();renderDirectory()};
 function empty(text){posts.replaceChildren(create("p",text,"empty"))}
 function reset(){
+  historyPanel.classList.add("instant");
+  historyPanel.classList.remove("channel");
+  pressedChannel=null;
+  cancelPull();
+  nextButton.hidden=true;
   cancelRowTap();
   readThrough=0;
   posts.inert=false;scrollIntent=0;lastScroll=0;
@@ -398,7 +412,7 @@ function reset(){
   topic=null;topicButton.hidden=true;heading(null);clearPhotos(posts);
   ui("readHere")?.remove();
   stopFeedClock();clearTimeout(feedCheckTimer);clearTimeout(feedPrefetch);feedPrefetch=0;
-  epoch++;loading=false;topEnd=end=gap=false;lastSeen.clear();marked.clear();sweep=null;
+  epoch++;loading=false;topEnd=end=gap=afterStalled=false;lastSeen.clear();marked.clear();sweep=null;
   feedObserver.disconnect();onScreen.clear();aheadPage=null;
   ui("toast").hidden=true;
   clearTimeout(settle);clearTimeout(viewTimer);viewTimer=0;
@@ -449,7 +463,8 @@ async function openChat(c,t=null,chosen=false){
   if(c.forum&&!chosen){browseTopics(c);return}
   if(!c.forum)hideTopics();
   warmPage=null;
-  reset();const id=epoch;chat=c;topic=t;
+  reset();const id=epoch;chat={...c};topic=t;
+  historyPanel.classList.toggle("channel",!!c.channel);
   applyWallpaper();
   topicButton.hidden=!c.forum;heading(c);
   ui("workspace").classList.add("opened");
@@ -500,7 +515,7 @@ function channelControl(excluded){
 async function page(dir){
   if(loading||!chat||(!firstReady&&dir!=="first"))return;
   loading=true;
-  const id=epoch,c=chat;
+  const id=epoch,c=chat,latestAtRequest=c.lastMid;
   const old=posts.querySelectorAll("article[data-mid]");
   const anchor=(dir==="before"?old[0]?.dataset.first:old[old.length-1]?.dataset.mid)||0;
   try{
@@ -573,8 +588,13 @@ async function page(dir){
         }
         if(!nodes.length)empty("Нет сообщений.");
       }
-      if(dir==="after"&&!nodes.length){
-        end=true;if(c.channel)showSponsors(c.id,id).catch(()=>{});
+      if(dir==="after"){
+        end=!data.messages.length&&(!c.channel||Number(c.lastMid||0)<=Number(anchor));
+        // An empty or duplicate page can arrive before TDLib has caught up.
+        // Wait for a new update or the periodic refresh instead of spinning.
+        const last=posts.querySelectorAll("article[data-mid]");
+        afterStalled=!end&&latestAtRequest===c.lastMid&&last[last.length-1]?.dataset.mid===anchor;
+        if(end&&c.channel)showSponsors(c.id,id).catch(()=>{});
       }
     }
     channelControl(data.excluded);
@@ -587,9 +607,15 @@ async function page(dir){
     if(dir==="first"&&nodes.length)preload();
   }catch(e){
     if(id!==epoch)return;
+    if(dir==="after")afterStalled=true;
     if(dir==="first"){clearPhotos(posts);posts.inert=false;empty("История недоступна.");posts.append(button("Повторить",()=>openChat(c,topic,true)))}
     throw e;
-  }finally{if(epoch===id)loading=false}
+  }finally{
+    if(epoch===id){
+      loading=false;
+      syncNextChannel();
+    }
+  }
 }
 const dayLabel=new Intl.DateTimeFormat("ru",{day:"numeric",month:"long",year:"numeric"});
 let unreadBoundary=0,readThrough=0;
@@ -1168,6 +1194,170 @@ function preload(){
 function canRead(){
   return !document.hidden&&sc.clientWidth>0&&sc.clientHeight>0&&!picker.open&&!viewer.open&&!contextBox.open&&(news||firstReady);
 }
+const nextButton=ui("nextChannel"),pullPreview=ui("channelPull");
+const pullThreshold=90, wheelIdle=200,passedChannels=new Map();
+let pull=null,lastWheel=-Infinity,pressedChannel=null;
+function nextChannel(){
+  return directory?.nextChannels?.find(c=>c.channel&&c.unread>0&&c.id!==chat?.id&&
+    !readingAll.has(c.id)&&(!passedChannels.has(c.id)||passedChannels.get(c.id)!==c.lastMid));
+}
+function atChannelEnd(){
+  return !news&&chat?.channel&&!topic&&!selection&&!gap&&end&&!loading&&canRead()&&
+    document.hasFocus()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<=2;
+}
+function cancelPull(){
+  clearTimeout(pull?.timer);
+  pull=null;
+  pullPreview.classList.remove("active","ready");
+}
+async function extendNextChannels(d){
+  // Only a backlog of pending read receipts can exhaust the compact top eight.
+  const revision=d.readRevision;
+  if(d.extendedRevision===revision||d.pendingRevision===revision)return;
+  d.pendingRevision=revision;
+  try{
+    for(let attempt=0;attempt<2;attempt++){
+      if(directory!==d||d.readRevision!==revision||news)return;
+      try{
+        const full=await api("/api/chats?folder=unread");
+        if(directory!==d||d.readRevision!==revision||full.readRevision!==revision||
+           !Array.isArray(full.nextChannels))return;
+        d.nextChannels=full.nextChannels;
+        d.extendedRevision=revision;
+        syncNextChannel();
+        return;
+      }catch(e){
+        if(directory!==d||d.readRevision!==revision)return;
+        if(e.status===401)return error(e);
+        if(attempt||e.status&&e.status<500)return;
+        await new Promise(resolve=>setTimeout(resolve,350));
+      }
+    }
+  }finally{
+    if(d.pendingRevision===revision)delete d.pendingRevision;
+  }
+}
+function syncNextChannel(latest){
+  if(news||!chat?.channel)return;
+  if(latest?.lastMid){
+    const retry=afterStalled&&latest.lastMid!==chat.lastMid;
+    if(retry)afterStalled=false;
+    chat.lastMid=latest.lastMid;
+    const last=posts.lastElementChild;
+    const anchor=last?.dataset.mid||last?.previousElementSibling?.dataset.mid;
+    if(retry||end&&Number(chat.lastMid)>Number(anchor)){
+      end=false;
+      schedule();
+    }
+  }
+  const target=end&&!gap&&nextChannel();
+  if(pull&&(!atChannelEnd()||pull.target.id!==target?.id))cancelPull();
+  if(pressedChannel?.id!==target?.id)pressedChannel=null;
+  nextButton.hidden=!target;
+  if(!target){
+    if(end&&!gap&&directory?.nextChannels?.length===8)
+      extendNextChannels(directory);
+    return;
+  }
+  if(nextButton.dataset.cid!==target.id||nextButton.dataset.avatar!==String(target.avatar)){
+    clearPhotos(nextButton);
+    nextButton.querySelector(".avatar")?.remove();
+    nextButton.prepend(portrait(target));
+    nextButton.dataset.cid=target.id;
+    nextButton.dataset.avatar=target.avatar;
+  }
+  setText(nextButton.querySelector("b"),chatName(target));
+  nextButton.title="Следующий канал · "+chatName(target);
+  nextButton.setAttribute("aria-label",nextButton.title);
+}
+function goToNextChannel(target){
+  if(!atChannelEnd()||!target||target.id!==nextChannel()?.id)return;
+  clearTimeout(viewTimer);
+  record();
+  // A read acknowledgement can arrive after the next channel has already opened.
+  const current=directory.nextChannels.find(c=>c.id===chat.id);
+  if(current&&lastSeen.has(chat.id+"/"+current.lastMid))passedChannels.set(chat.id,current.lastMid);
+  openChat(nextChannel()).catch(error);
+}
+nextButton.onpointerdown=()=>{pressedChannel=nextChannel()};
+nextButton.onpointercancel=()=>{pressedChannel=null};
+nextButton.onclick=e=>{
+  const target=e.detail?pressedChannel:nextChannel();
+  pressedChannel=null;
+  goToNextChannel(target);
+};
+function beginPull(){
+  if(!atChannelEnd())return;
+  const target=nextChannel();
+  if(target)pull={target,amount:0};
+}
+function drawPull(amount){
+  if(!atChannelEnd()||pull.target.id!==nextChannel()?.id)return cancelPull();
+  if(!pull.amount){
+    const ring=pullPreview.querySelector(".pullRing");
+    clearPhotos(ring);
+    ring.replaceChildren(portrait(pull.target));
+    setText(pullPreview.querySelector("b"),chatName(pull.target));
+    historyPanel.classList.remove("instant");
+    pullPreview.classList.add("active");
+    warmRow(pull.target);
+  }
+  pull.amount=amount;
+  const ready=amount>=pullThreshold;
+  historyPanel.style.setProperty("--progress",Math.min(1,amount/pullThreshold));
+  pullPreview.classList.toggle("ready",ready);
+  setText(pullPreview.querySelector("small"),ready?"Отпустите, чтобы открыть":"Потяните вверх");
+}
+function releasePull(){
+  const gesture=pull;
+  cancelPull();
+  if(gesture?.amount>=pullThreshold)goToNextChannel(gesture.target);
+}
+function pullSurface(e){
+  return !e.target.closest("input,textarea,select,video,audio,pre,.richTable");
+}
+document.addEventListener("touchstart",e=>{
+  cancelPull();
+  if(e.touches.length!==1||!sc.contains(e.target)||!pullSurface(e))return;
+  beginPull();
+  if(pull)pull.start=e.touches[0];
+},{capture:true,passive:true});
+sc.addEventListener("touchmove",e=>{
+  if(!pull?.start)return;
+  const point=e.touches[0];
+  if(e.touches.length!==1||point.identifier!==pull.start.identifier)return cancelPull();
+  const dx=point.clientX-pull.start.clientX,dy=pull.start.clientY-point.clientY;
+  if(!pull.amount&&Math.hypot(dx,dy)<6)return;
+  if(dy<=0||Math.abs(dx)>dy||!e.cancelable)return cancelPull();
+  e.preventDefault();
+  drawPull(dy);
+},{passive:false});
+sc.addEventListener("touchend",e=>{
+  if(!pull?.start)return;
+  if(e.touches.length||e.changedTouches[0].identifier!==pull.start.identifier)return cancelPull();
+  if(pull.amount&&e.cancelable)e.preventDefault();
+  releasePull();
+},{passive:false});
+sc.addEventListener("touchcancel",cancelPull);
+sc.addEventListener("wheel",e=>{
+  const now=performance.now(),fresh=now-lastWheel>=wheelIdle;
+  lastWheel=now;
+  // Only a new burst that starts at the end can pull. Ignore the previous scroll's tail.
+  if(pull?.start||e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.deltaY<=0||
+     Math.abs(e.deltaX)>e.deltaY||!pullSurface(e))return cancelPull();
+  if(fresh){cancelPull();beginPull()}
+  if(!pull)return;
+  if(e.cancelable)e.preventDefault();
+  clearTimeout(pull.timer);
+  drawPull(pull.amount+e.deltaY*(e.deltaMode===1?16:1));
+  if(pull)pull.timer=setTimeout(releasePull,160);
+},{passive:false});
+document.addEventListener("pointerdown",cancelPull,true);
+document.addEventListener("keydown",e=>{if(e.key==="Escape")cancelPull()});
+document.addEventListener("focusin",e=>{if(e.target.closest("dialog"))cancelPull()});
+window.addEventListener("resize",cancelPull);
+window.addEventListener("blur",cancelPull);
+document.addEventListener("visibilitychange",cancelPull);
 // Keep both scroll extremes between batches, even during a quick reversal.
 // A history prepend, resize or jump starts a new interval.
 let sweep=null;
@@ -1269,10 +1459,16 @@ function record(){
     while(batch.length&&(!chunk.length||size+batch[0].ids.length<=100)){
       size+=batch[0].ids.length;chunk.push(batch.shift());
     }
-    const ids=chunk.flatMap(x=>x.ids);
+    const ids=chunk.flatMap(x=>x.ids),cid=chat.id;
     const visible=chat.active?writeFeed:api;
-    visible("/api/visible/"+chat.id+"/"+ids.at(-1)+"?topic="+(topic?.id||0)+"&parts="+ids.join(","),{})
-      .catch(()=>{if(epoch===id)for(const item of chunk)lastSeen.delete(item.key)});
+    visible("/api/visible/"+cid+"/"+ids.at(-1)+"?topic="+(topic?.id||0)+"&parts="+ids.join(","),{})
+      .catch(()=>{
+        if(epoch===id)for(const item of chunk)lastSeen.delete(item.key);
+        if(passedChannels.get(cid)===ids.at(-1)){
+          passedChannels.delete(cid);
+          syncNextChannel();
+        }
+      });
   }
 }
 let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0,feedPrefetch;
@@ -1297,7 +1493,7 @@ function nearEdge(){
     return;
   }
   if(!chat)return;
-  const after=!end&&bottom<h*(scrollIntent<0 ? .5 : 1.75);
+  const after=!end&&!afterStalled&&bottom<h*(scrollIntent<0 ? .5 : 1.75);
   const before=!topEnd&&top<h*(scrollIntent>0 ? .5 : 1.75);
   if(before&&(!after||scrollIntent<0))page("before").catch(error);
   else if(after)page("after").catch(error);
@@ -1310,6 +1506,7 @@ function schedule(){
   if(!scrollFrame)scrollFrame=requestAnimationFrame(nearEdge);
 }
 sc.addEventListener("scroll",()=>{
+  if(pull&&!atChannelEnd())cancelPull();
   if(sc.scrollTop!==lastScroll)scrollIntent=Math.sign(sc.scrollTop-lastScroll);
   lastScroll=sc.scrollTop;
   trackScroll();schedule();
@@ -1326,7 +1523,7 @@ document.addEventListener("visibilitychange",()=>{
 setInterval(()=>{
   if(!entered||document.hidden||news||picker.open||viewer.open||contextBox.open||drag)return;
   refresh().catch(()=>{});
-  if(chat&&end&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
+  if(chat&&(end||afterStalled)&&canRead()&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<150)page("after").catch(()=>{});
 },30000);
 const picker=ui("picker"),pickerBody=ui("pickerBody"),topicButton=ui("topics");
 let topic=null,dialogRun=0;
@@ -2481,16 +2678,16 @@ function localImage(cid,file){
 async function applyWallpaper(){
   const id=++wallRun;
   if(wallURL)URL.revokeObjectURL(wallURL);
-  sc.style.backgroundImage="";sc.dataset.paper="default";
+  historyPanel.style.backgroundImage="";historyPanel.dataset.paper="default";
   if(!chat||news)return;
   const key=paperOf(chat.id);
-  if(Object.hasOwn(papers,key))sc.dataset.paper=key;
+  if(Object.hasOwn(papers,key))historyPanel.dataset.paper=key;
   if(key!=="file")return;
   try{
     const file=await localImage(chat.id);
     if(id!==wallRun||!file)return;
-    wallURL=URL.createObjectURL(file);sc.dataset.paper="file";
-    sc.style.backgroundImage='url("'+wallURL+'")';
+    wallURL=URL.createObjectURL(file);historyPanel.dataset.paper="file";
+    historyPanel.style.backgroundImage='url("'+wallURL+'")';
   }catch{if(id===wallRun)toast("Не удалось открыть фон")}
 }
 async function showBudget(){
