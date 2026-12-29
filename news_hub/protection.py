@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 
 import pyotp
 from argon2 import PasswordHasher
@@ -18,6 +19,8 @@ from fastapi import HTTPException
 DAY = 86400
 TRUST = 30 * DAY
 LOCK = 300
+STEP_TTL = 300
+MAX_ATTEMPTS = 64
 COOKIE = "__Host-hub"
 HASH = PasswordHasher(time_cost=3, memory_cost=32768, parallelism=1)
 
@@ -50,9 +53,18 @@ def counter(secret, code, now):
     return -1
 
 
+@dataclass
+class Attempt:
+    step: str
+    binding: str
+    expires: float
+    failures: int = 0
+
+
 class Owner:
     def __init__(self, path, key, pepper):
         self.path = path
+        self.attempts = {}
         self.seal = Fernet(key)
         self.pepper = base64.urlsafe_b64decode(pepper)
         if len(self.pepper) != 32 or key == pepper:
@@ -133,18 +145,36 @@ class Owner:
                 ),
             )
             db.executemany("INSERT INTO web_codes VALUES (?)", [(digest(c),) for c in codes])
+            self.attempts.clear()
         return codes
+
+    def _attempt(self, data, token, mode, owner):
+        # Called under the same transaction as factor consumption. A page nonce
+        # and a rotating continuation are separate from the final window token.
+        now = time.monotonic()
+        self.attempts = {k: a for k, a in self.attempts.items() if a.expires > now}
+        binding = digest("|".join((data.client, digest(token), mode, digest(owner["password"]))))
+        key = digest(getattr(data, "challenge", ""))
+        pending = self.attempts.get(key)
+        if getattr(data, "challenge", ""):
+            if not pending or pending.binding != binding or pending.step != data.step:
+                raise HTTPException(409)
+            return key, pending
+        if data.step != mode:
+            raise HTTPException(409)
+        return key, Attempt(mode, binding, now + STEP_TTL)
 
     def login(self, token, data, address, name):
         # Serialize the counter check, recovery consumption and attempt budget.
-        now = int(time.time())
         with self.tx() as db:
+            now = int(time.time())
             db.execute("DELETE FROM web_devices WHERE used<=?", (now - TRUST,))
             row = db.execute("SELECT * FROM web_devices WHERE token=?", (digest(token),)).fetchone()
             mode = required(row, now)
             owner = db.execute("SELECT * FROM web_owner").fetchone()
             if not owner:
                 raise HTTPException(401)
+            key, attempt = self._attempt(data, token, mode, owner)
             buckets = ["account", "ip:" + digest(address)]
             if row:
                 buckets.append("device:" + row["id"])
@@ -152,14 +182,18 @@ class Owner:
                 limit = db.execute("SELECT * FROM web_limits WHERE bucket=?", (bucket,)).fetchone()
                 if limit and limit["after"] > now:
                     raise HTTPException(429)
-            good = mode != "full" or (
-                matches(owner["password"], data.password)
-                and secrets.compare_digest(owner["login"].encode(), data.login.strip().encode())
-            )
-            good = good and matches(owner["pin"], self.pin(data.pin))
-            if good and mode != "pin":
-                good = self.factor(db, owner, data.code.strip(), now)
+            if data.step == "full":
+                good = matches(owner["password"], data.password) and secrets.compare_digest(
+                    owner["login"].encode(), data.login.strip().encode()
+                )
+            elif data.step == "code":
+                good = self.factor(db, owner, data.code, now)
+            else:
+                good = matches(owner["pin"], self.pin(data.pin))
             if not good:
+                attempt.failures += 1
+                if attempt.failures >= 5:
+                    self.attempts.pop(key, None)
                 db.execute("DELETE FROM web_limits WHERE after<?", (now - 3600,))
                 for bucket in buckets:
                     db.execute(
@@ -173,7 +207,20 @@ class Owner:
                         "UPDATE web_devices SET failures=failures+1 WHERE id=?", (row["id"],)
                     )
                     db.execute("DELETE FROM web_devices WHERE failures>=5")
+                if attempt.failures >= 5 or (row and row["failures"] >= 4):
+                    # Sentinel instead of raising inside the transaction: the
+                    # failed-attempt budget and revocation must commit.
+                    return False
                 return None
+            self.attempts.pop(key, None)
+            if data.step != "pin":
+                while len(self.attempts) >= MAX_ATTEMPTS:
+                    self.attempts.pop(next(iter(self.attempts)))
+                challenge = secrets.token_urlsafe(32)
+                attempt.step = "code" if data.step == "full" else "pin"
+                attempt.expires = time.monotonic() + STEP_TTL
+                self.attempts[digest(challenge)] = attempt
+                return {"step": attempt.step, "challenge": challenge}
             db.executemany("DELETE FROM web_limits WHERE bucket=?", [(b,) for b in buckets])
             if not row:
                 token = secrets.token_urlsafe(32)
