@@ -147,9 +147,25 @@ const portal=(()=>{
           otp.focus();
         },"alternate");
         form.append(toggle);
-      }else pin(form);
+      }else{
+        const input=pin(form);
+        // Keep an extra character so an oversized paste cannot become a valid PIN.
+        input.maxLength=7;
+        const autoSubmit=()=>{
+          if(form.isConnected&&/^[0-9]{6}$/.test(input.value))form.requestSubmit();
+        };
+        input.addEventListener("input",autoSubmit);
+        input.addEventListener("change",autoSubmit);
+      }
       const label=step==="full"?"Войти":step==="code"?"Подтвердить":"Разблокировать";
       submit(form,label,async data=>{
+        if(!form.isConnected)return;
+        const pinInput=step==="pin"?form.elements.pin:null;
+        if(pinInput){
+          if(!/^[0-9]{6}$/.test(data.pin))return;
+          pinInput.value="";
+          pinInput.readOnly=true;
+        }
         let response;
         try{
           response=await call("unlock",{...data,step,client,...(challenge?{challenge}:{})});
@@ -162,12 +178,15 @@ const portal=(()=>{
           }
           if(e.status===401){
             const input=form.elements[step==="full"?"password":step];
+            if(pinInput)pinInput.readOnly=false;
             input.value="";input.focus();
             form.querySelector(".issue").textContent=step==="full"?"Проверь логин и пароль.":
               step==="pin"?"Неверный PIN. Попробуй ещё раз.":"Проверь код и попробуй ещё раз.";
             return;
           }
           throw e;
+        }finally{
+          if(pinInput)pinInput.readOnly=false;
         }
         form.reset();
         if(response.step)return show(response.step,response.challenge);
