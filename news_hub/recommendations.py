@@ -16,6 +16,7 @@ from .interactions import message_stamp
 from .reader import combined, eligible, original
 from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
+from .vision_source import valid_keys
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
 Category = Literal["all", "pending", pilot.Topic]
@@ -70,6 +71,7 @@ class Scores(Run):
 
 
 class Report(Run):
+    contexts: dict[str, str] = Field(default_factory=dict, max_length=4096)
     model: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,60}$")
     samples: int = Field(ge=0)
     elapsed: float = Field(ge=0, allow_inf_nan=False)
@@ -480,6 +482,7 @@ def register(app, path, tg):
                 "topics": True,
                 "ads": True,
                 "topicSchema": 2,
+                "vision": 1,
             }
 
     @app.post("/worker/v2/abort")
@@ -502,14 +505,17 @@ def register(app, path, tg):
             return {"accepted": sum(pilot.stage(db, r, batch.version) for r in batch.items)}
 
     @app.post("/worker/v2/publish")
-    def publish(item: Report):
+    async def publish(item: Report):
         with store.transaction(path) as db:
             verify(db, item)
             if db.execute(
                 "SELECT * FROM workset EXCEPT SELECT source,mid FROM staging LIMIT 1"
             ).fetchone():
                 raise HTTPException(409, "Пакет неполный")
-            if not pilot.publish(db, **item.model_dump(exclude={"run"})):
+            if item.contexts and len(valid_keys(path, db, tg, item.contexts)) != len(item.contexts):
+                release(db)
+                return {"contextsExpired": True}
+            if not pilot.publish(db, **item.model_dump(exclude={"run", "contexts"})):
                 raise HTTPException(409)
             release(db)
             return store.status(db)

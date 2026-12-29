@@ -229,7 +229,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             store.ingest(db, "101", 1, 1, "original", 1, kind="channel")
             db.execute("UPDATE jobs SET score=0.7,model='old',pending=0")
         started = await endpoints["begin"](Version(version=1))
-        endpoints["publish"](
+        await endpoints["publish"](
             Report(version=1, run=started["run"], model="new", samples=1, elapsed=1, peak=1)
         )
         idle = await endpoints["pulse"](Pulse())
@@ -244,7 +244,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT score FROM jobs").fetchone()[0], 0.7)
             store.mark(db, "101", 1)
             store.ingest(db, "101", 2, 2, "later", 2, kind="channel")
-        endpoints["publish"](
+        await endpoints["publish"](
             Report(version=1, run=final["run"], model="new", samples=1, elapsed=1, peak=1)
         )
         self.assertEqual((await endpoints["pulse"](Pulse()))["requested"], 0)

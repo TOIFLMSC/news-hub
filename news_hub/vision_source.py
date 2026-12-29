@@ -6,7 +6,8 @@ import json
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+import time
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Literal
 
@@ -27,6 +28,10 @@ class Scope(BaseModel, extra="forbid"):
 class Pick(Scope):
     key: str = Field(pattern="^[0-9a-f]{64}$")
     stamp: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+
+class Checks(BaseModel, extra="forbid"):
+    stamps: dict[str, str] = Field(max_length=256)
 
 
 def allowed(row, reader):
@@ -144,11 +149,11 @@ def record(path, reader, item, address=None):
         return with_album(db, row)
 
 
-def parent_record(path, row, mid, scope):
+def parent_record(path, row, mid, scope, existing=None):
     # No history crawl. Only a separately retained, eligible channel original.
     if not mid:
         return None
-    with reading(path) as db:
+    with nullcontext(existing) if existing is not None else reading(path) as db:
         r = db.execute(
             """SELECT p.source,p.mid,p.revision FROM posts p
             JOIN sources s ON s.id=p.source
@@ -205,6 +210,13 @@ async def material(path, reader, item, address):
     current()
     if item.stamp:
         require(item.stamp == stamp)
+        if item.scope == "feed":
+            # Short-lived proof for a batch validator. No texts, images or TDLib files.
+            proofs = reader.vision_proofs
+            proofs.pop(item.key, None)
+            if len(proofs) >= 4096:
+                proofs.pop(next(iter(proofs)))
+            proofs[item.key] = (time.monotonic() + 900, stamp, version, row, parent, prior)
         return {"valid": True}
     photos = []
     total = 0
@@ -232,9 +244,42 @@ async def material(path, reader, item, address):
     }
 
 
+def valid_keys(path, db, tg, stamps):
+    if not tg or tg.state != "ready" or not stamps:
+        return []
+    reader = tg.reader_state
+    permitted = grants(path)
+    keys = []
+    now = time.monotonic()
+    for key, stamp in stamps.items():
+        proof = reader.vision_proofs.get(key)
+        if not proof:
+            continue
+        expires, expected, version, row, parent, prior = proof
+        cid = int(row["source"])
+        if now >= expires or expected != stamp or reader.content_versions.get(cid, 0) != version:
+            continue
+        address = (row["source"], row["mid"])
+        current = candidates(db, "feed", reader, permitted, address).get(key)
+        if (
+            current
+            and with_album(db, current) == row
+            and parent_record(path, row, parent, "feed", db) == prior
+        ):
+            keys.append(key)
+    return keys
+
+
 def register(app, path, tg):
     limit = asyncio.Semaphore(2)
     addresses = {"bench": {}, "feed": {}}
+    if tg:
+        tg.reader_state.vision_proofs = {}
+
+    @app.post("/worker/v2/vision/check")
+    async def validate(item: Checks):
+        with reading(path) as db:
+            return {"valid": valid_keys(path, db, tg, item.stamps)}
 
     def reader():
         require(tg and tg.state == "ready")

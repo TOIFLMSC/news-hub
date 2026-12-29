@@ -14,6 +14,35 @@ from news_hub.vision_source import Pick, Scope
 
 
 class Source(unittest.IsolatedAsyncioTestCase):
+    async def test_late_grant_or_parent_removal_blocks_publication(self):
+        from news_hub.recommendations import Report, Version
+        from news_hub.vision_source import Checks
+
+        endpoints = self.endpoints
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=0 WHERE id='102'")
+        item = Pick(scope="feed", key=self.feed_key)
+        fetched = json.loads((await self.get(item)).body)
+        stamps = {item.key: fetched["stamp"]}
+        check = Checks(stamps=stamps)
+        self.assertEqual((await endpoints["validate"](check))["valid"], [])
+        await self.get(item.model_copy(update={"stamp": fetched["stamp"]}))
+        self.assertEqual((await endpoints["validate"](check))["valid"], [item.key])
+        state = await endpoints["begin"](Version(version=1))
+        self.assertEqual(state["vision"], 1)
+        with store.transaction(self.path) as db:
+            store.mark(db, "101", 1)
+            db.execute("""INSERT INTO staging SELECT source,mid,revision,1,0.5,'t','it','topic'
+                          FROM posts JOIN workset USING(source,mid)""")
+        report = Report(
+            version=1, run=state["run"], model="t", elapsed=2, peak=1, samples=0, contexts=stamps
+        )
+        self.assertEqual(await endpoints["publish"](report), {"contextsExpired": True})
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM predictions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM running").fetchone()[0], 0)
+        self.assertEqual((await endpoints["validate"](check))["valid"], [])
+
     async def test_incomplete_album_not_accepted_as_single(self):
         with store.transaction(self.path) as db:
             db.executemany("INSERT INTO album_parts VALUES('101',?,2)", [(1,), (2,)])
@@ -34,6 +63,7 @@ class Source(unittest.IsolatedAsyncioTestCase):
         store.migrate(self.path)
         tg = SimpleNamespace(state="ready", me=1, path=self.path, call=AsyncMock())
         app = create_app(self.path, "test", tg)
+        self.endpoints = {r.name: r.endpoint for r in app.routes}
         self.get = next(r.endpoint for r in app.routes if r.path.endswith("vision/get"))
         self.listing = next(r.endpoint for r in app.routes if r.path.endswith("vision/list"))
         self.r = r = tg.reader_state
