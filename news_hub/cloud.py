@@ -24,12 +24,10 @@ from . import (
     vision_input,
 )
 from . import vision_source as source
-from .vision_meter import DOLLAR, Meter, Paused
+from .vision_meter import DOLLAR, PHOTO, TEXT, Meter, Paused
+from .vision_meter import FEED_VERSION as VERSION
 
 TTL = 48 * 3600
-# Historical billing namespace. An instruction change alone must never buy a post again.
-VERSION = "topics12.2"
-PHOTO, TEXT = "gpt-6-luna", "gpt-6.2-sol"
 log = logging.getLogger(__name__)
 
 
@@ -195,7 +193,8 @@ class Cloud:
                         return False
                     if prompt.decisions:
                         live = {
-                            d["id"] for d in prompt_memory.decisions(db, self, only=prompt.decisions)
+                            d["id"]
+                            for d in prompt_memory.decisions(db, self, only=prompt.decisions)
                         }
                         return set(prompt.decisions) <= live
             return True
@@ -208,16 +207,20 @@ class Cloud:
             models = (PHOTO, TEXT)
             tag = self.meter.next_tag(base, models)
             if not tag:
-                # Only a confirmed successful attempt for a different input
+                # Only a confirmed terminal attempt for a different input
                 # can justify a new bill. Missing input history fails closed.
                 with self.meter.db() as db:
+                    request = self.meter.confirmed_request(db, key, allow_refusal=True)
+                    if not request:
+                        return
                     known = db.execute(
                         """SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
-                          WHERE a.id=? AND a.stamp<>? AND c.state IN ('ok','refusal')
+                          WHERE a.id=? AND a.request=? AND a.stamp<>?
+                          AND c.state IN ('ok','refusal') AND c.cost IS NOT NULL
                           AND NOT EXISTS(SELECT 1 FROM cloud_attempts b JOIN calls d ON d.id=b.request
                               WHERE b.id=a.id AND ((b.stamp=? AND d.state NOT IN ('cancelled','http_429')) OR d.state NOT IN ('ok','refusal','cancelled','http_429')))
                           """,
-                        (key, stamp, stamp),
+                        (key, request, stamp, stamp),
                     ).fetchone()
                 if not known:
                     return
@@ -254,7 +257,7 @@ class Cloud:
                 stage(db, None, "unsupported")
                 db.commit()
 
-    async def process(self, key, address):
+    async def process(self, key, address, *, metadata_only=False):
         reader = self.tg.reader_state
 
         async def read(stamp=None, *, can_bill=True):
@@ -266,7 +269,13 @@ class Cloud:
                     address,
                     can_bill=can_bill,
                     local_proof=True,
+                    metadata_only=metadata_only,
                 )
+
+        if metadata_only:
+            await read(can_bill=False)
+            log.warning("Cloud job deferred (paid_without_context)")
+            return False
 
         with source.reading(self.path) as db:
             old = db.execute("SELECT stamp FROM cloud_topics WHERE id=?", (key,)).fetchone()
@@ -342,6 +351,9 @@ class Cloud:
         with store.transaction(self.path) as db:
             db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
             prompt_memory.expire(db)
+            retired = store.retire_imported(db)
+        if retired:
+            log.warning("Cloud queue reconciled (imported_score, count=%d)", retired)
         if self.paused() or self.tg.state != "ready":
             return 15
         if not self.refresh_task or self.refresh_task.done():
@@ -385,35 +397,42 @@ class Cloud:
                     ),
                 )
             )
-            work = [
-                (k, (r["source"], r["mid"]))
-                for k, r in jobs.items()
-                if (r["pending"] or requested)
-                and k not in self.retry
-                and k not in self.budget_retry
-                and k not in ready
-                and (
-                    k in cached
-                    or k in recheck
-                    or not any(
-                        self.meter.identifier("feed", [VERSION, k], m) in paid
-                        for m in (TEXT, PHOTO)
-                    )
+            work = []
+            for key, row in jobs.items():
+                if not (row["pending"] or requested):
+                    continue
+                if key in self.retry or key in self.budget_retry or key in ready:
+                    continue
+                metadata_only = (
+                    key not in cached
+                    and key not in recheck
+                    and bool(paid.intersection(self.meter.feed_ids(key)))
                 )
-            ]
+                if metadata_only and row["score"] is not None:
+                    continue
+                work.append((key, (row["source"], row["mid"]), metadata_only))
         # Revalidate existing results before scheduling another paid call.
         work.sort(key=lambda job: job[0] not in cached)
         # Bound memory use during image decoding. No writer lock across network I/O.
+        advanced = False
         for i in range(0, min(len(work), 32), 2):
             if self.paused():
                 break
             pair = work[i : i + 2]
             outcomes = await asyncio.gather(
-                *(self.process(*job) for job in pair), return_exceptions=True
+                *(
+                    self.process(key, address, metadata_only=metadata_only)
+                    for key, address, metadata_only in pair
+                ),
+                return_exceptions=True,
             )
             backoff = False
-            for (key, _), result in zip(pair, outcomes, strict=True):
+            for (key, _, _), result in zip(pair, outcomes, strict=True):
                 if result is True:
+                    continue
+                if isinstance(result, source.RevisionAdvanced):
+                    advanced = True
+                    log.warning("Cloud queue reconciled (new_revision)")
                     continue
                 if isinstance(result, Paused) and str(result) == "budget":
                     self.budget_retry[key] = time.monotonic() + 180
@@ -431,7 +450,7 @@ class Cloud:
                 return 60
         if improve and not work and (not self.learning_task or self.learning_task.done()):
             self.learning_task = asyncio.create_task(self.improve())
-        return 1 if len(work) > 32 else 20
+        return 1 if advanced or len(work) > 32 else 20
 
     async def improve(self):
         try:

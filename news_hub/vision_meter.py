@@ -18,6 +18,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS calls(
                 inp INTEGER,cached INTEGER,out INTEGER,reasoning INTEGER,cost INTEGER,
                 sent INTEGER DEFAULT 0);"""
 DOLLAR = 10**9
+# The billing namespace is stable across instruction changes.
+FEED_VERSION = "topics12.2"
+PHOTO, TEXT = "gpt-6-luna", "gpt-6.2-sol"
 LIMITS = {"probe": DOLLAR, "bench": 10 * DOLLAR, "feed": 40 * DOLLAR}
 
 
@@ -145,24 +148,70 @@ class Meter:
                 is not None
             )
 
+    @staticmethod
+    def tags(base):
+        return [base, *([*base, "retry", n] for n in range(1, 4))]
+
+    @classmethod
+    def feed_ids(cls, key):
+        return tuple(
+            cls.identifier("feed", tag, model)
+            for tag in cls.tags([FEED_VERSION, key])
+            for model in (PHOTO, TEXT)
+        )
+
+    @classmethod
+    def history(cls, db, base, models):
+        """Require a contiguous, unambiguous chain across both model routes."""
+        tags = cls.tags(base)
+        requests = {
+            cls.identifier("feed", tag, model): (index, model)
+            for index, tag in enumerate(tags)
+            for model in models
+        }
+        rows = {}
+        for request, kind, model, state, cost, started in db.execute(
+            """SELECT id,kind,model,state,cost,started FROM calls
+               WHERE id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(requests)),),
+        ):
+            index, expected = requests[request]
+            if kind != "feed" or model != expected or index in rows:
+                return None
+            rows[index] = (state, cost, started, request)
+        if set(rows) != set(range(len(rows))):
+            return None
+        return [rows[index] for index in range(len(rows))]
+
+    @staticmethod
+    def unbilled(row):
+        return row[0] in {"http_429", "cancelled"} and row[1] == 0
+
+    @classmethod
+    def confirmed_request(cls, db, key, *, allow_refusal=False):
+        """Find the terminal request after a complete chain of free attempts."""
+        rows = cls.history(db, [FEED_VERSION, key], (PHOTO, TEXT))
+        terminal = {"ok", "refusal"} if allow_refusal else {"ok"}
+        if (
+            rows
+            and all(cls.unbilled(row) for row in rows[:-1])
+            and rows[-1][0] in terminal
+            and rows[-1][1] is not None
+        ):
+            return rows[-1][3]
+        return None
+
     def next_tag(self, base, models):
         """Retry only confirmed, unbilled rate rejections or pre-transmission cancellation."""
-        tag = base
-        for attempt in range(4):
-            model = next((m for m in models if self.attempted("feed", tag, m)), None)
-            if model is None:
-                return tag
-            with self.db() as db:
-                row = db.execute(
-                    "SELECT state,cost,started FROM calls WHERE id=?",
-                    (self.identifier("feed", tag, model),),
-                ).fetchone()
-            if not row or row[1] != 0 or row[0] not in {"http_429", "cancelled"}:
-                return None
+        with self.db() as db:
+            rows = self.history(db, base, models)
+        if rows is None or not all(self.unbilled(row) for row in rows):
+            return None
+        for attempt, row in enumerate(rows):
             if row[0] == "http_429" and time.time() - row[2] < 60 * (2**attempt):
                 raise Paused("cooldown")
-            tag = [*base, "retry", attempt + 1]
-        return None
+        tags = self.tags(base)
+        return tags[len(rows)] if len(rows) < len(tags) else None
 
     def analyze(
         self,

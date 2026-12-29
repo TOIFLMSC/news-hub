@@ -683,12 +683,545 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE feed_budget SET cents=0")
         await self.runner.wave()
         self.assertFalse(self.calls)
+
         self.runner.retry["other"] = float("inf")
         with store.transaction(self.path) as db:
             db.execute("UPDATE feed_budget SET cents=4000,revision=revision+1")
         await self.runner.wave()
         self.assertEqual(self.calls, [cloud.TEXT])
         self.assertIn("other", self.runner.retry)
+
+    def imported(self, db, mid, revision, model=cloud.TEXT, *, retry=0):
+        key = pilot.token("17", mid, revision)
+        base = [cloud.VERSION, key]
+        for attempt in range(retry):
+            tag = base if not attempt else [*base, "retry", attempt]
+            prior = self.runner.meter.identifier("feed", tag, model)
+            db.execute(
+                """INSERT INTO calls(id,kind,month,model,started,frames,reserved,state,cost,sent)
+                   VALUES(?,'feed','2000-01',?,1,0,500,?,0,1)""",
+                (prior, model, "http_429" if not attempt else "cancelled"),
+            )
+        request = self.runner.meter.identifier(
+            "feed", [*base, "retry", retry] if retry else base, model
+        )
+        db.execute(
+            """INSERT INTO calls(id,kind,month,model,started,frames,reserved,state,cost,sent)
+               VALUES(?,'feed','2000-01',?,1,0,500,'ok',250,1)""",
+            (request, model),
+        )
+        return request
+
+    async def test_imported_retry_scores_do_not_fetch_originals(self):
+        self.msg["content"] = {
+            "@type": "messagePhoto",
+            "photo": {
+                "sizes": [
+                    {"type": "x", "width": 20, "height": 20, "photo": {"id": 55, "size": 300}}
+                ]
+            },
+        }
+        self.r.chunk = AsyncMock(return_value=b"x" * 300)
+        with store.transaction(self.path) as db:
+            for mid, model in enumerate((cloud.PHOTO, cloud.TEXT), 1):
+                for retry in range(1, 4):
+                    item = 3 * (mid - 1) + retry
+                    revision = 99 + item
+                    store.ingest(db, "17", item, revision, "demo", revision, kind="channel")
+                    self.imported(db, item, revision, model, retry=retry)
+            db.execute("UPDATE jobs SET score=0.8,model='ranker'")
+            db.execute("""INSERT INTO predictions SELECT source,mid,revision,1,'tech','event'
+                          FROM posts""")
+        for _ in range(2):
+            self.runner.retry.clear()
+            await self.runner.wave()
+        self.assertEqual((await self.api["pulse"](Pulse()))["queued"], 0)
+        self.r.message.assert_not_called()
+        self.r.chunk.assert_not_called()
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            store._refresh(db)
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone()[0], 19)
+
+    async def test_retry_chain_with_missing_or_uncertain_prior_stays_pending(self):
+        with store.transaction(self.path) as db:
+            for mid in (1, 2, 3):
+                revision = 99 + mid
+                store.ingest(db, "17", mid, revision, "demo", revision, kind="channel")
+                self.imported(db, mid, revision, retry=2)
+            db.execute("UPDATE jobs SET score=0.8,model='ranker'")
+            db.execute("""INSERT INTO predictions SELECT source,mid,revision,1,'tech','event'
+                          FROM posts""")
+
+            def base(mid):
+                return self.runner.meter.identifier(
+                    "feed", [cloud.VERSION, pilot.token("17", mid, 99 + mid)], cloud.TEXT
+                )
+
+            db.execute("DELETE FROM calls WHERE id=?", (base(1),))
+            db.execute("UPDATE calls SET state='unknown',cost=NULL WHERE id=?", (base(2),))
+            db.execute("UPDATE calls SET cost=1 WHERE id=?", (base(3),))
+            self.assertEqual(store.retire_imported(db), 0)
+        for mid in (1, 2, 3):
+            tag = [cloud.VERSION, pilot.token("17", mid, 99 + mid)]
+            self.assertIsNone(self.runner.meter.next_tag(tag, (cloud.PHOTO, cloud.TEXT)))
+        await self.runner.wave()
+        self.assertEqual((await self.api["pulse"](Pulse()))["queued"], 3)
+        self.r.message.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_changed_context_requires_verified_retry_history(self):
+        for issue in (
+            "gap",
+            "unknown",
+            "two_models",
+            "wrong_model",
+            "charged",
+            "wrong_request",
+            "unknown_refusal_cost",
+        ):
+            with self.subTest(issue=issue):
+                with store.transaction(self.path) as db:
+                    db.execute("DELETE FROM cloud_topics")
+                    db.execute("DELETE FROM cloud_cache")
+                    db.execute("DELETE FROM prompt_calls")
+                    db.execute("DELETE FROM cloud_attempts")
+                    db.execute("DELETE FROM calls WHERE id!='earlier'")
+                    request = self.imported(db, 1, 100, retry=1)
+                    base = self.runner.meter.identifier(
+                        "feed", [cloud.VERSION, self.key], cloud.TEXT
+                    )
+                    if issue == "gap":
+                        db.execute("DELETE FROM calls WHERE id=?", (base,))
+                    elif issue == "unknown":
+                        db.execute("UPDATE calls SET state='unknown',cost=NULL WHERE id=?", (base,))
+                    elif issue == "two_models":
+                        other = self.runner.meter.identifier(
+                            "feed", [cloud.VERSION, self.key], cloud.PHOTO
+                        )
+                        db.execute(
+                            """INSERT INTO calls(id,kind,month,model,started,frames,reserved,state,cost)
+                                      VALUES(?,'feed','2000-01',?,1,0,500,'cancelled',0)""",
+                            (other, cloud.PHOTO),
+                        )
+                    elif issue == "wrong_model":
+                        db.execute("UPDATE calls SET model=? WHERE id=?", (cloud.PHOTO, request))
+                    elif issue == "charged":
+                        db.execute("UPDATE calls SET cost=1 WHERE id=?", (base,))
+                    elif issue == "wrong_request":
+                        request = "earlier"
+                    elif issue == "unknown_refusal_cost":
+                        db.execute(
+                            "UPDATE calls SET state='refusal',cost=NULL WHERE id=?", (request,)
+                        )
+                    db.execute(
+                        "INSERT INTO cloud_attempts VALUES(?,?,?)", (request, self.key, "a" * 64)
+                    )
+                self.runner.retry.clear()
+                self.calls.clear()
+                self.r.vision_proofs.clear()
+                await self.runner.wave()
+                self.assertFalse(self.calls)
+                with store.transaction(self.path) as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM cloud_topics").fetchone())
+
+    async def test_changed_context_after_confirmed_retry_is_billed_once(self):
+        with store.transaction(self.path) as db:
+            request = self.imported(db, 1, 100, retry=2)
+            db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (request, self.key, "a" * 64))
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.r.vision_proofs.clear()
+        resumed = cloud.Cloud(self.path, self.tg, self.config)
+        resumed.transport = self.send
+        await resumed.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_attempts").fetchone()[0], 2)
+            stamp = db.execute("SELECT stamp FROM cloud_topics").fetchone()[0]
+            expected = self.runner.meter.identifier(
+                "feed", [cloud.VERSION, self.key, "changed", stamp], cloud.TEXT
+            )
+            self.assertEqual(
+                db.execute("SELECT state FROM calls WHERE id=?", (expected,)).fetchone()[0], "ok"
+            )
+
+    async def test_valid_retry_after_free_rejection_uses_only_next_key(self):
+        with store.transaction(self.path) as db:
+            request = self.imported(db, 1, 100, retry=1)
+            db.execute("DELETE FROM calls WHERE id=?", (request,))
+        self.assertTrue(self.runner.meter.attempted("feed", [cloud.VERSION, self.key], cloud.TEXT))
+        self.assertFalse(
+            self.runner.meter.attempted("feed", [cloud.VERSION, self.key], cloud.PHOTO)
+        )
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM calls WHERE id=?", (request,)).fetchone()[0], "ok"
+            )
+        self.runner.retry.clear()
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_only_expired_lease_without_running_pass_can_be_retired(self):
+        with store.transaction(self.path) as db:
+            self.imported(db, 1, 100, retry=1)
+            db.execute("INSERT INTO predictions VALUES('17',1,100,1,'tech','event')")
+            db.execute("UPDATE jobs SET score=0.8,model='ranker',lease='old',expires=1")
+            db.execute("INSERT INTO running VALUES('active',9999999999)")
+            self.assertEqual(store.retire_imported(db), 0)
+            db.execute("DELETE FROM running")
+            db.execute("UPDATE jobs SET expires=9999999999")
+            self.assertEqual(store.retire_imported(db), 0)
+            db.execute("UPDATE jobs SET expires=1")
+            self.assertEqual(store.retire_imported(db), 1)
+            self.assertEqual(
+                tuple(db.execute("SELECT lease,expires,pending,score FROM jobs").fetchone()),
+                (None, None, 0, 0.8),
+            )
+
+    async def test_imported_scores_survive_restart_refresh_and_begin(self):
+        with store.transaction(self.path) as db:
+            for mid in range(1, 9):
+                revision = 99 + mid
+                store.ingest(db, "17", mid, revision, "sample", revision, kind="channel")
+                self.imported(db, mid, revision, cloud.PHOTO if mid % 2 else cloud.TEXT)
+            db.execute("UPDATE jobs SET score=0.8,model='ranker'")
+            db.execute("""INSERT INTO predictions SELECT source,mid,revision,1,'tech','event'
+                          FROM posts""")
+            db.execute("INSERT INTO corrections VALUES('17',1,100,'politics')")
+            db.execute("INSERT INTO ratings VALUES('17',2,'like',101)")
+            db.execute(
+                "INSERT INTO audit SELECT source,mid,revision,1,'ranker',0.8,0.5,'event','tech',published FROM posts"
+            )
+        with self.assertLogs("news_hub.cloud", level="WARNING") as observed:
+            await self.runner.wave()
+        self.assertIn("imported_score, count=8", str(observed.output))
+        self.assertEqual((await self.api["pulse"](Pulse()))["queued"], 0)
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            store._refresh(db)
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 0)
+            db.execute("UPDATE pilot SET requested=1")
+        state = await self.api["pulse"](Pulse())
+        run = await self.api["begin"](
+            Begin(version=state["version"], prepared={}, generation=state["generation"])
+        )
+        self.api["abort"](Run(version=state["version"], run=run["run"]))
+        resumed = cloud.Cloud(self.path, self.tg, self.config)
+        resumed.transport = self.send
+        await resumed.wave()
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 0)
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM jobs WHERE score=0.8 AND model='ranker'"
+                ).fetchone()[0],
+                8,
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM predictions").fetchone()[0], 8)
+            self.assertEqual(db.execute("SELECT count(*) FROM audit").fetchone()[0], 8)
+            self.assertEqual(
+                db.execute("SELECT category FROM corrections").fetchone()[0], "politics"
+            )
+            self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "like")
+            self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone()[0], 9)
+        self.assertFalse(self.calls)
+
+    async def test_newer_original_gets_new_key_without_rebilling_old(self):
+        self.msg["edit_date"] = 102
+        with store.transaction(self.path) as db:
+            previous = self.imported(db, 1, 100)
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 102)
+            self.assertEqual(
+                db.execute("SELECT state FROM calls WHERE id=?", (previous,)).fetchone()[0], "ok"
+            )
+        self.assertFalse(self.calls)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT id FROM cloud_topics").fetchone()[0], pilot.token("17", 1, 102)
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone()[0], 3)
+
+    async def test_scored_import_does_not_retire_unfinished_or_live_work(self):
+        with store.transaction(self.path) as db:
+            for mid in range(1, 9):
+                rev = 99 + mid
+                store.ingest(db, "17", mid, rev, "demo", rev, kind="channel")
+                self.imported(db, mid, rev)
+            db.execute("UPDATE jobs SET score=0.8,model='ranker' WHERE mid!=2")
+            db.execute("""INSERT INTO predictions SELECT source,mid,revision,1,'tech','event'
+                          FROM posts WHERE mid!=3""")
+            db.execute("UPDATE predictions SET revision=0 WHERE mid=4")
+            db.execute("UPDATE jobs SET lease='running',expires=9999999999 WHERE mid=5")
+            db.execute("INSERT INTO workset VALUES('17',6)")
+            db.execute("INSERT INTO staging VALUES('17',7,106,1,0.5,'ranker','tech','event')")
+            db.execute(
+                "UPDATE calls SET state='unknown' WHERE id=?",
+                (
+                    self.runner.meter.identifier(
+                        "feed", [cloud.VERSION, pilot.token("17", 8, 107)], cloud.TEXT
+                    ),
+                ),
+            )
+            self.assertEqual(store.retire_imported(db), 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 7)
+            self.assertEqual(
+                db.execute("SELECT lease FROM jobs WHERE mid=5").fetchone()[0], "running"
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM staging").fetchone()[0], 1)
+
+    async def test_paid_without_score_does_not_download_or_rebill(self):
+        self.msg["content"] = {
+            "@type": "messagePhoto",
+            "photo": {
+                "sizes": [
+                    {"type": "x", "width": 20, "height": 20, "photo": {"id": 55, "size": 300}}
+                ]
+            },
+        }
+        self.r.chunk = AsyncMock()
+        with store.transaction(self.path) as db:
+            self.imported(db, 1, 100, cloud.PHOTO)
+        with self.assertLogs("news_hub.cloud", level="INFO") as observed:
+            await self.runner.wave()
+        self.assertIn("paid_without_context", str(observed.output))
+        self.assertNotIn(self.key, str(observed.output))
+        self.r.chunk.assert_not_called()
+        self.assertFalse(self.calls)
+        self.assertEqual((await self.api["pulse"](Pulse()))["queued"], 1)
+
+    async def test_photo_reply_and_text_with_same_id_in_different_channels(self):
+        from PIL import Image
+
+        photo = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(photo, "JPEG")
+        reply = {
+            **self.msg,
+            "id": 2,
+            "date": 101,
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1},
+            "content": {
+                "@type": "messagePhoto",
+                "caption": {"text": "caption"},
+                "photo": {
+                    "sizes": [
+                        {
+                            "type": "x",
+                            "width": 20,
+                            "height": 20,
+                            "photo": {"id": 55, "size": len(photo.getvalue())},
+                        }
+                    ]
+                },
+            },
+        }
+        other = {**self.msg, "chat_id": 18, "id": 2, "date": 101}
+        self.r.checked.add(18)
+        self.r.active.add(18)
+        self.r.chats[18] = {"channel": True, "protected": False}
+        self.r.chunk = AsyncMock(return_value=photo.getvalue())
+        self.r.message = AsyncMock(
+            side_effect=lambda cid, mid: other if cid == 18 else self.msg if mid == 1 else reply
+        )
+        with store.transaction(self.path) as db:
+            store.read_to(db, "18", 0)
+            db.execute("UPDATE sources SET active=1")
+            original(db, [reply])
+            original(db, [other])
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        reply["edit_date"] = 109
+        other["edit_date"] = 103
+        with self.assertLogs("news_hub.cloud", level="INFO") as observed:
+            self.assertEqual(await self.runner.wave(), 1)
+        self.assertEqual(sum("new_revision" in line for line in observed.output), 2)
+        self.assertNotIn("caption", str(observed.output))
+        self.assertNotIn("synthetic", str(observed.output))
+        self.assertFalse(self.calls)
+        self.r.chunk.assert_not_called()
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT source,revision FROM posts WHERE mid=2")),
+                {"17": 109, "18": 103},
+            )
+            self.assertEqual(
+                dict(db.execute("SELECT id,read_until FROM sources")), {"17": 0, "18": 0}
+            )
+            self.assertEqual(db.execute("SELECT parent FROM topic_replies").fetchone()[0], 1)
+        await self.runner.wave()
+        self.assertCountEqual(self.calls, [cloud.PHOTO, cloud.TEXT])
+        self.r.chunk.assert_awaited_once()
+        self.r.vision_proofs.clear()
+        resumed = cloud.Cloud(self.path, self.tg, self.config)
+        resumed.transport = self.send
+        await resumed.wave()
+        self.assertCountEqual(self.calls, [cloud.PHOTO, cloud.TEXT])
+        state = await self.api["pulse"](Pulse())
+        prepared = state["readyStamps"]
+        self.assertEqual(len(prepared), 2)
+        run = await self.api["begin"](
+            Begin(version=state["version"], generation=state["generation"], prepared=prepared)
+        )
+        claim = Run(version=state["version"], run=run["run"])
+        batch = await self.api["claim"](claim)
+        self.assertEqual({r["key"] for r in batch["items"]}, set(prepared))
+        result = self.api["complete"](
+            Scores(
+                **claim.model_dump(),
+                items=[
+                    Score(
+                        lease=r["lease"],
+                        score=0.8,
+                        model="local",
+                        category="science",
+                        event=r["key"],
+                    )
+                    for r in batch["items"]
+                ],
+            )
+        )
+        self.assertEqual(result["accepted"], 2)
+        await self.api["publish"](
+            Report(
+                **claim.model_dump(), contexts=prepared, model="local", samples=2, elapsed=0, peak=0
+            )
+        )
+        self.assertEqual((await self.api["pulse"](Pulse()))["queued"], 0)
+        self.assertCountEqual(self.calls, [cloud.PHOTO, cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT source,id FROM cloud_topics")),
+                {
+                    "17": pilot.token("17", 2, 109),
+                    "18": pilot.token("18", 2, 103),
+                },
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    async def test_edited_parent_rechecks_reply_without_old_request(self):
+        reply = {
+            **self.msg,
+            "id": 2,
+            "date": 101,
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1},
+        }
+        self.r.message = AsyncMock(side_effect=lambda cid, mid: self.msg if mid == 1 else reply)
+        with store.transaction(self.path) as db:
+            original(db, [reply])
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        self.msg["edit_date"] = 102
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT revision FROM posts WHERE mid=1").fetchone()[0], 102
+            )
+            self.assertEqual(
+                db.execute("SELECT revision FROM posts WHERE mid=2").fetchone()[0], 101
+            )
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+
+    async def test_changed_album_or_protected_input_does_not_advance(self):
+        self.msg["edit_date"] = 108
+        self.msg["media_album_id"] = "1"
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        self.runner.retry.clear()
+        self.msg.pop("media_album_id")
+        self.msg["can_be_saved"] = False
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 100)
+            self.assertEqual(db.execute("SELECT pending FROM jobs").fetchone()[0], 1)
+
+    async def test_album_revision_uses_all_parts_but_rejects_partial_delivery(self):
+        self.msg["media_album_id"] = "1"
+        end = {**self.msg, "id": 2, "date": 101}
+        self.r.message = AsyncMock(return_value=end)
+        with store.transaction(self.path) as db:
+            original(db, [self.msg, end])
+        self.msg["edit_date"] = 108
+        end["edit_date"] = 103
+        self.r.parts = AsyncMock(return_value=[end])
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 101)
+        self.runner.retry.clear()
+        self.r.parts = AsyncMock(return_value=[self.msg, end])
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 108)
+            self.assertEqual(db.execute("SELECT count(*) FROM album_parts").fetchone()[0], 2)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_concurrent_newer_revision_or_revocation_wins(self):
+        self.msg["edit_date"] = 102
+
+        def changed(cid, mid):
+            with store.transaction(self.path) as db:
+                original(db, [{**self.msg, "edit_date": 108}])
+            return self.msg
+
+        self.r.message = AsyncMock(side_effect=changed)
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 108)
+            self.assertEqual(db.execute("SELECT pending FROM jobs").fetchone()[0], 1)
+        self.assertFalse(self.calls)
+        self.r.message = AsyncMock(return_value=self.msg)
+        self.runner.retry.clear()
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        self.runner.retry.clear()
+        self.msg["edit_date"] = 109
+
+        def revoke(cid, mid):
+            self.r.checked.clear()
+            return self.msg
+
+        self.r.message = AsyncMock(side_effect=revoke)
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 108)
+            self.assertEqual(db.execute("SELECT read_until FROM sources").fetchone()[0], 0)
+
+    async def test_revision_cannot_restore_read_or_excluded_original(self):
+        self.msg["edit_date"] = 108
+        for operation in ("read", "exclude"):
+            with store.transaction(self.path) as db:
+                if operation == "exclude":
+                    store.ingest(db, "17", 1, 100, "sample", 100, kind="channel")
+                    db.execute("UPDATE posts SET seen=0 WHERE mid=1")
+                    store._enqueue(db, "17")
+
+            def disrupt(cid, mid, mode=operation):
+                with store.transaction(self.path) as db:
+                    if mode == "read":
+                        store.mark(db, "17", 1)
+                    else:
+                        store.exclude(db, "17")
+                return self.msg
+
+            self.r.message = AsyncMock(side_effect=disrupt)
+            self.runner.retry.clear()
+            await self.runner.wave()
+            self.assertFalse(self.calls)
+            with store.transaction(self.path) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM jobs").fetchone())
+                self.assertEqual(db.execute("SELECT revision FROM posts").fetchone()[0], 100)
 
     async def test_zero_does_not_download_photos(self):
         self.msg["content"] = {
@@ -872,6 +1405,55 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO cloud_cache VALUES('abc','def',1,X'00','17',1,NULL)")
             db.execute("DELETE FROM jobs")
             self.assertIsNone(db.execute("SELECT * FROM cloud_cache").fetchone())
+
+    async def test_paid_refusal_then_read_parent_allows_one_changed_context(self):
+        reply = dict(
+            self.msg,
+            id=2,
+            date=110,
+            reply_to={"@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1},
+        )
+        self.r.message = AsyncMock(side_effect=lambda cid, mid: self.msg if mid == 1 else reply)
+        with store.transaction(self.path) as db:
+            original(db, [reply])
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+
+        def refuse(key, body):
+            status, answer = self.send(key, body)
+            answer["output"][0]["content"] = [{"type": "refusal", "refusal": "synthetic"}]
+            return status, answer
+
+        self.runner.transport = refuse
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        with store.transaction(self.path) as db:
+            old, cost = db.execute(
+                "SELECT stamp,cost FROM cloud_attempts JOIN calls ON request=calls.id WHERE state='refusal'"
+            ).fetchone()
+            self.assertGreater(cost, 0)
+            store.read_to(db, "17", 1)
+            self.assertIsNone(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+        self.runner.transport = self.send
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        self.r.vision_proofs.clear()
+        resumed = cloud.Cloud(self.path, self.tg, self.config)
+        resumed.transport = self.send
+        await resumed.wave()
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        with store.transaction(self.path) as db:
+            new = db.execute("SELECT stamp FROM cloud_topics WHERE mid=2").fetchone()[0]
+            self.assertNotEqual(old, new)
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_attempts").fetchone()[0], 2)
+
+    def test_imported_refusal_does_not_retire_score(self):
+        with store.transaction(self.path) as db:
+            request = self.imported(db, 1, 100)
+            db.execute("UPDATE calls SET state='refusal' WHERE id=?", (request,))
+            db.execute("UPDATE jobs SET score=0.8,model='ranker'")
+            db.execute("INSERT INTO predictions VALUES('17',1,100,1,'tech','event')")
+            self.assertEqual(store.retire_imported(db), 0)
+            self.assertEqual(db.execute("SELECT pending FROM jobs").fetchone()[0], 1)
 
     async def test_reading_parent_offline_revalidates_the_reply(self):
         reply = dict(
