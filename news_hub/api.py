@@ -58,6 +58,9 @@ def create_app(path, revision, telegram=None):
     access = Access()
     register(app, tg, access)
     recommendations.register(app, path, tg)
+    from . import vision_source
+
+    vision_source.register(app, path, tg)
     tokens = {k: os.getenv(f"NEWS_HUB_{k}_TOKEN", "") for k in ("UI", "WORKER")}
     if tokens["UI"] and tokens["UI"] == tokens["WORKER"]:
         raise RuntimeError("separate credentials required")
