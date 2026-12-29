@@ -125,6 +125,96 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             (await self.api["receipts"](cloud.Ack(ids=[receipt["request_id"]])))["receipts"]
         )
 
+    async def test_budget_resume_without_resetting_other_retries(self):
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_budget SET cents=0")
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        self.runner.retry["other"] = float("inf")
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_budget SET cents=4000,revision=revision+1")
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.assertIn("other", self.runner.retry)
+
+    async def test_zero_does_not_download_photos(self):
+        self.msg["content"] = {
+            "@type": "messagePhoto",
+            "photo": {
+                "sizes": [
+                    {"type": "x", "width": 20, "height": 20, "photo": {"id": 55, "size": 300}}
+                ]
+            },
+        }
+        self.r.chunk = AsyncMock()
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_budget SET cents=0")
+        for _ in range(2):
+            self.runner.budget_retry.clear()
+            await self.runner.wave()
+        self.assertFalse(self.calls)
+        self.r.chunk.assert_not_called()
+        self.assertIn(self.key, self.runner.budget_retry)
+        self.runner.budget_retry.clear()
+        self.msg["forward_info"] = {"@type": "messageForwardInfo"}
+        await self.runner.wave()
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertFalse(self.calls)
+
+    async def test_selected_channel_no_username_same_route(self):
+        # TDLib supergroup channels with no username use the same feed route.
+        self.r.chats[17].update(supergroup=True, group=False)
+        self.assertNotIn("usernames", self.r.chats[17])
+        self.msg["content"]["text"]["text"] = "caption"
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+
+    async def test_channel_photo_with_caption_and_parent_one_luna_request(self):
+        from PIL import Image
+
+        photo = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(photo, "JPEG")
+        reply = {
+            **self.msg,
+            "id": 2,
+            "date": 101,
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1},
+            "content": {
+                "@type": "messagePhoto",
+                "caption": {"text": "caption"},
+                "photo": {
+                    "sizes": [
+                        {
+                            "type": "x",
+                            "width": 20,
+                            "height": 20,
+                            "photo": {"id": 55, "size": len(photo.getvalue())},
+                        }
+                    ]
+                },
+            },
+        }
+        self.r.message = AsyncMock(side_effect=lambda cid, mid: self.msg if mid == 1 else reply)
+        self.r.chunk = AsyncMock(return_value=photo.getvalue())
+        with store.transaction(self.path) as db:
+            original(db, [reply])
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        captured = []
+
+        def capture(key, body):
+            captured.append(body)
+            return self.send(key, body)
+
+        self.runner.transport = capture
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        (body,) = captured
+        text, image = body["input"][0]["content"]
+        self.assertEqual(json.loads(text["text"]), {"text": "caption", "parent": "article"})
+        self.assertEqual(image["type"], "input_image")
+        self.assertEqual(body["reasoning"]["effort"], "medium")
+
     async def test_budget_and_activation_fence(self):
         with store.transaction(self.path) as db:
             db.execute("UPDATE cloud_control SET enabled=0")

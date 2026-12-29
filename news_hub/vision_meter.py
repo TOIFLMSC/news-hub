@@ -27,6 +27,7 @@ class Paused(RuntimeError):
 
 class Meter:
     instructions = None
+    feed_limit = None
 
     def __init__(self, path, paused=lambda: False, *, create=True):
         self.path = Path(path).resolve()
@@ -49,7 +50,6 @@ class Meter:
     def reserve(self, kind, identifier, body, identity=None):
         if self.paused() or kind not in LIMITS:
             raise Paused("paused")
-        month = datetime.now(UTC).strftime("%Y-%m")
         model = body["model"]
         frames = len(body["input"][0]["content"]) - 1
         # UTF-8 byte bound on user text and schema, extra framing margin and a
@@ -63,6 +63,8 @@ class Meter:
                 raise Paused("duplicate")
             if db.execute("SELECT 1 FROM calls WHERE cost>reserved").fetchone():
                 raise Paused("rate_check")
+            month = datetime.now(UTC).strftime("%Y-%m")
+            cap = self.feed_limit(db) if kind == "feed" and self.feed_limit else LIMITS[kind]
             totals = dict(
                 db.execute(
                     """SELECT kind,sum(coalesce(cost,reserved)) FROM calls
@@ -73,7 +75,7 @@ class Meter:
             used = totals.get(kind, 0)
             if kind == "bench":
                 used += totals.get("probe", 0)
-            if used + reserved > LIMITS[kind] or (
+            if used + reserved > cap or (
                 kind == "probe" and used + totals.get("bench", 0) + reserved > LIMITS["bench"]
             ):
                 raise Paused("budget")

@@ -16,6 +16,7 @@ from . import albums, pilot
 from .interactions import message_stamp, paid_post
 from .reader import combined, eligible, media
 from .telegram import TelegramError
+from .vision_meter import Paused
 
 
 class Scope(BaseModel, extra="forbid"):
@@ -168,7 +169,7 @@ def parent_record(path, row, mid, scope, existing=None):
         return with_album(db, r) if r else None
 
 
-async def material(path, reader, item, address):
+async def material(path, reader, item, address, *, can_bill=True):
     row = record(path, reader, item, address)
     cid = int(row["source"])
     address = (row["source"], row["mid"])
@@ -251,6 +252,8 @@ async def material(path, reader, item, address):
 
     if not share:
         return local_only()
+    if not can_bill:
+        raise Paused("budget")
     photos = []
     for file_id, size in files:
         current()

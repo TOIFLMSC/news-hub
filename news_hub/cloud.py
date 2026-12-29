@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import pilot, store, vision, vision_input
+from . import budget, pilot, store, vision, vision_input
 from . import vision_source as source
 from .vision_meter import DOLLAR, Meter, Paused
 
@@ -71,6 +71,9 @@ class Cloud:
         self.stopping = asyncio.Event()
         self.meter = Meter(self.path, self.paused, create=False)
         self.meter.instructions = config["instructions"]
+        self.meter.feed_limit = budget.limit
+        self.budget_retry = {}
+        self.period = None
         self.transport = vision.request
         self.task = None
         self.retry = {}
@@ -200,10 +203,14 @@ class Cloud:
     async def process(self, key, address):
         reader = self.tg.reader_state
 
-        async def read(stamp=None):
+        async def read(stamp=None, *, can_bill=True):
             async with asyncio.timeout(25):
                 return await source.material(
-                    self.path, reader, source.Pick(scope="feed", key=key, stamp=stamp), address
+                    self.path,
+                    reader,
+                    source.Pick(scope="feed", key=key, stamp=stamp),
+                    address,
+                    can_bill=can_bill,
                 )
 
         with source.reading(self.path) as db:
@@ -241,7 +248,9 @@ class Cloud:
                         return False
                     except HTTPException:
                         continue
-            raw = await read()
+            with source.reading(self.path) as db:
+                can_bill = budget.status(db)["remaining"] > 0
+            raw = await read(can_bill=can_bill)
             stamp = raw["stamp"]
             await read(stamp)
             if self.stopping.is_set():
@@ -280,6 +289,11 @@ class Cloud:
         now = time.monotonic()
         self.retry = {k: v for k, v in self.retry.items() if v > now}
         with source.reading(self.path) as db:
+            period = budget.period(db)
+            if period != self.period:
+                self.period = period
+                self.budget_retry.clear()
+            self.budget_retry = {k: v for k, v in self.budget_retry.items() if v > now}
             jobs = source.candidates(db, "feed", self.tg.reader_state)
             requested = pilot.config(db)["requested"]
             # Explicitly defer expired paid results. Neither an expired context
@@ -316,6 +330,7 @@ class Cloud:
                 for k, r in jobs.items()
                 if (r["pending"] or requested)
                 and k not in self.retry
+                and k not in self.budget_retry
                 and k not in ready
                 and (
                     k in cached
@@ -339,6 +354,9 @@ class Cloud:
             backoff = False
             for (key, _), result in zip(pair, outcomes, strict=True):
                 if result is True:
+                    continue
+                if isinstance(result, Paused) and str(result) == "budget":
+                    self.budget_retry[key] = time.monotonic() + 180
                     continue
                 self.retry[key] = time.monotonic() + 180
                 if isinstance(result, Exception):
@@ -374,6 +392,7 @@ class Cloud:
 
 
 def register(app, path, tg):
+    budget.register(app, path)
     config = os.getenv("NEWS_HUB_VISION_FILE")
     cloud = Cloud(path, tg, json.loads(Path(config).read_bytes())) if config and tg else None
     app.state.cloud = cloud
