@@ -53,7 +53,14 @@
     <button id="reloadFeed" aria-label="Обновить ленту" title="Обновить ленту">↻</button>
   </div>
 </section>
-<div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div></div>
+<div id="history">
+<div id="scroll" tabindex="0" aria-label="Публикации"><div id="posts"></div>
+<button type="button" id="nextChannel" hidden><b></b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button></div>
+<div id="channelPull" aria-live="polite" aria-atomic="true">
+  <span class="pullRing"></span>
+  <div><b></b><small></small></div>
+</div>
+</div>
 <div id="selectionBar" hidden>
 <button id="cancelSelection">Отмена</button>
 <span id="selectionCount" role="status"></span>

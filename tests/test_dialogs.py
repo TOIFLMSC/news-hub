@@ -101,6 +101,69 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         r.update({"@type": "updateChatRemovedFromList", "chat_id": 101, "chat_list": main})
         self.assertEqual(r.folder_counts()["main"], 0)
 
+    async def test_next_channels_are_global_and_follow_unread_posts(self):
+        r = self.r
+        r.full.add("main")
+        main = {"@type": "chatListMain"}
+        archive = {"@type": "chatListArchive"}
+        custom = {"@type": "chatListFolder", "chat_folder_id": 7}
+
+        def add(cid, date, lists, unread=1, pinned=False, channel=True):
+            r.remember({
+                **chat(cid),
+                "type": {"@type": "chatTypeSupergroup", "supergroup_id": cid, "is_channel": channel},
+                "view_as_topics": False,
+                "last_message": dict(msg(20, chat=cid), date=date),
+                "unread_count": unread,
+                "is_marked_as_unread": not unread,
+                "last_read_inbox_message_id": 19,
+                "chat_lists": lists,
+                "positions": [{"list": main, "order": 10000 if pinned else 10}],
+            })
+
+        r.remember(dict(chat(101), unread_count=2, last_message=msg(999), chat_lists=[main]))
+        add(102, 80, [main], pinned=True)
+        add(103, 90, [custom])
+        add(104, 100, [custom])
+        add(105, 110, [main], unread=0)
+        add(106, 120, [])
+        add(107, 130, [archive])
+        add(108, 140, [archive, custom])
+        add(109, 150, [main], channel=False)
+        r.active.add(103)
+        d = r.directory("main")
+        self.assertEqual([c["id"] for c in d["nextChannels"]], ["104", "103", "102"])
+        self.assertTrue(d["nextChannels"][1]["active"])
+        self.assertNotIn("preview", d["nextChannels"][0])
+        self.assertEqual(r.directory("active")["nextChannels"], d["nextChannels"])
+        r.update({
+            "@type": "updateChatLastMessage", "chat_id": 103,
+            "last_message": dict(msg(21, chat=103), date=90),
+            "positions": [{"list": custom, "order": 10}],
+        })
+        r.update({
+            "@type": "updateChatReadInbox", "chat_id": 104,
+            "unread_count": 0, "last_read_inbox_message_id": 20,
+        })
+        delta = await r.unread(d["readRevision"])
+        self.assertEqual([c["id"] for c in delta["nextChannels"]], ["103", "102"])
+        self.assertEqual(delta["nextChannels"][0]["lastMid"], "21")
+        self.assertEqual(delta["latest"]["103"], {"lastMid": "21"})
+        r.update({"@type": "updateChatAddedToList", "chat_id": 103, "chat_list": archive})
+        moved = await r.unread(delta["readRevision"])
+        self.assertEqual([c["id"] for c in moved["nextChannels"]], ["102"])
+        r.update({"@type": "updateChatRemovedFromList", "chat_id": 103, "chat_list": archive})
+        self.assertEqual(r.directory("main")["nextChannels"], delta["nextChannels"])
+        for cid in range(110, 125):
+            add(cid, cid, [custom])
+        top = r.directory("main")["nextChannels"]
+        self.assertEqual([int(c["id"]) for c in top], list(range(124, 116, -1)))
+        full = r.directory("unread")
+        self.assertEqual(full["readRevision"], r.read_revision)
+        self.assertEqual(full["nextChannels"][:8], top)
+        self.assertEqual([c["id"] for c in full["nextChannels"][-2:]], ["103", "102"])
+        r.call.assert_not_awaited()
+
     async def test_lazy_original_and_deleted_target(self):
         app = FastAPI()
         register(app, SimpleNamespace(state="ready", reader_state=self.r), Access())
