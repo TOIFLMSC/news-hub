@@ -26,6 +26,7 @@ class ApiTest(unittest.TestCase):
             store.read_to(db, "a", 1)
             for mid in range(1, 4):
                 store.ingest(db, "a", mid, mid, "тест подборки", 1, kind="channel")
+        self.path = path
         self.ui, self.worker = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with patch.dict(os.environ, NEWS_HUB_UI_TOKEN=self.ui, NEWS_HUB_WORKER_TOKEN=self.worker):
             app = create_app(path, "test")
@@ -66,6 +67,48 @@ class ApiTest(unittest.TestCase):
         self.request("/api/ticket", session, 401, {})
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
+
+    def test_confirm_or_undo_a_legacy_topic(self):
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 1, "label": "like"})
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO corrections VALUES ('a',3,1,'tech')")
+            db.execute("INSERT INTO broad_topics SELECT * FROM corrections")
+        item = {"source": "a", "mid": 3, "revision": 1, "category": "tech", "expectedBroad": True}
+
+        def feedback():
+            with store.transaction(self.path) as db:
+                return db.execute("SELECT count(*) FROM broad_topics").fetchone()[0]
+
+        self.request("/api/pilot/topic", self.ui, payload={"items": [item]})
+        self.assertEqual(feedback(), 1)
+        self.request("/api/pilot/topic", self.ui, payload={"topicSchema": 2, "items": [item]})
+        self.assertEqual(feedback(), 0)
+        self.request("/api/pilot/topic", self.ui, 409, {"items": [dict(item, expectedBroad=None)]})
+        self.assertEqual(feedback(), 0)
+        self.request("/api/pilot/topic", self.ui, 409, {"topicSchema": 2, "items": [item]})
+        self.request(
+            "/api/pilot/topic",
+            self.ui,
+            payload={
+                "topicSchema": 2,
+                "items": [dict(item, expectedBroad=False, restoreBroad=True)],
+            },
+        )
+        self.assertEqual(feedback(), 1)
+
+    def test_split_topics_and_older_clients(self):
+        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 1, "label": "like"})
+        prior = "politics,economy,ai,tech,science,health,games,humor,society,other"
+        for mid, category in [(2, "military"), (3, "it")]:
+            data = {"items": [{"source": "a", "mid": mid, "revision": 1, "category": category}]}
+            self.request("/api/pilot/topic", self.ui, payload=data)
+            page = self.request("/api/timeline?category=" + category, self.ui)
+            self.assertEqual([i["mid"] for i in page["items"]], [str(mid)])
+        for order in (prior, prior.replace(",health", "").replace(",humor", "")):
+            old = self.request("/api/timeline?order=" + order, self.ui)
+            self.assertEqual(old["topicCounts"], {"politics": 1, "tech": 1})
+        self.request("/api/timeline?order=" + prior + ",it", self.ui, 422)
+        self.request("/api/timeline?order=" + prior + ",it,it", self.ui, 422)
 
     def test_topic_feedback_is_separate_atomic_and_survives_read(self):
         def send(items, code=200):

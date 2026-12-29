@@ -55,6 +55,10 @@ def cycle(call, folder, root, name, device="cuda"):
     examples = snapshot(call, folder, version)
     manifest = call("begin", current)
     current["run"] = manifest["run"]
+    if manifest.get("topicSchema") != 2:
+        for example in examples:
+            if example.get("topic") in ("politics", "tech"):
+                example["broadTopic"] = example.pop("topic")
     cache = Cache(folder / "vectors.sqlite3")
     try:
         cache.prune(manifest["keys"])
@@ -67,6 +71,11 @@ def cycle(call, folder, root, name, device="cuda"):
             if ranker is None:
                 ranker = Ranker(Encoder(root, name, device), cache, examples)
             scores = list(ranker.predict(items))
+            if manifest.get("topicSchema") != 2:
+                merged = {"military": "politics", "it": "tech"}
+                for result in scores:
+                    topic = result["category"]
+                    result["category"] = merged.get(topic, topic)
             if not manifest.get("ads"):
                 for result in scores:
                     result.pop("ad", None)

@@ -2959,14 +2959,14 @@ function warmTimeline(){
 ui("news").addEventListener("pointerenter",warmTimeline);
 ui("news").addEventListener("focus",warmTimeline);
 const feedKeys=new Set();
-const themeLabels={politics:"Политика и геополитика",economy:"Экономика и финансы",ai:"Искусственный интеллект",
-  tech:"Технологии и IT",science:"Наука и космос",health:"Здоровье",games:"Игры и развлечения",humor:"Юмор",society:"Общество и происшествия",other:"Другое"};
+const themeLabels={politics:"Политика",military:"Военное",economy:"Экономика и финансы",ai:"Искусственный интеллект",
+  tech:"Технологии",it:"IT",science:"Наука и космос",health:"Здоровье",games:"Игры и кино",humor:"Юмор",society:"Общество и происшествия",other:"Другое"};
 const topicName=k=>k==="pending"?"Ждут разбора":k==="all"?"Все темы":themeLabels[k];
 const groupTopics=()=>!["saved","review"].includes(feedMode);
 const storedOrder=preference("topicOrder",[]);
 let topicOrder=[...new Set([...(Array.isArray(storedOrder)?storedOrder:[]),...Object.keys(themeLabels)])]
   .filter(k=>typeof k==="string"&&Object.hasOwn(themeLabels,k));
-for(const [k,after] of [["health","science"],["humor","games"]]){
+for(const [k,after] of [["health","science"],["humor","games"],["military","politics"],["it","tech"]]){
   if(Array.isArray(storedOrder)&&!storedOrder.includes(k)){
     topicOrder.splice(topicOrder.indexOf(k),1);
     topicOrder.splice(topicOrder.indexOf(after)+1,0,k);
@@ -3163,6 +3163,7 @@ function refreshSeriesTopics(items,labels,{topicCounts:counts,topics},original){
     const change=changes.get(m.source+"/"+m.mid);
     if(!change||change.m.revision!==m.revision)return false;
     m.manualTopic=change.label;
+    m.broadTopic=change.m.broadTopic;
     return true;
   };
   for(const card of posts.querySelectorAll("article:not(.replyContext)")){
@@ -3219,7 +3220,7 @@ function chooseTopic(el){
   const series=el.topicSeries;
   const cards=series||(block===el?[el]:Array.from(block.querySelectorAll("article:not(.replyContext)")));
   const items=cards.map(card=>card.message);
-  const prev=items.map(m=>m.manualTopic??null);
+  const prev=items.map(m=>m.manualTopic??null),broad=items.map(m=>!!m.broadTopic);
   const first=(series?cards.find(c=>!c.matches(".replyContext")):cards[0]).message;
   const original=first.category,mode=feedMode,view=epoch;
   const title=series?"Тема серии · "+items.length:
@@ -3242,8 +3243,10 @@ function chooseTopic(el){
     box.inert=true;
     let result;
     try{
-      result=await writeFeed("/api/pilot/topic",{series:series?mode:undefined,items:items.map(({source,mid},i)=>({
-        source,mid,revision:revisions[i],stamp:stamps[i],category:labels[i],expected:series?expected[i]:undefined
+      result=await writeFeed("/api/pilot/topic",{topicSchema:2,series:series?mode:undefined,items:items.map(({source,mid},i)=>({
+        source,mid,revision:revisions[i],stamp:stamps[i],category:labels[i],expected:series?expected[i]:undefined,
+        expectedBroad:(broad[i]||series)?!undo&&broad[i]:undefined,
+        restoreBroad:undo&&broad[i]?true:undefined
       }))});
     }catch(e){
       box.inert=false;
@@ -3259,6 +3262,7 @@ function chooseTopic(el){
           const confirm=button("Применить к новой версии · "+topicName(category),()=>{
             revisions[i]=d.revision;
             stamps[i]=d.stamp;
+            prev[i]=null;broad[i]=false;
             return apply(labels,category);
           });
           note.append(create("strong","Публикация обновлена"),create("p",d.preview||items[i].name),confirm);
@@ -3272,6 +3276,7 @@ function chooseTopic(el){
       return;
     }
     if(run===dialogRun)picker.close();
+    items.forEach((m,i)=>{m.broadTopic=undo&&broad[i]});
     if(series){
       if(view!==epoch)return;
       expected=labels;

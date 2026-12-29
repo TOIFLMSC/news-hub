@@ -31,11 +31,14 @@ class Original(BaseModel):
 class Correction(Original):
     category: pilot.Topic | None
     expected: pilot.Topic | None = None
+    restoreBroad: bool = False
+    expectedBroad: bool | None = None
 
 
 class Change(BaseModel):
     items: list[Correction] = Field(min_length=1, max_length=32)
     series: Literal["all", "selected"] | None = None
+    topicSchema: Literal[1, 2] = 1
 
 
 class Version(BaseModel):
@@ -277,21 +280,34 @@ def register(app, path, tg):
                         if state[1] or item.mid <= (state[2] or 0):
                             store.mark(db, *key[:2])
                 row = db.execute(
-                    """SELECT c.category,coalesce(t.category,a.category,'pending')
+                    """SELECT c.category,coalesce(t.category,a.category,'pending'),b.mid IS NOT NULL
                   FROM posts p JOIN sources s ON s.id=p.source
                   LEFT JOIN corrections c USING(source,mid,revision)
+                  LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
                   LEFT JOIN predictions t USING(source,mid,revision)
                   LEFT JOIN audit a USING(source,mid,revision)
-                  WHERE (source,mid,revision)=(?,?,?) AND s.active
-                  AND (? IS NULL OR source IN (SELECT value FROM json_each(?)))""",
+                  WHERE (p.source,p.mid,p.revision)=(?,?,?) AND s.active
+                  AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))""",
                     (*key, valid, valid),
                 ).fetchone()
                 if not row:
                     raise HTTPException(409, "Публикация изменилась. Обнови ленту.")
+                if (
+                    change.topicSchema == 1
+                    and row[0] in ("politics", "military", "tech", "it")
+                    and not row[2]
+                ):
+                    raise HTTPException(409, "Список тем изменился. Обнови вкладку.")
                 if change.series and row[0] != item.expected:
                     raise HTTPException(409, "Тему серии уже изменили. Обнови ленту.")
-                if row[0] == item.category:
+                if item.expectedBroad is not None and bool(row[2]) != item.expectedBroad:
+                    raise HTTPException(409, "Разметка уже изменилась. Обнови ленту.")
+                broad = item.category in ("politics", "tech") and (
+                    change.topicSchema == 1 or item.restoreBroad
+                )
+                if row[0] == item.category and broad == bool(row[2]):
                     continue
+                db.execute("DELETE FROM broad_topics WHERE source=? AND mid=?", key[:2])
                 changed = True
                 if item.category is None:
                     db.execute("DELETE FROM corrections WHERE source=? AND mid=?", key[:2])
@@ -311,6 +327,10 @@ def register(app, path, tg):
                     db.execute(
                         "INSERT OR REPLACE INTO corrections VALUES(?,?,?,?)", (*key, item.category)
                     )
+                    if broad:
+                        db.execute(
+                            "INSERT INTO broad_topics VALUES(?,?,?,?)", (*key, item.category)
+                        )
                 db.execute(
                     "UPDATE bookmarks SET category=? WHERE source=? AND mid=?",
                     (item.category or row[1], *key[:2]),
@@ -324,6 +344,7 @@ def register(app, path, tg):
                     valid,
                     change.items[0].source,
                     [item.mid for item in change.items],
+                    legacy=change.topicSchema == 1,
                 )
         return {"ok": True}
 
@@ -412,7 +433,11 @@ def register(app, path, tg):
                     "next": item.offset + 256 if len(rows) == 256 else None,
                     "meta": {
                         k: pilot.identity(r)
-                        | ({"topic": r["topic"]} if item.topics and r["topic"] else {})
+                        | (
+                            {"broadTopic" if r["broad"] else "topic": r["topic"]}
+                            if item.topics and r["topic"]
+                            else {}
+                        )
                         | ({"notAd": True} if item.ads and r["not_ad"] else {})
                         for k, r in meta.items()
                     },
@@ -449,7 +474,13 @@ def register(app, path, tg):
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
                           EXCEPT SELECT source,mid FROM workset""")
             db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
-            return {"keys": pilot.manifest(db), "run": run, "topics": True, "ads": True}
+            return {
+                "keys": pilot.manifest(db),
+                "run": run,
+                "topics": True,
+                "ads": True,
+                "topicSchema": 2,
+            }
 
     @app.post("/worker/v2/abort")
     def abort(item: Run):
@@ -515,9 +546,10 @@ def register(app, path, tg):
             raise HTTPException(422, "Некорректная страница")
         known = {omit[i : i + 16] for i in range(0, len(omit), 16)}
         priority = order.split(",") if order else pilot.TOPICS
-        if sorted(priority) == sorted(k for k in pilot.TOPICS if k not in ("health", "humor")):
+        previous = sorted(k for k in pilot.TOPICS if k not in ("military", "it"))
+        if sorted(priority) == [k for k in previous if k not in ("health", "humor")]:
             priority = [*priority, "health", "humor"]
-        if sorted(priority) != sorted(pilot.TOPICS):
+        if sorted(priority) not in (previous, sorted(pilot.TOPICS)):
             raise HTTPException(422, "Некорректный порядок тем")
         try:
             pos = json.loads(cursor) if cursor else [-1, "", -1]
@@ -642,7 +674,7 @@ def register(app, path, tg):
                     and row["score"] >= config["threshold"]
                     and row["revision"] == msg.get("revision")
                 )
-                series_store.offer(msg, parts, selected)
+                series_store.offer(msg, parts, selected, legacy="military" not in priority)
             return msg
 
         tasks = [asyncio.create_task(resolve(r)) for r in rows]
@@ -712,7 +744,14 @@ def register(app, path, tg):
                     revision=msg.get("revision", row["revision"]),
                     feedKey=pilot.token(row["source"], row["mid"])[:16],
                     manualTopic=row["manualTopic"],
-                    predicted=row["predicted"],
+                    broadTopic=bool(row["broadTopic"]),
+                    predicted=(
+                        {"military": "politics", "it": "tech"}.get(
+                            row["predicted"], row["predicted"]
+                        )
+                        if "military" not in priority
+                        else row["predicted"]
+                    ),
                     ad=bool(row["ad"]),
                 )
                 msg.update(score=row["score"], model=row["model"])

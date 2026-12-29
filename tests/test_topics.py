@@ -39,7 +39,13 @@ class Topics(unittest.TestCase):
         seeds = np.repeat(np.eye(len(TOPICS)), 8, axis=0)
         basis = np.eye(len(TOPICS))
         model = SimpleNamespace(encode=lambda _: seeds, version="test")
-        vectors = {"p": basis[0], "r": basis[1], "f": basis[2], "m": basis[1] * 0.1}
+        units = dict(zip(TOPICS, basis, strict=True))
+        vectors = {
+            "p": units["politics"],
+            "r": units["economy"],
+            "f": units["ai"],
+            "m": units["economy"] * 0.1,
+        }
         cache = SimpleNamespace(vectors=lambda _, rows: np.stack([vectors[x["key"]] for x in rows]))
 
         def row(key, target=None, author="one", body="Короткое продолжение"):
@@ -72,7 +78,8 @@ class Topics(unittest.TestCase):
         ]:
             self.assertEqual(run([parent, reply])[-1]["category"], "economy")
         for text, expected in [
-            ("Учения военной авиации", "politics"),
+            ("Учения военной авиации", "military"),
+            ("ВВС начали боевое дежурство", "military"),
             ("Цены на гражданские рейсы", "economy"),
         ]:
             reply = row("m", "m0", body="Самолёты ожидают топливо.")
@@ -82,7 +89,9 @@ class Topics(unittest.TestCase):
     def test_balanced_examples(self):
         self.assertEqual(tuple(SEEDS), TOPICS)
         self.assertEqual({len(v) for v in SEEDS.values()}, {8})
-        self.assertEqual(len({s for rows in SEEDS.values() for s in rows}), 80)
+        self.assertEqual(len({s for rows in SEEDS.values() for s in rows}), 96)
+        self.assertEqual(TOPICS[TOPICS.index("politics") + 1], "military")
+        self.assertEqual(TOPICS[TOPICS.index("tech") + 1], "it")
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "desktop dependencies")
     def test_correction_moves_neighbors_without_voting(self):
@@ -94,7 +103,17 @@ class Topics(unittest.TestCase):
 
         vectors = np.repeat(np.eye(len(TOPICS)), 8, axis=0)
         encoder = SimpleNamespace(encode=lambda _: vectors, version="test")
-        vector = np.array([0.15, 0.18, 0.24, 0.26, 0, 0.04, 0.1, 0.1, 0, 0])
+        vector = np.zeros(len(TOPICS))
+        for name, weight in {
+            "politics": 0.15,
+            "economy": 0.18,
+            "ai": 0.24,
+            "tech": 0.26,
+            "health": 0.04,
+            "games": 0.1,
+            "humor": 0.1,
+        }.items():
+            vector[TOPICS.index(name)] = weight
         cache = SimpleNamespace(
             vectors=lambda enc, rows: np.stack([vector / np.linalg.norm(vector)] * len(rows))
         )
@@ -106,7 +125,16 @@ class Topics(unittest.TestCase):
         self.assertNotEqual(corrected.model, base.model)
         self.assertEqual(base.topics(vector[None, :]), ["tech"])
         self.assertEqual(corrected.topics(cache.vectors(None, [1])), ["ai"])
-        self.assertEqual(corrected.topics(np.eye(len(TOPICS))[[4]]), ["science"])
+        self.assertEqual(
+            corrected.topics(np.eye(len(TOPICS))[[TOPICS.index("science")]]), ["science"]
+        )
+        for old, new in (("politics", "military"), ("tech", "it")):
+            prior = Ranker(encoder, cache, [{"key": "a", "broadTopic": old, "body": "пример"}])
+            delta = (prior.topic_scores(vector[None, :]) - base.topic_scores(vector[None, :]))[0]
+            self.assertGreater(delta[TOPICS.index(old)], 0)
+            self.assertAlmostEqual(delta[TOPICS.index(old)], delta[TOPICS.index(new)])
+            self.assertEqual(np.count_nonzero(delta), 2)
+            self.assertEqual(prior.profile.mode, "cold")
         for label in ["ad", "repeat"]:
             neutral = Ranker(encoder, cache, [{"key": "a", "label": label, "body": "пример"}])
             self.assertEqual(neutral.profile.mode, "cold")

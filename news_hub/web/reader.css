@@ -627,9 +627,11 @@ body{color:var(--text)}
 #topicRail>small{display:block;font-size:13px;padding:14px 12px;border-top:1px solid var(--line);margin-top:10px}
 [data-section]{--tone:var(--sub)}
 [data-section=politics]{--tone:#428dec}
+[data-section=military]{--tone:#879b49}
 [data-section=economy]{--tone:#16a579}
 [data-section=ai]{--tone:#9370e7}
 [data-section=tech]{--tone:#049abb}
+[data-section=it]{--tone:#716fe4}
 [data-section=science]{--tone:#ce6ac4}
 [data-section=health]{--tone:#df5587}
 [data-section=humor]{--tone:#d4ad12}
