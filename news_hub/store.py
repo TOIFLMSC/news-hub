@@ -8,9 +8,27 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import pilot, promotions
+from . import pilot, promotions, vision_meter
 
-SCHEMA = """
+SCHEMA = vision_meter.SCHEMA + """
+CREATE TABLE IF NOT EXISTS cloud_control(
+ id INTEGER PRIMARY KEY CHECK(id=1), batch TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+ imported INTEGER NOT NULL, changes INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS cloud_cache(
+ id TEXT,stamp TEXT,created INTEGER NOT NULL,data BLOB NOT NULL,
+ source TEXT NOT NULL,mid INTEGER NOT NULL,parent INTEGER,PRIMARY KEY(id,stamp));
+CREATE INDEX IF NOT EXISTS cloud_by_source ON cloud_cache(source,mid);
+CREATE TABLE IF NOT EXISTS cloud_attempts(
+ request TEXT PRIMARY KEY REFERENCES calls(id),id TEXT NOT NULL,stamp TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS cloud_by_key ON cloud_attempts(id,stamp);
+CREATE TABLE IF NOT EXISTS cloud_topics(
+ source TEXT,mid INTEGER,revision INTEGER,id TEXT UNIQUE,stamp TEXT,category TEXT,
+ PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+CREATE VIEW IF NOT EXISTS current_topics AS
+ SELECT j.source,j.mid,p.revision,coalesce(c.category,t.category) category,t.event
+ FROM jobs j JOIN posts p USING(source,mid)
+ LEFT JOIN predictions t USING(source,mid,revision)
+ LEFT JOIN cloud_topics c USING(source,mid,revision);
 CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scans(source TEXT PRIMARY KEY REFERENCES sources(id),
  cursor INTEGER NOT NULL DEFAULT 0, high INTEGER NOT NULL DEFAULT 0,
@@ -39,6 +57,9 @@ CREATE INDEX IF NOT EXISTS waiting ON jobs(pending,expires);
 CREATE TABLE IF NOT EXISTS topic_replies(
  source TEXT, mid INTEGER, parent INTEGER NOT NULL, PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS cloud_retire AFTER DELETE ON jobs BEGIN
+ DELETE FROM cloud_cache WHERE source=old.source AND (mid=old.mid OR parent=old.mid);
+END;
 PRAGMA user_version=1;
 """
 LABELS = {"like", "dislike", "topic", "repeat", "style", "ad"}

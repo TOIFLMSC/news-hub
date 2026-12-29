@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import albums, handoff, pilot, store
+from . import albums, cloud, handoff, pilot, store
 from .interactions import message_stamp
 from .reader import combined, eligible, original
 from .reply_series import Series, editable_series, filter_quote
@@ -122,9 +122,12 @@ def availability(db, verified):
         coalesce((SELECT sum(received) FROM intake),0),threshold,
         (SELECT count(*) FROM sources WHERE active) FROM pilot"""
     ).fetchone()
+    changes = db.execute("SELECT changes FROM cloud_control").fetchone()
     ids = sorted(json.loads(verified)) if verified is not None else []
     return {
-        "signal": pilot.token(run, intake, threshold, total, *ids)[:24],
+        "signal": pilot.token(run, intake, threshold, total, changes[0] if changes else 0, *ids)[
+            :24
+        ],
         "warming": verified is not None and len(ids) < total,
         "sources": total,
     }
@@ -134,6 +137,7 @@ def recover_interrupted(path):
     # This service has a single writer process. Only discard unpublished work
     # from its previous incarnation. Keep the last published scores available.
     with store.transaction(path) as db:
+        db.execute("""UPDATE calls SET state='unknown' WHERE kind='feed' AND state='pending'""")
         if db.execute("SELECT 1 FROM running").fetchone():
             db.execute("UPDATE pilot SET requested=1,state='waiting'")
             db.execute("""UPDATE jobs SET pending=1,lease=NULL,expires=NULL
@@ -320,7 +324,7 @@ def register(app, path, tg):
                   FROM posts p JOIN sources s ON s.id=p.source
                   LEFT JOIN corrections c USING(source,mid,revision)
                   LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
-                  LEFT JOIN predictions t USING(source,mid,revision)
+                  LEFT JOIN current_topics t USING(source,mid,revision)
                   LEFT JOIN audit a USING(source,mid,revision)
                   WHERE (p.source,p.mid,p.revision)=(?,?,?) AND s.active
                   AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))""",
@@ -394,7 +398,7 @@ def register(app, path, tg):
                 SELECT x.source,x.mid,x.published,x.category FROM (
                   SELECT source,mid,p.published,coalesce(c.category,t.category,a.category,'pending') category FROM posts p
                   LEFT JOIN corrections c USING(source,mid,revision)
-                  LEFT JOIN predictions t USING(source,mid,revision)
+                  LEFT JOIN current_topics t USING(source,mid,revision)
                   LEFT JOIN audit a USING(source,mid,revision) WHERE source=? AND mid=?
                   UNION ALL SELECT source,mid,published,category FROM audit WHERE source=? AND mid=?
                 ) x JOIN sources s ON s.id=x.source AND s.active LIMIT 1""",
@@ -449,6 +453,16 @@ def register(app, path, tg):
                 ratings=db.execute("SELECT count(*) FROM ratings").fetchone()[0],
             )
             status.update(generation=generation, warming=warming(db))
+            if cloud.enabled(db):
+                status["cloud"] = True
+                status["readyStamps"] = cloud.prepared(db, path, tg) if app.state.cloud else {}
+                status["cloudReady"] = bool(status["readyStamps"]) and bool(
+                    db.execute(
+                        """SELECT 1 FROM jobs j JOIN cloud_topics t USING(source,mid)
+                    WHERE j.pending AND t.id IN (SELECT key FROM json_each(?)) LIMIT 1""",
+                        (json.dumps(status["readyStamps"]),),
+                    ).fetchone()
+                )
             if tg and item.state == "idle" and not status["requested"]:
                 # After a restart, wait for the skipped sources to finish syncing.
                 # Do not schedule a fresh GPU pass for every newly arrived post.
@@ -512,6 +526,12 @@ def register(app, path, tg):
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
                           EXCEPT SELECT source,mid FROM workset""")
             prepared = item.prepared if "prepared" in item.model_fields_set else None
+            if cloud.enabled(db):
+                if prepared is None or item.generation != generation or not app.state.cloud:
+                    raise HTTPException(409, "Worker upgrade required")
+                available = cloud.prepared(db, path, tg)
+                if any(available.get(k) != v for k, v in prepared.items()):
+                    raise HTTPException(409, "Context changed")
             ready = None
             if prepared is not None:
                 # Keep upstream waits separate from channels still syncing. Only a
@@ -551,7 +571,12 @@ def register(app, path, tg):
     async def claim(item: Run):
         with store.transaction(path) as db:
             verify(db, item)
-            return store.claim(db, verified=checked(), semantic=True, frozen=True)
+            batch = store.claim(db, verified=checked(), semantic=True, frozen=True)
+            if cloud.enabled(db):
+                if not app.state.cloud or "." not in item.run:
+                    raise HTTPException(409)
+                app.state.cloud.attach(db, batch["items"])
+            return batch
 
     @app.post("/worker/v2/results")
     def complete(batch: Scores):
@@ -577,6 +602,12 @@ def register(app, path, tg):
             ):
                 release(db)
                 return {"contextsExpired": True}
+            if cloud.enabled(db):
+                current = cloud.prepared(db, path, tg)
+                if "." not in item.run or any(
+                    current.get(k) != v for k, v in item.contexts.items()
+                ):
+                    raise HTTPException(409, "Source changed")
             if not pilot.publish(db, **item.model_dump(exclude={"run", "contexts"})):
                 raise HTTPException(409)
             release(db)

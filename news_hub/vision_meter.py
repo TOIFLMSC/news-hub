@@ -1,0 +1,213 @@
+"""Crash-safe attempt and spending ledger. No tokens for authentication or message bodies."""
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import vision
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS calls(
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, month TEXT NOT NULL, model TEXT NOT NULL,
+                started INTEGER NOT NULL, frames INTEGER NOT NULL, reserved INTEGER NOT NULL,
+                state TEXT DEFAULT 'pending', actual TEXT, elapsed REAL,
+                inp INTEGER,cached INTEGER,out INTEGER,reasoning INTEGER,cost INTEGER,
+                sent INTEGER DEFAULT 0);"""
+DOLLAR = 10**9
+LIMITS = {"probe": DOLLAR, "bench": 10 * DOLLAR, "feed": 40 * DOLLAR}
+
+
+class Paused(RuntimeError):
+    pass
+
+
+class Meter:
+    instructions = None
+
+    def __init__(self, path, paused=lambda: False, *, create=True):
+        self.path = Path(path).resolve()
+        self.paused = paused
+        if not create:
+            # A running worker must never replace a missing, truncated or invalid ledger.
+            with self.db() as db:
+                db.execute("SELECT id,kind,month,reserved,cost FROM calls LIMIT 0")
+            return
+        with closing(sqlite3.connect(self.path, timeout=5, isolation_level=None)) as db:
+            db.execute(SCHEMA)
+
+    def db(self):
+        return closing(
+            sqlite3.connect(
+                self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None
+            )
+        )
+
+    def reserve(self, kind, identifier, body, identity=None):
+        if self.paused() or kind not in LIMITS:
+            raise Paused("paused")
+        month = datetime.now(UTC).strftime("%Y-%m")
+        model = body["model"]
+        frames = len(body["input"][0]["content"]) - 1
+        # UTF-8 byte bound on user text and schema, extra framing margin and a
+        # conservative allowance per 1024px still. Reasoning counts in output.
+        upper = 8192 + len(body["input"][0]["content"][0]["text"].encode()) + 8192 * frames
+        pi, _, po = vision.PRICES[model]
+        reserved = upper * pi + body["max_output_tokens"] * po
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM calls WHERE id=?", (identifier,)).fetchone():
+                raise Paused("duplicate")
+            if db.execute("SELECT 1 FROM calls WHERE cost>reserved").fetchone():
+                raise Paused("rate_check")
+            totals = dict(
+                db.execute(
+                    """SELECT kind,sum(coalesce(cost,reserved)) FROM calls
+                WHERE kind!='feed' OR month=? GROUP BY kind""",
+                    (month,),
+                )
+            )
+            used = totals.get(kind, 0)
+            if kind == "bench":
+                used += totals.get("probe", 0)
+            if used + reserved > LIMITS[kind] or (
+                kind == "probe" and used + totals.get("bench", 0) + reserved > LIMITS["bench"]
+            ):
+                raise Paused("budget")
+            db.execute(
+                """INSERT INTO calls(id,kind,month,model,started,frames,reserved)
+                       VALUES(?,?,?,?,?,?,?)""",
+                (identifier, kind, month, model, int(time.time()), frames, reserved),
+            )
+            if identity:
+                db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (identifier, *identity))
+            db.commit()
+
+    @staticmethod
+    def identifier(kind, tag, model):
+        return hashlib.sha256(json.dumps([kind, tag, model]).encode()).hexdigest()
+
+    def attempted(self, kind, tag, model):
+        with self.db() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM calls WHERE id=?", (self.identifier(kind, tag, model),)
+                ).fetchone()
+                is not None
+            )
+
+    def next_tag(self, base, models):
+        """Retry only confirmed, unbilled rate rejections or pre-transmission cancellation."""
+        tag = base
+        for attempt in range(4):
+            model = next((m for m in models if self.attempted("feed", tag, m)), None)
+            if model is None:
+                return tag
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT state,cost,started FROM calls WHERE id=?",
+                    (self.identifier("feed", tag, model),),
+                ).fetchone()
+            if not row or row[1] != 0 or row[0] not in {"http_429", "cancelled"}:
+                return None
+            if row[0] == "http_429" and time.time() - row[2] < 60 * (2**attempt):
+                raise Paused("cooldown")
+            tag = [*base, "retry", attempt + 1]
+        return None
+
+    def analyze(
+        self,
+        kind,
+        tag,
+        model,
+        post,
+        key,
+        transport=vision.request,
+        valid=lambda: True,
+        *,
+        stage=None,
+        identity=None,
+    ):
+        if stage is not None and kind != "feed":
+            raise ValueError("only the feed may stage results")
+        body = vision.payload(model, post)
+        if self.instructions:
+            body["instructions"] = self.instructions
+        identifier = self.identifier(kind, tag, model)
+        if not valid():
+            raise Paused("revoked")
+        self.reserve(kind, identifier, body, identity)
+        started = time.perf_counter()
+        state = "unknown"
+        actual = None
+        usage = (None,) * 5
+        result = None
+        try:
+            if self.paused() or not valid():
+                state = "cancelled"
+                usage = (0,) * 5
+                raise Paused("cancelled")
+            status, answer = transport(key, body)
+            if status != 200:
+                state = f"http_{status}"
+                if status in (400, 401, 403, 404, 422, 429):
+                    usage = (0,) * 5
+                if status in (400, 422) and isinstance(answer, dict):
+                    code = (answer.get("error") or {}).get("code")
+                    if code in {
+                        "content_policy_violation",
+                        "content_filter",
+                        "invalid_image",
+                        "invalid_image_format",
+                        "image_parse_error",
+                        "image_content_policy_violation",
+                    }:
+                        raise vision.Invalid("refusal")
+                raise vision.Invalid(state)
+            usage = vision.billed(model, answer)
+            actual = answer["model"]
+            result = vision.parse(answer, post)
+            # A feed answer must reach disk before any more network I/O.
+            # Its source stamp is checked again before it may be used.
+            if stage is None and not valid():
+                raise vision.Invalid("stale")
+            state = "ok"
+        except vision.Invalid as e:
+            if re.fullmatch("[a-z_0-9]{1,32}", str(e)):
+                state = str(e)
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+            state = "malformed"
+            raise vision.Invalid(state) from None
+        finally:
+            with self.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """UPDATE calls SET state=?,actual=?,elapsed=?,inp=?,cached=?,out=?,
+                    reasoning=?,cost=? WHERE id=?""",
+                    (state, actual, time.perf_counter() - started, *usage, identifier),
+                )
+                if stage is not None and state in {"ok", "refusal"}:
+                    stage(db, result, "" if state == "ok" else "refusal")
+                db.commit()
+        return identifier, result
+
+    def flush(self, send):
+        """Redelivery is for the same receipt, never for the content."""
+        with self.db() as db:
+            for row in db.execute("""SELECT id,kind,coalesce(actual,model),started,inp+out,cost
+                FROM calls WHERE sent=0 AND state NOT IN ('pending','cancelled')""").fetchall():
+                rid, kind, model, started, tokens, cost = row
+                receipt = {
+                    "profile": "news.photo-context" if kind == "feed" else "news.openai-benchmark",
+                    "model": model,
+                    "request_id": rid,
+                    "at": started,
+                    "tokens": tokens,
+                    "amount": cost / DOLLAR if cost is not None else None,
+                }
+                if send(receipt):
+                    db.execute("UPDATE calls SET sent=1 WHERE id=?", (rid,))

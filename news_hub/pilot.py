@@ -229,7 +229,7 @@ def stats(db):
     result["categories"] = dict(
         db.execute("""SELECT coalesce(c.category,t.category,'pending'),count(*)
         FROM jobs JOIN posts USING(source,mid)
-        LEFT JOIN predictions t USING(source,mid,revision)
+        LEFT JOIN current_topics t USING(source,mid,revision)
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN ad_flags f USING(source,mid) WHERE f.mid IS NULL GROUP BY 1""")
     )
@@ -279,7 +279,7 @@ def _grouped(mode, verified, legacy=False):
         CASE WHEN f.mid IS NULL AND x.event IS NULL AND t.event IS NOT NULL THEN t.event
              ELSE p.source||':'||p.mid END story
       FROM jobs j JOIN posts p USING(source,mid) JOIN sources s ON s.id=p.source
-      LEFT JOIN predictions t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
+      LEFT JOIN current_topics t USING(source,mid,revision) LEFT JOIN separated x ON t.event=x.event
       LEFT JOIN corrections c USING(source,mid,revision)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_flags f USING(source,mid)
