@@ -42,6 +42,7 @@ def create_app(path, revision, telegram=None):
     portal = None
     @asynccontextmanager
     async def lifespan(app):
+        recommendations.recover_interrupted(path)
         if tg:
             await tg.start()
         if portal:
@@ -207,6 +208,7 @@ def create_app(path, revision, telegram=None):
             if tg:
                 tg.reader_state.active.discard(int(source))
                 tg.reader_state.excluded.add(int(source))
+                tg.reader_state.invalidate_scan(int(source))
                 tg.reader_state.checked.discard(int(source))
                 tg.reader_state.due.pop(int(source), None)
             store.exclude(db, source)

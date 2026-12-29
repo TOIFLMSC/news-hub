@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import albums, pilot, store
+from . import albums, handoff, pilot, store
 from .interactions import message_stamp
 from .reader import combined, eligible, original
 from .reply_series import Series, editable_series, filter_quote
@@ -47,6 +47,7 @@ class Version(BaseModel):
 
 
 class Begin(Version):
+    generation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     # Omitted for legacy local installations. An explicit empty map admits no jobs.
     prepared: dict[str, str] = Field(default_factory=dict, max_length=4096)
 
@@ -129,8 +130,32 @@ def availability(db, verified):
     }
 
 
+def recover_interrupted(path):
+    # This service has a single writer process. Only discard unpublished work
+    # from its previous incarnation. Keep the last published scores available.
+    with store.transaction(path) as db:
+        if db.execute("SELECT 1 FROM running").fetchone():
+            db.execute("UPDATE pilot SET requested=1,state='waiting'")
+            db.execute("""UPDATE jobs SET pending=1,lease=NULL,expires=NULL
+                           WHERE (source,mid) IN (SELECT source,mid FROM workset)""")
+            release(db)
+
+
 def register(app, path, tg):
     series_store = Series()
+    generation = secrets.token_hex(16)
+
+    def warming(db):
+        if not tg:
+            return False
+        if tg.state != "ready":
+            return True
+        valid = set(json.loads(checked()))
+        complete = {str(cid) for cid in tg.reader_state.completed_scans}
+        return any(
+            s[0] not in valid or s[0] not in complete
+            for s in db.execute("SELECT id FROM sources WHERE active AND NOT excluded")
+        )
 
     def checked():
         if not tg:
@@ -423,6 +448,7 @@ def register(app, path, tg):
                 **store.status(db),
                 ratings=db.execute("SELECT count(*) FROM ratings").fetchone()[0],
             )
+            status.update(generation=generation, warming=warming(db))
             if tg and item.state == "idle" and not status["requested"]:
                 # After a restart, wait for the skipped sources to finish syncing.
                 # Do not schedule a fresh GPU pass for every newly arrived post.
@@ -462,6 +488,8 @@ def register(app, path, tg):
 
     @app.post("/worker/v2/begin")
     async def begin(item: Begin):
+        if getattr(item, "generation", None) not in (None, generation):
+            raise HTTPException(409, "Версия службы изменилась")
         with store.transaction(path) as db:
             verify(db, item)
             now = int(time.time())
@@ -501,6 +529,8 @@ def register(app, path, tg):
                 db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
             db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))
             return {
+                "generation": generation,
+                "warming": warming(db),
                 "prepared": ready,
                 "keys": pilot.manifest(db),
                 "run": run,
@@ -550,7 +580,10 @@ def register(app, path, tg):
             if not pilot.publish(db, **item.model_dump(exclude={"run", "contexts"})):
                 raise HTTPException(409)
             release(db)
-            return store.status(db)
+            # A job arriving or disappearing during a rank pass also changes
+            # this seal. Never acknowledge an earlier partial set as complete.
+            cleanup = None if warming(db) else handoff.seal(generation, pilot.manifest(db))
+            return dict(store.status(db), cleanup=cleanup)
 
     @app.get("/api/timeline")
     async def timeline(
