@@ -61,6 +61,9 @@ async function test(browser,width){
   await click("#news");
   const first=()=>page.locator(".topicSection").first().getAttribute("data-section");
   assert.equal(await first(),"politics");
+  assert.equal(await page.locator("#feedBar select").count(),0);
+  assert.equal(await page.locator("#orderTopics").isVisible(),mobile);
+  assert.ok((await page.locator("#feedBar").boundingBox()).height<=50);
   await page.waitForTimeout(260);
   if(process.env.TOPIC_SHOTS)await page.screenshot({path:".local/topics"+width+".png"});
   assert(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
@@ -102,7 +105,12 @@ async function test(browser,width){
     await page.locator('#priorityList [data-section=politics] button').press("Alt+ArrowUp");
     await page.waitForSelector('.topicSection:first-child[data-section=politics]');
   }
-  await page.selectOption("#category","tech");
+  async function filterTopic(key){
+    const rail=await page.locator("#topicRail").isVisible();
+    if(!rail)await click("#orderTopics");
+    await click((rail?"#priorityList":".prioritySheet")+' [data-section="'+key+'"] .topicJump');
+  }
+  await filterTopic("tech");
   await page.waitForSelector(".topicSection[data-section=tech] .story");
   await click(".story .editTopic");await click(".topicChooser [data-section=games]");
   await page.waitForSelector(".topicSection[hidden]",{state:"attached"});
@@ -112,7 +120,7 @@ async function test(browser,width){
   await click('[data-mode=review]');await page.waitForSelector(".feedHint");
   assert.equal(await page.locator(".editTopic,.topicHeading").count(),0);
   if(width===1280||width===375){
-    await page.selectOption("#category","all");
+    await filterTopic("all");
     await click('[data-mode=all]');
     const firstPost='#posts article[data-source="1"]';
     const edited='#posts article[data-source="3"]';
@@ -146,7 +154,7 @@ async function test(browser,width){
       await page.waitForSelector(firstPost);
       const count=async k=>Number(await page.locator('#priorityList [data-section="'+k+'"] small').first().textContent({timeout:300}).catch(()=>"0"));
       assert.equal(await count("all"),5);
-      await page.waitForTimeout(1700);
+      await page.waitForFunction(()=>!document.querySelector('#priorityList [data-section=politics] small'),null,{timeout:1000});
       assert.equal(await count("politics"),0);
       assert.equal(await count("all"),5-votes.length);
       await page.waitForTimeout(950);

@@ -249,7 +249,7 @@ def examples(db, topics, offset, ads=False):
     ).fetchall()
 
 
-def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None):
+def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None, known=None):
     if mode == "saved":
         rows = db.execute(
             """SELECT b.*,0 revision,b.source||':'||b.mid story
@@ -310,11 +310,18 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
         )
     if len(after) == 3:
         after = (-1, *after)
+    # Filter already displayed originals only after topic counts and story order are fixed.
+    skip = ""
+    if known:
+        db.create_function("on_screen", 2, lambda src, mid: token(src, mid)[:16] in known)
+        skip = " AND NOT on_screen(source,mid)"
     rows = db.execute(
         query
         + """, ordered AS (
       SELECT g.*,CAST(o.key AS INTEGER) priority FROM grouped g JOIN json_each(?) o ON o.value=g.category)
-      SELECT * FROM ordered WHERE (?='all' OR category=?) AND (priority,stamp,src,ident)>(?,?,?,?)
+      SELECT * FROM ordered WHERE (?='all' OR category=?) AND (priority,stamp,src,ident)>(?,?,?,?)"""
+        + skip
+        + """
        ORDER BY priority,stamp,src,ident,published,source,mid LIMIT ?""",
         (*args, json.dumps([*order, "pending"]), category, category, *after, limit * 8 + 1),
     )

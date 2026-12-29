@@ -579,15 +579,14 @@ body{color:var(--text)}
 
 /* Reading stays in the same column in every review mode. */
 #feedBar{background:var(--panel);border-bottom:1px solid var(--line)}
-.feedTop,#modes{display:flex;align-items:center;margin:auto;max-width:704px;padding:0 10px}
-.feedTop{min-height:48px;gap:4px}
+.feedTop{display:flex;align-items:center;margin:auto;max-width:704px;padding:0 10px;gap:4px;min-height:44px}
+.feedTop>button{flex:none;min-width:36px;min-height:40px}
 .feedTop button{color:var(--blue);font-size:14px;padding:8px}
 #reloadFeed{font-size:23px;line-height:26px}
 #savedPosts,#posts .savePost{font-size:22px;line-height:24px;padding:5px}
 #savedPosts[aria-pressed=true]{background:var(--sel)}
 .feed .by .originalLink{max-width:calc(100% - 55px)}
-#category{margin-right:auto;font:600 17px "Segoe UI",sans-serif;border:none;background:var(--panel);color:inherit;min-width:0;padding:8px 3px}
-#modes{overflow-x:auto;scrollbar-width:none;gap:6px}
+#modes{display:flex;align-items:stretch;align-self:stretch;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none;gap:6px}
 #modes button{color:var(--sub);padding:10px;white-space:nowrap;font-weight:600;font-size:14px;border-radius:0;border-bottom:3px solid transparent}
 #modes button[aria-pressed=true]{color:var(--blue);border-color:currentColor}
 .feedEmpty{margin:10vh auto 0;max-width:395px;text-align:center;padding:16px;line-height:1.55}
@@ -606,6 +605,12 @@ body{color:var(--text)}
 .pilotBody textarea{width:100%;resize:vertical;min-height:130px;padding:12px;background:var(--bg);color:inherit;font:inherit;border:1px solid var(--line);border-radius:8px}
 .draftArticle{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px}
 .story article{margin:0;border-radius:0;border-top:1px solid var(--line);box-shadow:none}
+.replyContext{background:color-mix(in srgb,var(--panel) 88%,var(--bg));box-shadow:inset 3px 0 var(--line)}
+.contextLabel{color:var(--sub);font-size:13px}
+.replyContinues{margin-bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0}
+.replyNext{border-top-left-radius:0;border-top-right-radius:0;border-top:1px solid var(--line)}
+.replyNext.replyDay{border-top:4px solid var(--bg)}
+.replyDay time{font-weight:600;color:var(--text,inherit)}
 .rankNote{display:block;font-size:12px;padding:4px 16px 0}
 .pilotBody{overflow:auto;padding:0 18px 14px;font-size:14px;overscroll-behavior:contain}
 .pilotBody h3{margin:16px 0 6px;font-size:16px}
@@ -656,7 +661,12 @@ body{color:var(--text)}
 #posts .votes .reason:hover{background:var(--hover);color:var(--blue)}
 #posts .editTopic{display:flex;align-items:center;gap:7px;color:var(--sub);font-size:13px;padding:7px 9px;min-height:34px;margin-left:auto}
 .editTopic:after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
-#orderTopics{display:none;font-size:20px;line-height:1.2}
+#orderTopics{font-size:21px;line-height:1.2}
+#topicRail:not([hidden])+#reader #orderTopics{display:none}
+@media(max-width:580px){
+  #pilotReport{font-size:0}
+  #pilotReport:before{content:"▥";font-size:20px}
+}
 .topicChooser,.prioritySheet{padding:0 10px 10px;overflow:auto;overscroll-behavior:contain}
 .topicChooser button{display:flex;align-items:center;gap:12px;min-height:46px;width:100%;text-align:left;font-size:15px}
 .topicChooser [aria-pressed=true]{background:var(--hover);color:var(--blue)}
@@ -665,23 +675,21 @@ body{color:var(--text)}
 .topicUpdate{margin:0 4px 8px;padding:10px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .topicUpdate p{font-size:14px;line-height:1.4;margin:6px 0}
 .topicUpdate button{color:var(--blue);font-weight:600}
-.prioritySheet .topicLabel{padding:6px 2px;font-size:14px}
+.prioritySheet .topicRow .topicJump{padding:6px 2px;font-size:14px;color:inherit;min-height:42px}
 .prioritySheet button{padding:8px;width:40px;color:var(--blue);font-size:19px}
 .prioritySheet button:disabled{opacity:.3;cursor:default;background:none}
 .prioritySheet .grip{width:32px}
 .prioritySheet+.primary{margin:6px 12px 12px}
 @media(max-width:940px){
   #topicRail{display:none}
-  #orderTopics{display:block}
+  #topicRail:not([hidden])+#reader #orderTopics{display:block}
   .topicHeading{font-size:15px}
-  #category{width:0;flex:1}
   #posts .editTopic{min-height:40px}
 }
 @media(max-width:420px){
   #modes{gap:0;justify-content:space-between;padding-inline:4px}
   #modes button{padding:11px 6px;font-size:13px}
-  .feedTop{padding-inline:6px}
-  #category{font-size:16px}
+  .feedTop{padding-inline:2px;gap:0}
   .story h2{font-size:18px}
   .cutoff{display:grid;grid-template-columns:1fr auto}
   .cutoff input{grid-row:2;grid-column:1/-1;width:100%;min-height:32px}

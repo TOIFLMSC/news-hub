@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE TABLE IF NOT EXISTS worker_state(
  id INTEGER PRIMARY KEY CHECK(id=1), last_poll INTEGER);
 CREATE INDEX IF NOT EXISTS waiting ON jobs(pending,expires);
+CREATE TABLE IF NOT EXISTS topic_replies(
+ source TEXT, mid INTEGER, parent INTEGER NOT NULL, PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
 PRAGMA user_version=1;
 """
 LABELS = {"like", "dislike", "topic", "repeat", "style", "ad"}
@@ -242,6 +245,22 @@ def resume(db, source):
         _enqueue(db, source)
 
 
+def topic_parent(db, row):
+    # Reuse only an original in the same verified, frozen set. Never send another text.
+    target = db.execute(
+        """SELECT p.source,p.mid,p.revision FROM topic_replies t
+        LEFT JOIN album_parts a ON a.source=t.source AND a.part=t.parent
+        JOIN posts p ON p.source=t.source AND p.mid=coalesce(a.mid,t.parent)
+        JOIN workset w ON w.source=p.source AND w.mid=p.mid
+        JOIN sources s ON s.id=p.source
+        LEFT JOIN ad_flags f ON f.source=p.source AND f.mid=p.mid
+        WHERE t.source=? AND t.mid=? AND p.mid<t.mid AND NOT p.seen AND p.mid>s.read_until
+        AND s.active AND f.mid IS NULL AND p.published BETWEEN ? AND ?""",
+        (row["source"], row["mid"], row["published"] - 48 * 3600, row["published"]),
+    ).fetchone()
+    return pilot.token(*target) if target else None
+
+
 def claim(db, limit=64, verified=None, *, semantic=False, frozen=False):
     now = int(time.time())
     db.execute("INSERT OR REPLACE INTO worker_state VALUES(1,?)", (now,))
@@ -267,6 +286,8 @@ def claim(db, limit=64, verified=None, *, semantic=False, frozen=False):
         items.append({"lease": lease, "body": row["body"]})
         if semantic:
             items[-1].update(pilot.identity(row))
+            if frozen and (key := topic_parent(db, row)):
+                items[-1]["topicParent"] = key
     examples = []
     if items and not semantic:
         examples = [
