@@ -352,7 +352,10 @@ class Ranker:
             # Short comments depend most on the original. Long articles retain their own topic.
             short = len(body) <= 160
             weight = 0.6 if short else 0.25
-            own = (1 - weight) * own + weight * parent[1]
+            evidence = (
+                parent[1] if parent[1] is not None else self.topic_scores(parent[4][None, :])[0]
+            )
+            own = (1 - weight) * own + weight * evidence
             if short and ((parent[2] and operation) or (military and parent[3])):
                 # Bounded support, not a hard label. Stronger evidence still wins.
                 own[tuple(SEEDS).index("military")] += 0.19
@@ -360,8 +363,46 @@ class Ranker:
 
     def predict(self, items):
         v = self.cache.vectors(self.encoder, items)
-        scores = self.profile.score(items, v)
-        topics = self.topic_scores(v)
+        scoring_rows = list(items)
+        scoring_vectors = v
+        # Keep moderation, clustering, feedback and persistent embeddings based on
+        # the original. Only the interest profile gets transient visual evidence.
+        richer = []
+        positions = []
+        fresh = []
+        scores = np.empty(len(items))
+        for i, item in enumerate(items):
+            context = item.get("context")
+            previous = (context or {}).get("rating")
+            if previous and previous[0] == self.model:
+                scores[i] = previous[1]
+                continue
+            fresh.append(i)
+            if not context:
+                continue
+            text = item["body"].strip()
+            for label, field in (("В ответ на", "parent"), ("На фото", "summary")):
+                extra = context[field].strip()
+                if extra and extra.casefold() not in text.casefold():
+                    text += f"\n{label}: {extra}"
+            if text != item["body"].strip():
+                richer.append(dict(item, body=text.strip()))
+                positions.append(i)
+        if richer:
+            scoring_vectors = v.copy()
+            scoring_vectors[positions] = self.encoder.encode([row["body"] for row in richer])
+            for pos, row in zip(positions, richer, strict=True):
+                scoring_rows[pos] = row
+        if fresh:
+            scores[fresh] = self.profile.score(
+                [scoring_rows[i] for i in fresh], scoring_vectors[fresh]
+            )
+        # Only need local topic evidence for a fallback, or for its possible parent.
+        topics = (
+            self.topic_scores(v)
+            if any(not (r.get("context") or {}).get("category") for r in items)
+            else None
+        )
         positive, negative = [
             (v @ group.T).max(1) if group is not None else np.zeros(len(items))
             for group in self.promo_vectors
@@ -369,7 +410,20 @@ class Ranker:
         for i, r in enumerate(items):
             neutral = not r["body"].strip()
             ad = bool(not neutral and promotions.classify(r["body"], positive[i], negative[i]))
-            if neutral:
+            external = r.get("context")
+            if external and external["category"]:
+                category = external["category"]
+                if not neutral and not ad:
+                    # A later batch may contain a declined reply. Delay local
+                    # topic inference on its original until it is actually needed.
+                    self.topic_evidence[r["key"]] = (
+                        r["author"],
+                        None,
+                        bool(MILITARY.search(r["body"])),
+                        bool(OPERATIONS.search(r["body"])),
+                        v[i].copy(),
+                    )
+            elif neutral:
                 category = "other"
             elif ad:
                 category = tuple(SEEDS)[topics[i].argmax()]
@@ -377,7 +431,7 @@ class Ranker:
                 category = self.reply_topic(r, topics[i])
             yield {
                 "lease": r["lease"],
-                "score": 0.5 if neutral else float(scores[i]),
+                "score": 0.5 if neutral and i in fresh and i not in positions else float(scores[i]),
                 "category": category,
                 "ad": ad,
                 "event": r["key"] if ad else self.stories.add(r, v[i]),

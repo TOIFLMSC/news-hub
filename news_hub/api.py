@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import recommendations, store
+from . import cloud, recommendations, store
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
 from .telegram import Telegram, TelegramError, parameters
@@ -47,9 +47,14 @@ def create_app(path, revision, telegram=None):
             await tg.start()
         if portal:
             await portal.start()
+        if runner:
+            runner.task=asyncio.create_task(runner.run())
         try:
             yield
         finally:
+            if runner:
+                runner.stopping.set()
+                await runner.task
             if portal:
                 await portal.stop()
             if tg:
@@ -62,6 +67,7 @@ def create_app(path, revision, telegram=None):
     from . import vision_source
 
     vision_source.register(app, path, tg)
+    runner = cloud.register(app, path, tg)
     tokens = {k: os.getenv(f"NEWS_HUB_{k}_TOKEN", "") for k in ("UI", "WORKER")}
     if tokens["UI"] and tokens["UI"] == tokens["WORKER"]:
         raise RuntimeError("separate credentials required")

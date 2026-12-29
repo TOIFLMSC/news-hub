@@ -38,7 +38,13 @@ def snapshot(call, folder, version, *, defer=False):
     while offset is not None:
         reply = call(
             "examples",
-            {"version": version, "known": list(old)[:50000], "offset": offset, "topics": True, "ads": True},
+            {
+                "version": version,
+                "known": list(old)[:50000],
+                "offset": offset,
+                "topics": True,
+                "ads": True,
+            },
         )
         labels.update(reply["labels"])
         fresh.update(reply["texts"])
@@ -61,6 +67,10 @@ def cycle(call, folder, root, name, device="cuda"):
     current = {"version": version}
     examples = snapshot(call, folder, version, defer=True)
     params = dict(current)
+    remote = state.get("cloud") is True
+    used = {}
+    if remote:
+        params["prepared"] = state["readyStamps"]
     if state.get("generation"):
         params["generation"] = state["generation"]
     manifest = call("begin", params)
@@ -79,6 +89,13 @@ def cycle(call, folder, root, name, device="cuda"):
             items = call("claim", current)["items"]
             if not items:
                 break
+            if remote:
+                for item in items:
+                    key = item["key"]
+                    stamp = item["context"]["stamp"]
+                    if params["prepared"].get(key) != stamp:
+                        raise RuntimeError("stale context")
+                    used[key] = stamp
             if ranker is None:
                 ranker = Ranker(Encoder(root, name, device), cache, examples)
             scores = list(ranker.predict(items))
@@ -112,7 +129,11 @@ def cycle(call, folder, root, name, device="cuda"):
             elapsed=round(time.monotonic() - start, 3),
             peak=peak,
         )
+        if remote:
+            report["contexts"] = used
         published = call("publish", report)
+        if published.get("contextsExpired"):
+            raise RuntimeError("stale context")
         if handoff.can_prune(state, manifest, published):
             cache.prune(manifest["keys"])
             save_examples(folder, {e["key"]: e["body"] for e in examples})
@@ -149,6 +170,7 @@ def main():
             changed = last_version != state["version"]
             if now >= retry and (
                 state["requested"]
+                or state.get("cloudReady")
                 or (
                     changed
                     and not state["ratings"]
@@ -156,6 +178,7 @@ def main():
                 )
                 or (
                     due
+                    and not state.get("cloud")
                     and (
                         state["queued"]
                         or (changed and state["ratings"])

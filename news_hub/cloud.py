@@ -1,0 +1,393 @@
+"""The server owns the paid queue. The desktop can only rank verified input."""
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+
+from . import pilot, store, vision, vision_input
+from . import vision_source as source
+from .vision_meter import DOLLAR, Meter, Paused
+
+TTL = 48 * 3600
+VERSION = "topics12.2"
+PHOTO, TEXT = "gpt-6-luna", "gpt-6.2-sol"
+log = logging.getLogger(__name__)
+
+
+class Ack(BaseModel):
+    ids: list[str] = Field(max_length=64)
+
+
+def enabled(db):
+    return db.execute("SELECT 1 FROM cloud_control WHERE id=1").fetchone() is not None
+
+
+def pending_receipts(db):
+    return [
+        {
+            "profile": "news.photo-context",
+            "model": model,
+            "request_id": key,
+            "at": at,
+            "tokens": tokens,
+            "amount": None if cost is None else cost / DOLLAR,
+        }
+        for key, model, at, tokens, cost in db.execute("""
+        SELECT id,coalesce(actual,model),started,inp+out,cost FROM calls
+        WHERE kind='feed' AND sent=0 AND state NOT IN ('pending','cancelled')
+        ORDER BY started,id LIMIT 64""")
+    ]
+
+
+def prepared(db, path, tg):
+    # Only active, verified and unexpired inputs are ever handed to the ranker.
+    stamps = dict(
+        db.execute(
+            """
+        SELECT t.id,t.stamp FROM cloud_topics t JOIN jobs j USING(source,mid)
+         JOIN cloud_cache c USING(id,stamp) WHERE c.created>?
+         AND (j.pending OR (SELECT requested FROM pilot)=1)
+         ORDER BY j.pending DESC,c.created DESC LIMIT 4096""",
+            (time.time() - TTL,),
+        )
+    )
+    return {k: stamps[k] for k in source.valid_keys(path, db, tg, stamps)}
+
+
+class Cloud:
+    def __init__(self, path, tg, config):
+        self.path, self.tg = Path(path), tg
+        self.batch = config["batch"]
+        self.provider = config["key"]
+        self.cipher = Fernet(config["storage"].encode("ascii"))
+        self.stopping = asyncio.Event()
+        self.meter = Meter(self.path, self.paused, create=False)
+        self.meter.instructions = config["instructions"]
+        self.transport = vision.request
+        self.task = None
+        self.retry = {}
+
+    def paused(self):
+        if self.stopping.is_set() or self.path.with_name("vision.stop").exists():
+            return True
+        with self.meter.db() as db:
+            return not db.execute(
+                """SELECT 1 FROM cloud_control
+                WHERE id=1 AND batch=? AND enabled=1 AND imported>0
+                AND imported <= (SELECT count(*) FROM calls WHERE kind='feed')""",
+                (self.batch,),
+            ).fetchone()
+
+    def unpack(self, key, stamp, blob):
+        data = json.loads(self.cipher.decrypt(blob))
+        if data["key"] != key or data["stamp"] != stamp:
+            raise ValueError("invalid cache")
+        return data
+
+    def attach(self, db, items):
+        for item in items:
+            key = item["key"]
+            row = db.execute(
+                """SELECT stamp,data FROM cloud_topics
+                JOIN cloud_cache USING(id,stamp) WHERE id=? AND created>?""",
+                (key, time.time() - TTL),
+            ).fetchone()
+            if not row or not source.valid_keys(self.path, db, self.tg, {key: row[0]}):
+                raise HTTPException(409, "Context expired")
+            item["context"] = self.unpack(key, *row)
+
+    def checked(self, key, stamp):
+        if self.stopping.is_set() or self.tg.state != "ready":
+            return False
+        with source.reading(self.path) as db:
+            return bool(source.valid_keys(self.path, db, self.tg, {key: stamp}))
+
+    def analyze(self, raw, loop, proof):
+        key, stamp = raw["key"], raw["stamp"]
+        post, _, _ = vision_input.fetch(
+            lambda *_: raw, "feed", {"key": key, "author": raw["author"]}, local_on_unsupported=True
+        )
+
+        def stage(db, result, reason):
+            row, parent_id, parent = proof
+            address = (row["source"], row["mid"])
+            # The receipt is still due after a revoke, but no content survives.
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                """SELECT 1 FROM jobs JOIN posts USING(source,mid)
+                JOIN sources s ON s.id=source WHERE source=? AND mid=? AND revision=?
+                AND s.active AND NOT s.excluded AND NOT seen AND mid>s.read_until""",
+                (*address, row["revision"]),
+            ).fetchone():
+                return
+            db.row_factory = sqlite3.Row
+            if source.parent_record(self.path, row, parent_id, "feed", db) != parent:
+                return
+            data = {
+                "key": key,
+                "stamp": stamp,
+                "local": reason,
+                "category": result["category"] if result else None,
+                "uncertain": result["uncertain"] if result else True,
+                "summary": result["media_summary"][:1200] if result else "",
+                "parent": post.parent[:1200] if post else "",
+            }
+            blob = self.cipher.encrypt(json.dumps(data, ensure_ascii=False).encode())
+            db.execute(
+                "INSERT OR IGNORE INTO cloud_cache VALUES(?,?,?,?,?,?,?)",
+                (key, stamp, int(time.time()), blob, *address, parent["mid"] if parent else None),
+            )
+
+        async def confirm():
+            return self.checked(key, stamp)
+
+        def valid():
+            return asyncio.run_coroutine_threadsafe(confirm(), loop).result(timeout=8)
+
+        if post:
+            base = [VERSION, key]
+            models = (PHOTO, TEXT)
+            tag = self.meter.next_tag(base, models)
+            if not tag:
+                # Only a confirmed successful attempt for a different input
+                # can justify a new bill. Missing input history fails closed.
+                with self.meter.db() as db:
+                    known = db.execute(
+                        """SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
+                          WHERE a.id=? AND a.stamp<>? AND c.state IN ('ok','refusal')
+                          AND NOT EXISTS(SELECT 1 FROM cloud_attempts b JOIN calls d ON d.id=b.request
+                              WHERE b.id=a.id AND ((b.stamp=? AND d.state NOT IN ('cancelled','http_429')) OR d.state NOT IN ('ok','refusal','cancelled','http_429')))
+                          """,
+                        (key, stamp, stamp),
+                    ).fetchone()
+                if not known:
+                    return
+                tag = self.meter.next_tag([*base, "changed", stamp], models)
+            if not tag:
+                return
+            try:
+                self.meter.analyze(
+                    "feed",
+                    tag,
+                    PHOTO if post.photos else TEXT,
+                    post,
+                    self.provider,
+                    transport=self.transport,
+                    valid=valid,
+                    stage=stage,
+                    identity=(key, stamp),
+                )
+                return
+            except vision.Invalid as exc:
+                if str(exc) == "refusal":
+                    return
+                if str(exc) not in {"length", "dimensions", "bytes"}:
+                    raise
+        if valid():
+            with self.meter.db() as db:
+                stage(db, None, "unsupported")
+                db.commit()
+
+    async def process(self, key, address):
+        reader = self.tg.reader_state
+
+        async def read(stamp=None):
+            async with asyncio.timeout(25):
+                return await source.material(
+                    self.path, reader, source.Pick(scope="feed", key=key, stamp=stamp), address
+                )
+
+        with source.reading(self.path) as db:
+            old = db.execute("SELECT stamp FROM cloud_topics WHERE id=?", (key,)).fetchone()
+            stamps = [
+                r[0]
+                for r in db.execute(
+                    "SELECT stamp FROM cloud_cache WHERE id=? AND created>? ORDER BY created DESC",
+                    (key, time.time() - TTL),
+                )
+            ]
+        if old and old[0] in stamps and self.checked(key, old[0]):
+            return True
+        for stamp in stamps:
+            try:
+                await read(stamp)
+                break
+            except HTTPException:
+                continue
+        else:
+            with source.reading(self.path) as db:
+                tried = list(
+                    db.execute(
+                        """SELECT a.stamp,c.state FROM cloud_attempts a
+                  JOIN calls c ON c.id=a.request WHERE a.id=? AND c.state NOT IN ('cancelled','http_429')""",
+                        (key,),
+                    )
+                )
+            for previous, status in tried:
+                if status not in ("ok", "refusal"):
+                    return False
+                if previous not in stamps:
+                    try:
+                        await read(previous)
+                        return False
+                    except HTTPException:
+                        continue
+            raw = await read()
+            stamp = raw["stamp"]
+            await read(stamp)
+            if self.stopping.is_set():
+                return False
+            proof = reader.vision_proofs[key]
+            if proof[1] != stamp:
+                return False
+            await asyncio.to_thread(self.analyze, raw, asyncio.get_running_loop(), proof[3:])
+            if self.stopping.is_set():
+                return False
+            await read(stamp)
+        with store.transaction(self.path) as db:
+            if source.valid_rows(self.path, db, self.tg, {key: stamp}).get(key) != address:
+                return False
+            row = db.execute(
+                "SELECT data FROM cloud_cache WHERE id=? AND stamp=? AND created>?",
+                (key, stamp, time.time() - TTL),
+            ).fetchone()
+            if not row:
+                return False
+            data = self.unpack(key, stamp, row[0])
+            if not old or old[0] != stamp:
+                db.execute(
+                    """INSERT OR REPLACE INTO cloud_topics SELECT source,mid,revision,?,?,?
+                    FROM posts WHERE source=? AND mid=?""",
+                    (key, stamp, data["category"], *address),
+                )
+                db.execute("UPDATE cloud_control SET changes=changes+1")
+        return True
+
+    async def wave(self):
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
+        if self.paused() or self.tg.state != "ready":
+            return 15
+        now = time.monotonic()
+        self.retry = {k: v for k, v in self.retry.items() if v > now}
+        with source.reading(self.path) as db:
+            jobs = source.candidates(db, "feed", self.tg.reader_state)
+            requested = pilot.config(db)["requested"]
+            # Explicitly defer expired paid results. Neither an expired context
+            # nor an old receipt is a reason to buy the same input twice.
+            paid = {
+                row[0]
+                for row in db.execute(
+                    """SELECT id FROM calls WHERE kind='feed' AND
+                   (coalesce(cost,-1)<>0 OR state NOT IN ('http_429','cancelled'))"""
+                )
+            }
+            cached = {row[0] for row in db.execute("SELECT DISTINCT id FROM cloud_cache")}
+            # Check changed originals without downloading their images again.
+            recheck = {
+                r[0]
+                for r in db.execute("""
+                SELECT DISTINCT a.id FROM cloud_attempts a JOIN calls c ON a.request=c.id
+                WHERE c.state IN ('ok','refusal')""")
+            }
+            ready = set(
+                source.valid_keys(
+                    self.path,
+                    db,
+                    self.tg,
+                    dict(
+                        db.execute(
+                            "SELECT id,stamp FROM cloud_topics JOIN cloud_cache USING(id,stamp)"
+                        )
+                    ),
+                )
+            )
+            work = [
+                (k, (r["source"], r["mid"]))
+                for k, r in jobs.items()
+                if (r["pending"] or requested)
+                and k not in self.retry
+                and k not in ready
+                and (
+                    k in cached
+                    or k in recheck
+                    or not any(
+                        self.meter.identifier("feed", [VERSION, k], m) in paid
+                        for m in (TEXT, PHOTO)
+                    )
+                )
+            ]
+        # Revalidate existing results before scheduling another paid call.
+        work.sort(key=lambda job: job[0] not in cached)
+        # Bound memory use during image decoding. No writer lock across network I/O.
+        for i in range(0, min(len(work), 32), 2):
+            if self.paused():
+                break
+            pair = work[i : i + 2]
+            outcomes = await asyncio.gather(
+                *(self.process(*job) for job in pair), return_exceptions=True
+            )
+            backoff = False
+            for (key, _), result in zip(pair, outcomes, strict=True):
+                if result is True:
+                    continue
+                self.retry[key] = time.monotonic() + 180
+                if isinstance(result, Exception):
+                    log.warning("Cloud job deferred (%s)", type(result).__name__)
+                    if (
+                        (isinstance(result, Paused) and str(result) in {"rate_check", "paused"})
+                        or (isinstance(result, OSError) and not isinstance(result, TimeoutError))
+                        or (isinstance(result, vision.Invalid) and str(result).startswith("http_"))
+                    ):
+                        backoff = True
+            if backoff:
+                return 60
+        return 1 if len(work) > 32 else 20
+
+    async def run(self):
+        while not self.stopping.is_set():
+            try:
+                delay = await self.wave()
+            except (
+                sqlite3.Error,
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                HTTPException,
+            ) as exc:
+                log.warning("Cloud queue deferred (%s)", type(exc).__name__)
+                delay = 30
+            try:
+                await asyncio.wait_for(self.stopping.wait(), delay)
+            except TimeoutError:
+                pass
+
+
+def register(app, path, tg):
+    config = os.getenv("NEWS_HUB_VISION_FILE")
+    cloud = Cloud(path, tg, json.loads(Path(config).read_bytes())) if config and tg else None
+    app.state.cloud = cloud
+
+    @app.post("/worker/v2/cloud/receipts")
+    async def receipts(ack: Ack):
+        with store.transaction(path) as db:
+            if not enabled(db):
+                raise HTTPException(409)
+            db.executemany(
+                """UPDATE calls SET sent=1 WHERE id=? AND kind='feed'
+                 AND state NOT IN ('pending','cancelled')""",
+                ((k,) for k in ack.ids),
+            )
+            return {"receipts": pending_receipts(db)}
+
+    return cloud

@@ -313,8 +313,14 @@ def register(app, path, tg):
         require(tg and tg.state == "ready")
         return tg.reader_state
 
+    def ensure_legacy(item):
+        if item.scope == "feed":
+            with reading(path) as db:
+                require(not db.execute("SELECT 1 FROM cloud_control").fetchone())
+
     @app.post("/worker/v2/vision/list")
     async def listing(item: Scope):
+        ensure_legacy(item)
         with reading(path) as db:
             results = []
             fresh = {}
@@ -331,6 +337,7 @@ def register(app, path, tg):
 
     @app.post("/worker/v2/vision/get")
     async def get(item: Pick):
+        ensure_legacy(item)
         try:
             async with asyncio.timeout(25), locks[int(item.key[:2], 16) % len(locks)], limit:
                 state = reader()
