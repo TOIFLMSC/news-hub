@@ -14,7 +14,172 @@ from news_hub.vision_source import Pick, Scope
 
 
 class Source(unittest.IsolatedAsyncioTestCase):
-    async def test_late_grant_or_parent_removal_blocks_publication(self):
+    async def test_feed_follows_active_channels_without_extra_configuration(self):
+        from news_hub.vision_source import Checks
+
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=0 WHERE id='102'")
+        scope = Scope(scope="feed")
+
+        async def keys():
+            return {v["key"] for v in (await self.listing(scope))["items"]}
+
+        before = await keys()
+        self.assertEqual(before, {pilot.token("101", mid, mid + 100) for mid in (1, 2)})
+        # An obsolete policy left on upgrade must not filter a newly added channel.
+        self.path.with_name("vision-sources.json").write_text(json.dumps([pilot.token(101)]))
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=1 WHERE id='102'")
+        other = pilot.token("102", 2, 102)
+        self.assertEqual(await keys(), before | {pilot.token("102", 1, 101), other})
+        picked = Pick(scope="feed", key=other)
+        payload = json.loads((await self.get(picked)).body)
+        self.assertEqual(payload["text"], "sample 102/2")
+        self.assertEqual(payload["parent"], "sample 102/1")
+        confirmation = picked.model_copy(update={"stamp": payload["stamp"]})
+        await self.get(confirmation)
+        check = Checks(stamps={other: payload["stamp"]})
+        self.assertEqual((await self.endpoints["validate"](check))["valid"], [other])
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=0 WHERE id='102'")
+        self.assertEqual((await self.endpoints["validate"](check))["valid"], [])
+        with self.assertRaises(HTTPException):
+            await self.get(confirmation)
+        self.assertEqual(await keys(), before)
+
+    async def test_source_checks_apply_to_both_scopes(self):
+        async def absent(scope):
+            rows = (await self.listing(Scope(scope=scope)))["items"]
+            self.assertNotIn(pilot.token("101"), {r["author"] for r in rows})
+
+        for scope in ("bench", "feed"):
+            chat = self.r.chats[101]
+            chat["channel"] = False
+            await absent(scope)
+            chat["channel"] = True
+            chat["protected"] = True
+            await absent(scope)
+            chat["protected"] = False
+            self.r.active.remove(101)
+            await absent(scope)
+            self.r.active.add(101)
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE sources SET excluded=1 WHERE id='101'")
+            await absent(scope)
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE sources SET excluded=0 WHERE id='101'")
+
+    async def test_begin_freezes_only_prepared_posts_and_preserves_waiting(self):
+        from news_hub.recommendations import Begin, Pulse, Report, Run, Score, Scores
+
+        item = Pick(scope="feed", key=self.feed_key)
+        stamp = json.loads((await self.get(item)).body)["stamp"]
+        await self.get(item.model_copy(update={"stamp": stamp}))
+        ready = {item.key: stamp}
+        # Same message ID, other channel still waiting, and another key with no proof.
+        request = Begin(version=1, prepared=ready | {pilot.token("102", 2, 102): stamp})
+        start = await self.endpoints["begin"](request)
+        self.assertEqual(start["prepared"], [item.key])
+        # Another reader of an unchanged original must not revoke this run.
+        await self.get(item)
+        run = Run(version=1, run=start["run"])
+        with store.transaction(self.path) as db:
+            store.ingest(db, "101", 3, 115, "later", 115, kind="channel")
+        batch = await self.endpoints["claim"](run)
+        self.assertEqual([r["key"] for r in batch["items"]], [item.key])
+        row = Score(
+            lease=batch["items"][0]["lease"],
+            score=0.8,
+            model="test",
+            category="tech",
+            event=item.key,
+        )
+        self.assertEqual(
+            self.endpoints["complete"](Scores(**run.model_dump(), items=[row]))["accepted"], 1
+        )
+        report = Report(
+            **run.model_dump(), contexts=ready, model="test", samples=0, elapsed=1, peak=0
+        )
+        await self.endpoints["publish"](report)
+        status = await self.endpoints["pulse"](Pulse())
+        self.assertEqual((status["queued"], status["ready"], status["requested"]), (4, 1, 0))
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM deferred_jobs").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM predictions").fetchone()[0], 1)
+        empty = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        self.assertEqual(empty["prepared"], [])
+        self.assertFalse((await self.endpoints["claim"](Run(version=1, run=empty["run"])))["items"])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 4)
+
+    async def test_aborted_lease_cannot_enter_an_unrelated_prepared_run(self):
+        from news_hub.recommendations import Begin, Run, Score, Scores
+
+        first = await self.endpoints["begin"](Begin(version=1))
+        old = Run(version=1, run=first["run"])
+        row = (await self.endpoints["claim"](old))["items"][0]
+        self.endpoints["abort"](old)
+        start = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        late = Score(lease=row["lease"], score=1.0, model="test", category="tech", event=row["key"])
+        result = self.endpoints["complete"](Scores(version=1, run=start["run"], items=[late]))
+        self.assertEqual(result["accepted"], 0)
+
+    async def test_sharing_change_invalidates_post_and_reply_without_edit_date(self):
+        original = Pick(scope="feed", key=pilot.token("101", 1, 101))
+        reply = Pick(scope="feed", key=self.feed_key)
+        stamps = [json.loads((await self.get(it)).body)["stamp"] for it in (original, reply)]
+        from news_hub.vision_source import Checks
+
+        for item, stamp in zip((original, reply), stamps, strict=True):
+            await self.get(item.model_copy(update={"stamp": stamp}))
+        self.messages[101, 1]["forward_info"] = {"origin": "other"}
+        for item, stamp in zip((original, reply), stamps, strict=True):
+            with self.subTest(key=item.key), self.assertRaises(HTTPException):
+                await self.get(item.model_copy(update={"stamp": stamp}))
+
+        check = Checks(stamps={original.key: stamps[0], reply.key: stamps[1]})
+        self.assertEqual((await self.endpoints["validate"](check))["valid"], [])
+
+    async def test_manual_refresh_not_lost_while_waiting_for_material(self):
+        from news_hub.recommendations import Begin, Report
+
+        with self.assertRaises(ValueError):
+            Begin(version=1, prepared=None)
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE jobs SET pending=0,score=0.7")
+            db.execute("UPDATE pilot SET requested=1")
+        start = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        await self.endpoints["publish"](
+            Report(version=1, run=start["run"], model="t", samples=0, elapsed=0, peak=0)
+        )
+        entries = (await self.listing(Scope(scope="feed")))["items"]
+        self.assertEqual(sum(e["pending"] for e in entries), 4)
+
+    async def test_prepared_publish_cannot_omit_stamps(self):
+        from news_hub.recommendations import Begin, Report
+
+        item = Pick(scope="feed", key=self.feed_key)
+        stamp = json.loads((await self.get(item)).body)["stamp"]
+        await self.get(item.model_copy(update={"stamp": stamp}))
+        start = await self.endpoints["begin"](Begin(version=1, prepared={item.key: stamp}))
+        with store.transaction(self.path) as db:
+            db.execute("""INSERT INTO staging SELECT source,mid,revision,1,0.5,'t','it','topic'
+                          FROM posts JOIN workset USING(source,mid)""")
+        report = Report(version=1, run=start["run"], model="t", elapsed=2, peak=1, samples=0)
+        self.assertEqual(await self.endpoints["publish"](report), {"contextsExpired": True})
+
+    async def test_unsupported_media_stays_private_and_does_not_block_a_reply(self):
+        self.messages[101, 1]["forward_info"] = {"origin": "other"}
+        picked = Pick(scope="feed", key=pilot.token("101", 1, 101))
+        result = json.loads((await self.get(picked)).body)
+        self.assertEqual((result["text"], result["photos"], result["parent"]), ("", [], ""))
+        self.assertTrue(result["localOnly"])
+        await self.get(picked.model_copy(update={"stamp": result["stamp"]}))
+        reply = json.loads((await self.get(Pick(scope="feed", key=self.feed_key))).body)
+        self.assertEqual((reply["text"], reply["parent"]), ("sample 101/2", ""))
+        self.r.chunk.assert_not_called()
+
+    async def test_late_parent_removal_blocks_publication(self):
         from news_hub.recommendations import Report, Version
         from news_hub.vision_source import Checks
 
@@ -63,7 +228,9 @@ class Source(unittest.IsolatedAsyncioTestCase):
         store.migrate(self.path)
         tg = SimpleNamespace(state="ready", me=1, path=self.path, call=AsyncMock())
         app = create_app(self.path, "test", tg)
-        self.endpoints = {r.name: r.endpoint for r in app.routes}
+        self.endpoints = {
+            r.name: r.endpoint for r in app.routes if r.path.startswith("/worker/v2/")
+        }
         self.get = next(r.endpoint for r in app.routes if r.path.endswith("vision/get"))
         self.listing = next(r.endpoint for r in app.routes if r.path.endswith("vision/list"))
         self.r = r = tg.reader_state
@@ -95,8 +262,6 @@ class Source(unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO corrections VALUES('101',2,102,'it')")
         r.message = AsyncMock(side_effect=lambda cid, mid: self.messages[cid, mid])
         r.chunk = AsyncMock(return_value=b"test")
-        self.grants = self.path.with_name("vision-sources.json")
-        self.grants.write_text(json.dumps([pilot.token(101)]))
         self.feed_key = pilot.token("101", 2, 102)
         self.pick = Pick(scope="bench", key=pilot.token(self.feed_key, "it", False))
 
@@ -106,7 +271,7 @@ class Source(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE corrections SET category='tech'")
         with self.assertRaises(HTTPException):
             await self.get(Pick(scope="bench", key=item["key"]))
-        self.grants.unlink()
+        self.r.active.remove(101)
         self.assertEqual((await self.listing(Scope(scope="bench")))["items"], [])
         with self.assertRaises(HTTPException):
             await self.get(Pick(scope="feed", key=self.feed_key))

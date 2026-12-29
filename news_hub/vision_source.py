@@ -2,10 +2,7 @@
 
 import asyncio
 import base64
-import json
-import os
 import sqlite3
-import stat
 import time
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
@@ -46,29 +43,9 @@ def allowed(row, reader):
     )
 
 
-def grants(path):
-    policy = Path(path).with_name("vision-sources.json")
-    try:
-        if not stat.S_ISREG(policy.lstat().st_mode):
-            return set()
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(policy, flags), "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-                return set()
-            doc = json.loads(handle.read(65537))
-        if (
-            not policy.is_symlink()
-            and isinstance(doc, list)
-            and all(isinstance(k, str) for k in doc)
-        ):
-            return set(doc)
-    except (OSError, ValueError, RecursionError):
-        pass
-    return set()
-
-
-def candidates(db, scope, reader, permitted, address=None):
+def candidates(db, scope, reader, address=None):
+    # Both scopes follow the owner's active channel selection. Only the live
+    # feed requires an unread job. Offline comparisons still require a label.
     where = (
         "c.mid IS NOT NULL"
         if scope == "bench"
@@ -77,7 +54,7 @@ def candidates(db, scope, reader, permitted, address=None):
     if address:
         where += " AND p.source=? AND p.mid=?"
     rows = db.execute(
-        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad
+        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending
         FROM posts p JOIN sources s ON p.source=s.id
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN broad_topics b USING(source,mid,revision)
@@ -88,7 +65,7 @@ def candidates(db, scope, reader, permitted, address=None):
     )
     selected = {}
     for r in rows:
-        if pilot.token(r["source"]) not in permitted or not allowed(r, reader):
+        if not allowed(r, reader):
             continue
         key = pilot.token(r["source"], r["mid"], r["revision"])
         if scope == "bench":
@@ -117,18 +94,29 @@ def check_parts(parts, row):
     require([m["id"] for m in parts] == (row["album"] or [row["mid"]]))
     require(bool(row["album"]) == bool(albums.key(parts[-1])))
     for part in parts:
-        c = part["content"]
         require(
             str(part["chat_id"]) == row["source"]
             and albums.key(part) == albums.key(parts[-1])
             and eligible(part)
-            and not part.get("forward_info")
-            and not paid_post(part)
-            and not c.get("has_spoiler")
-            and not c.get("is_secret")
-            and c["@type"]
-            in {"messageText", "messagePhoto", "messageVideo", "messageAudio", "messageAnimation"}
         )
+    # A valid original can still lack supported cloud input. Never grant
+    # local-only status to stale, unavailable or partially fetched material.
+    return all(
+        not part.get("forward_info")
+        and not paid_post(part)
+        and not part["content"].get("has_spoiler")
+        and not part["content"].get("is_secret")
+        and part["content"]["@type"]
+        in {
+            "messageText",
+            "messagePhoto",
+            "messageVideo",
+            "messageAudio",
+            "messageAnimation",
+            "messagePoll",
+        }
+        for part in parts
+    )
 
 
 def with_album(db, r):
@@ -139,12 +127,15 @@ def with_album(db, r):
             (r["source"], r["mid"]),
         )
     ]
-    return dict(r, album=members)
+    result = dict(r, album=members)
+    # Queue progress is not part of the original or its sharing proof.
+    result.pop("pending", None)
+    return result
 
 
 def record(path, reader, item, address=None):
     with reading(path) as db:
-        row = candidates(db, item.scope, reader, grants(path), address).get(item.key)
+        row = candidates(db, item.scope, reader, address).get(item.key)
         require(row)
         return with_album(db, row)
 
@@ -183,14 +174,33 @@ async def material(path, reader, item, address):
     address = (row["source"], row["mid"])
     version = reader.content_versions.get(cid, 0)
     parts = await reader.parts(await reader.message(cid, row["mid"]))
-    check_parts(parts, row)
+    share = check_parts(parts, row)
+    require(share or item.scope == "feed")
     parent = albums.parent(parts)
     prior = parent_record(path, row, parent, item.scope)
     parent_parts = []
-    if prior:
+    share_parent = False
+    if prior and share:
         parent_parts = await reader.parts(await reader.message(cid, prior["mid"]))
-        check_parts(parent_parts, prior)
+        share_parent = check_parts(parent_parts, prior)
+        require(share_parent or item.scope == "feed")
         require(parent in {p["id"] for p in parent_parts})
+    files = []
+    total = 0
+    for part in parts:
+        if not share or part["content"]["@type"] != "messagePhoto":
+            continue
+        target = media(part)
+        require(target and target[1] == "image/jpeg")
+        f = target[0]
+        size = f.get("size") or f.get("expected_size") or 0
+        require(size > 0)
+        total += size
+        if size > 4 * 1024**2 or total > 12 * 1024**2:
+            share = False
+            break
+        files.append((f["id"], size))
+    require(share or item.scope == "feed")
     stamp = pilot.token(
         item.key,
         message_stamp(parts),
@@ -199,6 +209,10 @@ async def material(path, reader, item, address):
         row["category"] if item.scope == "bench" else "",
         bool(row["broad"]),
     )
+    # Keep already paid, fully eligible stamps compatible. A restricted
+    # original or parent must invalidate any previous grant even without edits.
+    if not share or (prior and not share_parent):
+        stamp = pilot.token(stamp, "restricted", share, share_parent)
 
     def current():
         require(reader.content_versions.get(cid, 0) == version)
@@ -208,6 +222,10 @@ async def material(path, reader, item, address):
         )
 
     current()
+    if item.scope == "feed":
+        old = reader.vision_proofs.get(item.key)
+        if old and old[1] != stamp:
+            reader.vision_proofs.pop(item.key, None)
     if item.stamp:
         require(item.stamp == stamp)
         if item.scope == "feed":
@@ -218,25 +236,31 @@ async def material(path, reader, item, address):
                 proofs.pop(next(iter(proofs)))
             proofs[item.key] = (time.monotonic() + 900, stamp, version, row, parent, prior)
         return {"valid": True}
+
+    def local_only():
+        require(item.scope == "feed")
+        return {
+            "key": item.key,
+            "author": pilot.token(row["source"]),
+            "stamp": stamp,
+            "localOnly": True,
+            "text": "",
+            "parent": "",
+            "photos": [],
+        }
+
+    if not share:
+        return local_only()
     photos = []
-    total = 0
-    for part in parts:
-        if part["content"]["@type"] != "messagePhoto":
-            continue
-        target = media(part)
-        require(target and target[1] == "image/jpeg")
-        f = target[0]
-        size = f.get("size") or f.get("expected_size") or 0
-        total += size
-        require(0 < size <= 4 * 1024**2 and total <= 12 * 1024**2)
+    for file_id, size in files:
         current()
-        blob = await reader.chunk(f["id"], 0, size)
+        blob = await reader.chunk(file_id, 0, size)
         require(len(blob) == size)
         photos.append(base64.b64encode(blob).decode("ascii"))
     current()
     return {
         "text": combined(parts),
-        "parent": combined(parent_parts),
+        "parent": combined(parent_parts) if share_parent else "",
         "photos": photos,
         "stamp": stamp,
         "key": item.key,
@@ -244,12 +268,11 @@ async def material(path, reader, item, address):
     }
 
 
-def valid_keys(path, db, tg, stamps):
+def valid_rows(path, db, tg, stamps):
     if not tg or tg.state != "ready" or not stamps:
-        return []
+        return {}
     reader = tg.reader_state
-    permitted = grants(path)
-    keys = []
+    rows = {}
     now = time.monotonic()
     for key, stamp in stamps.items():
         proof = reader.vision_proofs.get(key)
@@ -260,18 +283,23 @@ def valid_keys(path, db, tg, stamps):
         if now >= expires or expected != stamp or reader.content_versions.get(cid, 0) != version:
             continue
         address = (row["source"], row["mid"])
-        current = candidates(db, "feed", reader, permitted, address).get(key)
+        current = candidates(db, "feed", reader, address).get(key)
         if (
             current
             and with_album(db, current) == row
             and parent_record(path, row, parent, "feed", db) == prior
         ):
-            keys.append(key)
-    return keys
+            rows[key] = address
+    return rows
+
+
+def valid_keys(path, db, tg, stamps):
+    return list(valid_rows(path, db, tg, stamps))
 
 
 def register(app, path, tg):
     limit = asyncio.Semaphore(2)
+    locks = [asyncio.Lock() for _ in range(64)]
     addresses = {"bench": {}, "feed": {}}
     if tg:
         tg.reader_state.vision_proofs = {}
@@ -290,11 +318,13 @@ def register(app, path, tg):
         with reading(path) as db:
             results = []
             fresh = {}
-            for key, r in candidates(db, item.scope, reader(), grants(path)).items():
+            for key, r in candidates(db, item.scope, reader()).items():
                 fresh[key] = (r["source"], r["mid"])
                 entry = {"key": key, "author": pilot.token(r["source"])}
                 if item.scope == "bench":
                     entry.update(label=r["category"], broad=r["broad"] is not None)
+                else:
+                    entry["pending"] = bool(r["pending"])
                 results.append(entry)
             addresses[item.scope] = fresh
         return {"items": results}
@@ -302,8 +332,14 @@ def register(app, path, tg):
     @app.post("/worker/v2/vision/get")
     async def get(item: Pick):
         try:
-            async with limit, asyncio.timeout(25):
-                data = await material(path, reader(), item, addresses[item.scope].get(item.key))
+            async with asyncio.timeout(25), locks[int(item.key[:2], 16) % len(locks)], limit:
+                state = reader()
+                try:
+                    data = await material(path, state, item, addresses[item.scope].get(item.key))
+                except (HTTPException, TelegramError, TimeoutError, asyncio.CancelledError):
+                    if item.scope == "feed":
+                        state.vision_proofs.pop(item.key, None)
+                    raise
                 return JSONResponse(data, headers={"Cache-Control": "no-store"})
         except (TelegramError, TimeoutError):
             raise HTTPException(409, "Unavailable") from None

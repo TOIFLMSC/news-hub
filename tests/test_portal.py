@@ -305,9 +305,14 @@ class AccessTests(unittest.TestCase):
         before = w.until
         self.request("/access/check", body={}, **a)
         self.assertEqual(w.until, before)
-        self.request("/access/sleep", body={}, **a)
-        w.until -= 300
-        self.request("/access/resume", 401, {}, **a)
+        # A Windows tick may span both requests. Subtracting 300 from a float
+        # deadline can round just above that tick, masking the exact boundary.
+        with patch("news_hub.portal.time", wraps=time) as clock:
+            clock.monotonic.return_value = now = time.monotonic()
+            self.request("/access/sleep", body={}, **a)
+            self.assertEqual(w.until, now + 300)
+            clock.monotonic.return_value = w.until
+            self.request("/access/resume", 401, {}, **a)
 
     def test_range_topic(self):
         tg = SimpleNamespace(path=self.path, call=AsyncMock(), state="ready")

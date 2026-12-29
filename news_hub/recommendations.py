@@ -16,7 +16,7 @@ from .interactions import message_stamp
 from .reader import combined, eligible, original
 from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
-from .vision_source import valid_keys
+from .vision_source import valid_keys, valid_rows
 
 Mode = Literal["all", "selected", "missed", "review", "saved"]
 Category = Literal["all", "pending", pilot.Topic]
@@ -44,6 +44,15 @@ class Change(BaseModel):
 
 class Version(BaseModel):
     version: int
+
+
+class Begin(Version):
+    # Omitted for legacy local installations. An explicit empty map admits no jobs.
+    prepared: dict[str, str] = Field(default_factory=dict, max_length=4096)
+
+
+def binding(stamps):
+    return pilot.token(json.dumps(stamps, sort_keys=True))
 
 
 class Snapshot(Version):
@@ -452,7 +461,7 @@ def register(app, path, tg):
         return snap
 
     @app.post("/worker/v2/begin")
-    async def begin(item: Version):
+    async def begin(item: Begin):
         with store.transaction(path) as db:
             verify(db, item)
             now = int(time.time())
@@ -460,7 +469,6 @@ def register(app, path, tg):
                 raise HTTPException(409, "Расчёт уже идёт")
             release(db)
             run = secrets.token_hex(16)
-            db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))
             valid = checked()
             db.execute(
                 """INSERT INTO workset SELECT source,mid FROM jobs
@@ -475,8 +483,25 @@ def register(app, path, tg):
                 db.execute("UPDATE pilot SET requested=1")
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
                           EXCEPT SELECT source,mid FROM workset""")
-            db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
+            prepared = item.prepared if "prepared" in item.model_fields_set else None
+            ready = None
+            if prepared is not None:
+                # Keep upstream waits separate from channels still syncing. Only a
+                # completed first stage may reserve work for this desktop pass.
+                rows = valid_rows(path, db, tg, prepared)
+                ready = list(rows)
+                db.execute("DELETE FROM workset")
+                db.executemany("INSERT INTO workset VALUES(?,?)", rows.values())
+                run += "." + binding({key: prepared[key] for key in ready})
+                db.execute("UPDATE jobs SET lease=NULL,expires=NULL WHERE lease IS NOT NULL")
+                db.execute("""UPDATE jobs SET pending=1
+                              WHERE (SELECT requested FROM pilot)=1
+                              OR (source,mid) IN (SELECT source,mid FROM workset)""")
+            else:
+                db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
+            db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))
             return {
+                "prepared": ready,
                 "keys": pilot.manifest(db),
                 "run": run,
                 "topics": True,
@@ -508,11 +533,18 @@ def register(app, path, tg):
     async def publish(item: Report):
         with store.transaction(path) as db:
             verify(db, item)
-            if db.execute(
-                "SELECT * FROM workset EXCEPT SELECT source,mid FROM staging LIMIT 1"
-            ).fetchone():
+            if (
+                db.execute(
+                    "SELECT * FROM workset EXCEPT SELECT source,mid FROM staging LIMIT 1"
+                ).fetchone()
+                or db.execute(
+                    "SELECT source,mid FROM staging EXCEPT SELECT * FROM workset LIMIT 1"
+                ).fetchone()
+            ):
                 raise HTTPException(409, "Пакет неполный")
-            if item.contexts and len(valid_keys(path, db, tg, item.contexts)) != len(item.contexts):
+            if ("." in item.run and item.run.split(".", 1)[1] != binding(item.contexts)) or (
+                item.contexts and len(valid_keys(path, db, tg, item.contexts)) != len(item.contexts)
+            ):
                 release(db)
                 return {"contextsExpired": True}
             if not pilot.publish(db, **item.model_dump(exclude={"run", "contexts"})):
