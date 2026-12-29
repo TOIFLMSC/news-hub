@@ -350,6 +350,23 @@ class AccessTests(unittest.TestCase):
         r.views[view] = (10, 0)
         self.request(url, 206, Range="bytes=0-2", **a)
 
+    def test_budget_settings_require_current_window(self):
+        self.start()
+        url = "/api/settings/budget"
+        change = {"cents": 0, "revision": 0}
+        self.request(url, 401)
+        self.request(url, 401, change)
+        a, _ = self.unlock(self.codes[1])
+        self.request(url, 401, change, Cookie=a["Cookie"])
+        self.request(url, 403, change, Origin="https://other.example.org", **a)
+        self.assertEqual(json.loads(self.request(url, **a)[1])["cents"], 4000)
+        for value in (True, -1, 1000000, 7.5, "900"):
+            self.request(url, 422, dict(change, cents=value), **a)
+        self.assertEqual(json.loads(self.request(url, 200, change, **a)[1])["remaining"], 0)
+        self.request(url, 409, dict(change, cents=50), **a)
+        self.assertEqual(json.loads(self.request(url, **a)[1])["revision"], 1)
+        self.assertEqual(json.loads(self.request(url, **a)[1])["cents"], 0)
+
     def test_public_surface(self):
         self.start()
         for url in ("/", "/access.js", "/reader.js", "/app.webmanifest", "/icon-180.png"):

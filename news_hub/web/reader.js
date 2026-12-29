@@ -2493,9 +2493,114 @@ async function applyWallpaper(){
     sc.style.backgroundImage='url("'+wallURL+'")';
   }catch{if(id===wallRun)toast("Не удалось открыть фон")}
 }
+async function showBudget(){
+  const id=dialog("Лимит OpenAI",()=>{
+    ui("appearance").click();
+    ui("openBudget").focus();
+  });
+  const current=()=>id===dialogRun&&picker.open;
+  const url="/api/settings/budget";
+  const box=create("div",null,"budgetBody");
+  pickerBody.append(box);
+  const money=n=>n>0&&n<.0001?"< 0,0001 $":n.toLocaleString("ru-RU",{
+    style:"currency",currency:"USD",currencyDisplay:"narrowSymbol",minimumFractionDigits:2,maximumFractionDigits:4
+  });
+  function issue(text){
+    ui("problem").textContent=text;
+    box.append(button("Обновить данные",showBudget,"budgetReload"));
+  }
+  function render(data,saved=false){
+    if(!current())return;
+    const [year,month]=data.month.split("-").map(Number);
+    const period=new Date(year,month-1,1).toLocaleString("ru-RU",{month:"long",year:"numeric"});
+    const reset=new Date(year,month,1).toLocaleString("ru-RU",{day:"numeric",month:"long"});
+    const limit=data.cents/100,used=data.spent+data.reserved;
+    const head=create("div",null,"budgetLine");
+    const refresh=button("Обновить",showBudget,"budgetReload");
+    head.append(create("b","Лента · "+period),refresh);
+    const balance=create("div",money(data.remaining),"budgetBalance");
+    const meter=create("progress");
+    meter.max=limit||1;meter.value=Math.min(used,limit);
+    meter.setAttribute("aria-label","Использовано с учётом резерва");
+    const line=(label,value)=>{
+      const row=create("div",null,"budgetLine");
+      row.append(create("span",label),create("b",money(value)));return row;
+    };
+    box.replaceChildren(head,create("small","Осталось из "+money(limit)),balance,meter,
+      line("Потрачено",data.spent),line("В резерве",data.reserved));
+    if(data.reserved)box.append(create("small","Резерв покрывает запросы без окончательной суммы."));
+    box.append(create("small","Счётчик обнулится "+reset+" в 00:00 UTC. Лимит сохранится."));
+    const form=create("form");
+    const label=create("label","Лимит в месяц, USD");label.htmlFor="budgetAmount";
+    const input=create("input");input.id=label.htmlFor;input.inputMode="decimal";
+    input.autocomplete="off";input.value=String(limit).replace(".",",");
+    input.setAttribute("aria-describedby","budgetHint");
+    const hint=create("small");hint.id="budgetHint";
+    const note=create("div",saved?"Лимит сохранён на всех устройствах.":"");
+    if(saved)box.scrollTop=0;
+    note.setAttribute("role","status");
+    const save=create("button","Сохранить","primary");save.type="submit";
+    let cents=null,writing=false,confirmed=false;
+    function validate(){
+      const raw=input.value.trim().replace(",",".");
+      cents=/^\d{1,4}(?:\.\d{1,2})?$/.test(raw)?Math.round(Number(raw)*100):null;
+      input.setAttribute("aria-invalid",String(cents===null));
+      save.disabled=cents===null||cents===data.cents;
+      refresh.disabled=cents!==data.cents;
+      hint.textContent=cents===null?"Введи сумму от 0 до 9 999,99 с точностью до цента.":
+        cents===0?"Новые платные запросы будут приостановлены. Начатые могут завершиться.":
+        cents/100<=used?"Сумма уже израсходована или зарезервирована. Новые запросы будут ждать.":
+        "Лимит действует только для этой ленты. Укажи 0, чтобы приостановить платные запросы.";
+      save.textContent=cents!==null&&cents>data.cents?"Повысить до "+money(cents/100):"Сохранить";
+    }
+    input.oninput=()=>{note.textContent="";validate()};
+    validate();
+    form.append(label,input,hint,save,note);
+    box.append(form);
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      if(writing||save.disabled||!current())return;
+      if(cents>data.cents&&!confirmed){
+        input.disabled=save.disabled=true;
+        const cancel=button("Отмена",()=>{
+          input.disabled=save.disabled=false;note.replaceChildren();input.focus();
+        },"budgetReload");
+        const confirm=button("Подтвердить повышение",()=>{
+          if(!current()||writing)return;
+          confirmed=true;note.replaceChildren();save.disabled=false;form.requestSubmit();
+        },"primary");
+        note.replaceChildren(create("div","Повысить лимит с "+money(limit)+" до "+money(cents/100)+" в месяц?"),cancel,confirm);
+        cancel.focus();return;
+      }
+      writing=true;refresh.disabled=save.disabled=input.disabled=true;save.textContent="Сохраняем…";
+      try{
+        const result=await api(url,{cents,revision:data.revision});
+        if(!current()){toast("Лимит OpenAI сохранён");return}
+        render(result,true);
+        if(current())ui("close").focus();
+      }catch(e){
+        if(e.status===401)return error(e);
+        if(!current()){toast("Проверь лимит OpenAI в настройках");return}
+        save.textContent="Сохранить";
+        issue(e.status===409?"Лимит мог измениться на другом устройстве. Обнови данные.":
+          "Не удалось подтвердить сохранение. Обнови данные перед повтором.");
+      }
+    };
+  }
+  box.append(create("p","Загружаем расходы…"));
+  try{render(await api(url))}
+  catch(e){
+    if(!current())return;
+    if(e.status===401)return error(e);
+    box.replaceChildren();issue("Не удалось загрузить расходы.");
+  }
+}
 ui("appearance").onclick=()=>{
-  const run=dialog("Оформление"),wrap=create("div",null,"appearanceBody");
+  const run=dialog("Настройки"),wrap=create("div",null,"appearanceBody");
   pickerBody.append(wrap);
+  const budgetLink=button("Лимит OpenAI",showBudget,"prefLink");
+  budgetLink.id="openBudget";budgetLink.append(create("span","›"));
+  wrap.append(budgetLink);
   if(portal.enabled||canEnroll)portal.settings(wrap);
   const choices=create("div",null,"themes");
   wrap.append(create("b","Тема приложения"),choices);

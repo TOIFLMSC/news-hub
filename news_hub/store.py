@@ -11,6 +11,10 @@ from pathlib import Path
 from . import pilot, promotions, vision_meter
 
 SCHEMA = vision_meter.SCHEMA + """
+CREATE TABLE IF NOT EXISTS feed_budget(
+ id INTEGER PRIMARY KEY CHECK(id=1), cents INTEGER NOT NULL CHECK(cents BETWEEN 0 AND 999999),
+ revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO feed_budget VALUES(1,4000,0);
 CREATE TABLE IF NOT EXISTS cloud_control(
  id INTEGER PRIMARY KEY CHECK(id=1), batch TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
  imported INTEGER NOT NULL, changes INTEGER NOT NULL DEFAULT 0);
