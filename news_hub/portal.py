@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from typing import Literal
 
 import pyotp
 import segno
@@ -53,17 +54,36 @@ SECURITY = {
 }
 
 
-class Credentials(BaseModel):
+class Setup(BaseModel):
     login: str = Field(default="", max_length=96)
     password: str = Field(default="", max_length=512)
     code: str = Field(default="", max_length=32)
     pin: str = Field(max_length=6)
-
-
-class Setup(Credentials):
     old_password: str = Field(default="", max_length=512)
     old_code: str = Field(default="", max_length=32)
     old_pin: str = Field(default="", max_length=6)
+
+
+class Step(BaseModel, extra="forbid"):
+    client: str = Field(pattern="^[0-9a-f]{64}$", max_length=64)
+
+
+class AccountStep(Step):
+    step: Literal["full"]
+    login: str = Field(min_length=1, max_length=96)
+    password: str = Field(min_length=1, max_length=512)
+
+
+class CodeStep(Step):
+    step: Literal["code"]
+    code: str = Field(pattern="^([0-9]{6}|[0-9a-f]{24})$", max_length=24)
+    challenge: str = Field(default="", pattern="^[a-zA-Z0-9_-]{43}$", max_length=43)
+
+
+class PinStep(Step):
+    step: Literal["pin"]
+    pin: str = Field(pattern="^[0-9]{6}$", max_length=6)
+    challenge: str = Field(default="", pattern="^[a-zA-Z0-9_-]{43}$", max_length=43)
 
 
 @dataclass
@@ -291,7 +311,7 @@ class Portal:
             return {"mode": required(owner.device(request.cookies.get(COOKIE)), time.time())}
 
         @api.post("/access/unlock")
-        async def unlock(request: Request, data: Credentials):
+        async def unlock(request: Request, data: AccountStep | CodeStep | PinStep):
             if self.auth_lock.locked():
                 raise HTTPException(429)
             ua = request.headers.get("user-agent", "")
@@ -304,7 +324,7 @@ class Portal:
                 "Браузер",
             )
             async with self.auth_lock:
-                token = await asyncio.to_thread(
+                result = await asyncio.to_thread(
                     owner.login,
                     request.cookies.get(COOKIE, ""),
                     data,
@@ -312,9 +332,17 @@ class Portal:
                     name,
                 )
                 await self.reconcile(owner.devices(""))
-                if not token:
+                if result is False:
+                    raise HTTPException(409)
+                if not result:
                     raise HTTPException(401)
-                device = owner.device(token)["id"]
+                if isinstance(result, dict):
+                    return result
+                token = result
+                row = owner.device(token)
+                if not row:
+                    raise HTTPException(401)
+                device = row["id"]
                 while len(self.windows) >= 32:
                     await self.drop(next(iter(self.windows)))
                 value = secrets.token_urlsafe(32)

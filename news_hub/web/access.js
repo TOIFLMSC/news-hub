@@ -116,43 +116,72 @@ const portal=(()=>{
     let mode;
     try{({mode}=await call("state"))}
     catch{wrap.append(button("Повторить подключение",()=>location.reload(),"enter"));return}
-    const form=create("form",null,"credentials");
-    if(mode==="full"){
-      field(form,"login","Логин","text","username",1,96);
-      field(form,"password","Пароль","password","current-password");
-    }
-    if(mode!=="pin"){
-      const otp=field(form,"code","Код Google Authenticator","text","one-time-code",6,6);
-      const toggle=button("Использовать резервный код",()=>{
-        const backup=otp.maxLength===6;
-        otp.minLength=0;
-        otp.maxLength=backup?24:6;
-        otp.minLength=otp.maxLength;
-        otp.pattern=backup?"[0-9a-f]{24}":"[0-9]{6}";
-        otp.inputMode=backup?"text":"numeric";otp.value="";
-        otp.parentElement.firstChild.textContent=backup?"Резервный код":"Код Google Authenticator";
-        toggle.textContent=backup?"Использовать Google Authenticator":"Использовать резервный код";
-        otp.focus();
-      },"alternate");
-      form.append(toggle);
-    }
-    pin(form);
-    submit(form,mode==="pin"?"Разблокировать":"Войти",async data=>{
-      let response;
-      try{response=await call("unlock",data)}
-      catch(e){
-        if(e.status===401){
-          if((await call("state")).mode!==mode)return location.reload();
-          form.elements.pin.value="";
-          if(form.elements.code)form.elements.code.value="";
+    // Per-document binding, never persisted in browser storage.
+    const client=Array.from(crypto.getRandomValues(new Uint8Array(32)),n=>n.toString(16).padStart(2,"0")).join("");
+    const steps=["full","code","pin"].slice(["full","code","pin"].indexOf(mode));
+    const progress=create("p",null,"signinStep");
+    progress.setAttribute("aria-live","polite");
+    wrap.append(progress);
+    function show(step,challenge="",notice=""){
+      const pos=steps.indexOf(step);
+      if(pos<0)return location.reload();
+      progress.hidden=steps.length===1;
+      progress.textContent="Шаг "+(pos+1)+" из "+steps.length;
+      const form=create("form",null,"credentials");
+      if(step==="full"){
+        field(form,"login","Логин","text","username",1,96);
+        field(form,"password","Пароль","password","current-password");
+      }else if(step==="code"){
+        const otp=field(form,"code","Код Google Authenticator","text","one-time-code",6,6);
+        const toggle=button("Использовать резервный код",()=>{
+          if(form.querySelector(".enter").disabled)return;
+          const backup=otp.maxLength===6;
+          otp.minLength=0;
+          otp.maxLength=backup?24:6;
+          otp.minLength=otp.maxLength;
+          otp.pattern=backup?"[0-9a-f]{24}":"[0-9]{6}";
+          otp.inputMode=backup?"text":"numeric";otp.value="";
+          otp.parentElement.firstChild.textContent=backup?"Резервный код":"Код Google Authenticator";
+          toggle.textContent=backup?"Использовать Google Authenticator":"Использовать резервный код";
+          form.querySelector(".issue").textContent="";
+          otp.focus();
+        },"alternate");
+        form.append(toggle);
+      }else pin(form);
+      const label=step==="full"?"Войти":step==="code"?"Подтвердить":"Разблокировать";
+      submit(form,label,async data=>{
+        let response;
+        try{
+          response=await call("unlock",{...data,step,client,...(challenge?{challenge}:{})});
+        }catch(e){
+          if(e.status===409){
+            const current=await call("state");
+            if(current.mode!==mode)return location.reload();
+            form.reset();
+            return show(mode,"","Время входа истекло. Начни заново.");
+          }
+          if(e.status===401){
+            const input=form.elements[step==="full"?"password":step];
+            input.value="";input.focus();
+            form.querySelector(".issue").textContent=step==="full"?"Проверь логин и пароль.":
+              step==="pin"?"Неверный PIN. Попробуй ещё раз.":"Проверь код и попробуй ещё раз.";
+            return;
+          }
+          throw e;
         }
-        throw e;
-      }
-      token=response.window;view=response.view;
-      form.reset();gate.replaceChildren();root.classList.remove("locked");
-      watch();await ready();
-    });
-    wrap.append(form);form.querySelector("input").focus({preventScroll:true});
+        form.reset();
+        if(response.step)return show(response.step,response.challenge);
+        if(!response.window||!response.view)return location.reload();
+        token=response.window;view=response.view;
+        gate.replaceChildren();root.classList.remove("locked");
+        watch();await ready();
+      });
+      wrap.querySelector("form")?.remove();
+      wrap.append(form);
+      form.querySelector(".issue").textContent=notice;
+      form.querySelector("input").focus({preventScroll:true});
+    }
+    show(mode);
   }
   async function devices(){
     const id=dialog("Устройства");

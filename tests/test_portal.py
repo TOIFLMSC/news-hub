@@ -16,9 +16,10 @@ from unittest.mock import AsyncMock, patch
 import pyotp
 import uvicorn
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 
 from news_hub.api import create_app
-from news_hub.portal import Credentials, Setup
+from news_hub.portal import AccountStep, CodeStep, PinStep, Setup
 from news_hub.protection import DAY, TRUST, Owner, required
 from news_hub.reader import Reader, window_id
 from news_hub.store import migrate
@@ -62,16 +63,32 @@ class AccessTests(unittest.TestCase):
             if day % 30 == 0:
                 row["verified"] = now
 
+    def local_code(self, code):
+        client = secrets.token_hex(32)
+        account = AccountStep(
+            step="full", client=client, login=self.data["login"], password=self.data["password"]
+        )
+        step = self.owner.login("", account, "ip", "demo")
+        return CodeStep(step="code", code=code, client=client, challenge=step["challenge"])
+
+    def complete(self, step, client):
+        pin = PinStep(step="pin", client=client, pin=self.data["pin"], challenge=step["challenge"])
+        return self.owner.login("", pin, "ip", "demo")
+
     def test_concurrent_code_and_restart(self):
-        payload = Credentials(**self.data, code=pyotp.TOTP(self.secret).now())
+        payload = self.local_code(pyotp.TOTP(self.secret).now())
 
         def login(i):
-            return self.owner.login("", payload, str(i), "demo")
+            try:
+                return self.owner.login("", payload, str(i), "demo")
+            except HTTPException as exc:
+                self.assertEqual(exc.status_code, 409)
+                return None
 
         with ThreadPoolExecutor(2) as pool:
             tokens = list(pool.map(login, range(2)))
         self.assertEqual(sum(bool(t) for t in tokens), 1)
-        token = next(t for t in tokens if t)
+        token = self.complete(next(t for t in tokens if t), payload.client)
         other = Owner(self.path, self.env["NEWS_HUB_SEAL"], self.env["NEWS_HUB_PEPPER"])
         self.assertEqual(required(other.device(token), time.time()), "pin")
         self.assertNotIn(token.encode(), self.path.read_bytes())
@@ -79,13 +96,20 @@ class AccessTests(unittest.TestCase):
 
     def test_recovery_and_lockout(self):
         t = int(time.time())
-        payload = Credentials(**self.data, code=self.codes[0])
-        token = self.owner.login("", payload, "ip", "demo")
+        payload = self.local_code(self.codes[0])
+        token = self.complete(self.owner.login("", payload, "ip", "demo"), payload.client)
         self.assertTrue(token)
-        self.assertFalse(self.owner.login("", payload, "ip", "demo"))
+        self.assertFalse(self.owner.login("", self.local_code(self.codes[0]), "ip", "demo"))
         for n in range(1, 6):
             with patch("news_hub.protection.time.time", return_value=t + n * 400):
-                self.assertFalse(self.owner.login(token, Credentials(pin="000000"), "ip", "demo"))
+                self.assertFalse(
+                    self.owner.login(
+                        token,
+                        PinStep(step="pin", client=payload.client, pin="000000"),
+                        "ip",
+                        "demo",
+                    )
+                )
         self.assertIsNone(self.owner.device(token))
 
     def start(self):
@@ -124,8 +148,144 @@ class AccessTests(unittest.TestCase):
         self.assertIn("no-store", resp.getheader("cache-control"))
         return resp, value
 
+    def advance(self, expected, **payload):
+        res, body = self.request("/access/unlock", body=payload)
+        self.assertIsNone(res.getheader("set-cookie"))
+        data = json.loads(body)
+        self.assertEqual(set(data), {"step", "challenge"})
+        self.assertEqual(data["step"], expected)
+        return data["challenge"]
+
+    def password_step(self, client):
+        return self.advance(
+            "code",
+            step="full",
+            client=client,
+            login=self.data["login"],
+            password=self.data["password"],
+        )
+
+    def test_steps_expiry_retry_and_consumption(self):
+        self.start()
+        client = secrets.token_hex(32)
+        first = self.password_step(client)
+        step = {"step": "code", "client": client, "challenge": first, "code": self.codes[0]}
+        self.request("/access/unlock", 409, step | {"client": secrets.token_hex(32)})
+        self.request(
+            "/access/unlock",
+            409,
+            {"step": "pin", "client": client, "challenge": first, "pin": self.data["pin"]},
+        )
+        self.request("/api/auth", 401, **{"X-Window": first})
+        self.request("/access/unlock", 400, dict(self.data, code=self.codes[0]))
+        second = self.advance("pin", **step)
+        self.assertNotEqual(first, second)
+        self.request("/access/unlock", 409, step)
+        pin = {"step": "pin", "client": client, "challenge": second, "pin": self.data["pin"]}
+        self.request("/access/unlock", 401, pin | {"pin": "000000"})
+        with patch("news_hub.protection.time.time", return_value=time.time() + 95):
+            res, data = self.request("/access/unlock", body=pin)
+        self.assertIn("window", json.loads(data))
+        self.assertIsNotNone(res.getheader("set-cookie"))
+        self.request("/access/unlock", 409, pin)
+
+    def test_code_checkpoint_survives_totp_expiry(self):
+        self.start()
+        client = secrets.token_hex(32)
+        challenge = self.password_step(client)
+        now = int(time.time())
+        otp = pyotp.TOTP(self.secret).at(now)
+        challenge = self.advance("pin", client=client, step="code", challenge=challenge, code=otp)
+        with patch("news_hub.protection.time.time", return_value=now + 96):
+            self.request(
+                "/access/unlock",
+                body={
+                    "step": "pin",
+                    "client": client,
+                    "challenge": challenge,
+                    "pin": self.data["pin"],
+                },
+            )
+
+    def test_reconfirm_device_and_revoke_between_steps(self):
+        self.start()
+        session, _ = self.unlock(self.codes[0])
+        cookie = session["Cookie"]
+        client = secrets.token_hex(32)
+        with self.owner.tx() as db:
+            db.execute("UPDATE web_devices SET used=used-?", (7 * DAY,))
+        step = {"step": "code", "client": client, "code": self.codes[1]}
+        res, data = self.request("/access/unlock", body=step, Cookie=cookie)
+        self.assertIsNone(res.getheader("set-cookie"))
+        pin = {
+            "step": "pin",
+            "client": client,
+            "challenge": json.loads(data)["challenge"],
+            "pin": self.data["pin"],
+        }
+        self.request("/access/unlock", 409, pin)
+        self.request("/access/unlock", 409, pin | {"challenge": "a" * 43}, Cookie=cookie)
+        self.request("/access/unlock", body=pin, Cookie=cookie)
+        with self.owner.tx() as db:
+            db.execute("UPDATE web_devices SET verified=verified-?", (TRUST,))
+        old = self.request("/access/unlock", body=step | {"code": self.codes[2]}, Cookie=cookie)
+        pin["challenge"] = json.loads(old[1])["challenge"]
+        self.owner.devices("", "others")
+        self.request("/access/unlock", 409, pin, Cookie=cookie)
+
+    def test_otp_race_across_independent_attempts(self):
+        otp = pyotp.TOTP(self.secret).now()
+        payloads = [self.local_code(otp), self.local_code(otp)]
+
+        def verify(data):
+            return self.owner.login("", data, "ip", "demo")
+
+        with ThreadPoolExecutor(2) as pool:
+            answers = list(pool.map(verify, payloads))
+        self.assertEqual([v["step"] for v in answers if v], ["pin"])
+
+    def test_fifth_pin_failure_invalidates_step_immediately(self):
+        self.start()
+        auth, _ = self.unlock(self.codes[0])
+        now = time.time()
+        for i in range(5):
+            with patch("news_hub.protection.time.time", return_value=now + i * 10):
+                self.request(
+                    "/access/unlock",
+                    409 if i == 4 else 401,
+                    {"step": "pin", "client": secrets.token_hex(32), "pin": "000000"},
+                    Cookie=auth["Cookie"],
+                )
+        self.assertEqual(self.owner.devices(""), [])
+
+    def test_expired_attempt_never_consumes_recovery(self):
+        self.start()
+        client = secrets.token_hex(32)
+        first = self.password_step(client)
+        self.owner.attempts[next(iter(self.owner.attempts))].expires = time.monotonic() - 1
+        self.request(
+            "/access/unlock",
+            409,
+            {"step": "code", "client": client, "challenge": first, "code": self.codes[3]},
+        )
+        self.unlock(self.codes[3])
+
+    def test_new_pin_deadline_on_late_code(self):
+        now = time.monotonic()
+        step = self.local_code(self.codes[1])
+        with patch("news_hub.protection.time.monotonic", return_value=now + 299):
+            accepted = self.owner.login("", step, "ip", "demo")
+        with patch("news_hub.protection.time.monotonic", return_value=now + 305):
+            self.assertTrue(self.complete(accepted, step.client))
+
     def unlock(self, code):
-        res, data = self.request("/access/unlock", body=dict(self.data, code=code))
+        client = secrets.token_hex(32)
+        first = self.password_step(client)
+        second = self.advance("pin", step="code", client=client, challenge=first, code=code)
+        res, data = self.request(
+            "/access/unlock",
+            body={"step": "pin", "client": client, "challenge": second, "pin": self.data["pin"]},
+        )
         cookie = res.getheader("set-cookie")
         for part in ("__Host-hub=", "Secure", "HttpOnly", "SameSite=strict", "Path=/"):
             self.assertIn(part, cookie)
@@ -224,7 +384,11 @@ class AccessTests(unittest.TestCase):
         self.request("/api/auth", **b)
         self.request("/access/lock", body={}, **b)
         self.request("/api/auth", 401, **b)
-        self.request("/access/unlock", body={"pin": self.data["pin"]}, Cookie=b["Cookie"])
+        self.request(
+            "/access/unlock",
+            body={"step": "pin", "client": secrets.token_hex(32), "pin": self.data["pin"]},
+            Cookie=b["Cookie"],
+        )
 
 
 class WindowTests(unittest.IsolatedAsyncioTestCase):
