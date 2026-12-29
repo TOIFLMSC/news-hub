@@ -1070,11 +1070,18 @@ function actions(el,m){
     m.label=label;draw();
     if(!card.isConnected)return;
     if(news&&groupTopics()&&label)confirmRead(m);
-    if(!news&&chat?.id===m.source&&label){chat.active=true;channelControl(false);refresh().catch(error)}
+    let joined=false;
+    if(!news&&chat?.id===m.source&&label){
+      joined=!chat.active;
+      chat.active=true;channelControl(false);refresh().catch(error);
+    }
     if(label==="ad"&&news&&groupTopics()){
       const restore=hidePromotion(card);
       toast("Реклама скрыта",async()=>{await vote(prev,false);restore()});
-    }else if(undo)toast(prev||!label?"Оценка изменена":"Оценка сохранена · канал в разборе",()=>vote(prev,false));
+    }else if(undo){
+      const message=joined?"Оценка сохранена · канал в разборе":prev||!label?"Оценка изменена":"Оценка учтена";
+      toast(message,()=>vote(prev,false));
+    }
   }
   function draw(){
     const up=button("Интересно",()=>vote(m.label==="like"?null:"like"),m.label==="like"?"chosen":"");
@@ -1109,16 +1116,31 @@ function preload(){
   lastPreload=performance.now();
   const area=sc.getBoundingClientRect(),h=area.height;
   let videos=0,best=null,rank=Infinity;
-  const elements=[...posts.querySelectorAll("[data-url]")].map(el=>({el,r:el.getBoundingClientRect()}));
+  // Measure once per post, but start requests in order of tile visibility.
+  const bounds=new Map();
+  const elements=[...posts.querySelectorAll("[data-url]")].map(el=>{
+    const card=el.matches(".tile:not(.gif) > img")&&el.closest("article");
+    if(card&&!bounds.has(card))bounds.set(card,card.getBoundingClientRect());
+    return {el,r:el.getBoundingClientRect(),post:bounds.get(card)};
+  });
   const distance=r=>Math.max(0,r.top-area.bottom,area.top-r.bottom);
-  for(const {el,r} of elements.sort((a,b)=>distance(a.r)-distance(b.r))){
+  const outside=r=>area.top-r.bottom>h*(scrollIntent<0?2:1)||r.top-area.bottom>h*(scrollIntent<0?1:2);
+  for(const {el,r,post} of elements.sort((a,b)=>distance(a.r)-distance(b.r))){
     if(el.closest("details:not([open])")){unload(el);continue}
+    if(post){
+      // A short reversal should not redownload an album or a long illustrated post.
+      if(!post.height||distance(post)>3*h){unload(el);continue}
+      if(outside(post))continue;
+      el.fetchPriority=distance(r)===0?"high":distance(post)===0?"auto":"low";
+      if(!el.hasAttribute("src"))el.src=el.dataset.url;
+      continue;
+    }
     const photo=el.tagName==="IMG";
     const ahead=r.top-area.bottom,behind=area.top-r.bottom;
     const fraction=(Math.min(r.bottom,area.bottom)-Math.max(r.top,area.top))/Math.max(1,Math.min(r.height,h));
     if(el.tagName==="VIDEO"&&fraction<=0)stopVideo(el);
     if(photo&&el.closest(".gif")&&fraction<=0){unload(el);continue}
-    if(behind>h*(scrollIntent<0?2:1)||ahead>h*(scrollIntent<0?1:2)){if(photo||el.paused)unload(el);continue}
+    if(outside(r)){if(photo||el.paused)unload(el);continue}
     if(!photo&&behind>0&&el.paused)continue;
     if(!photo&&videos++>0&&ahead>0){if(el.paused)unload(el);continue}
     if(!photo)el.preload="auto";
@@ -1202,7 +1224,7 @@ let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0,feedPrefetch;
 function nearEdge(){
   scrollFrame=0;
   if(!canRead())return;
-  if(chat&&performance.now()-lastPreload>180)preload();
+  if(performance.now()-lastPreload>180)preload();
   if(loading)return;
   const h=sc.clientHeight,top=sc.scrollTop,bottom=sc.scrollHeight-h-top;
   if(news){
@@ -2250,6 +2272,7 @@ rail.addEventListener("keydown",e=>{
   const keys=mobileFolders.matches?["ArrowLeft","ArrowRight"]:["ArrowUp","ArrowDown"];
   if(!row||!keys.includes(e.key)||e.ctrlKey||e.metaKey||e.shiftKey)return;
   e.preventDefault();
+  endDrag(true);
   const prev=e.key===keys[0];
   if(!e.altKey){
     (prev?row.previousElementSibling||rail.lastElementChild:row.nextElementSibling||rail.firstElementChild).focus();
@@ -2259,80 +2282,116 @@ rail.addEventListener("keydown",e=>{
   else row.nextElementSibling?.after(row);
   row.focus();row.scrollIntoView({inline:"nearest",block:"nearest"});saveFolders();
 });
+let ignoreDrop=false;
+window.addEventListener("pointerdown",e=>{
+  if(drag)endDrag(true);
+  else if(e.isPrimary)ignoreDrop=false;
+},true);
 rail.addEventListener("pointerdown",e=>{
   const row=e.target.closest("button");
-  if(!row||e.button||!e.isPrimary||drag)return;
+  if(!row||e.button||!e.isPrimary)return;
   const horizontal=mobileFolders.matches,touch=e.pointerType==="touch";
-  if(!horizontal&&touch&&!e.target.closest(".folderIcon"))return;
   const pos=horizontal?e.clientX:e.clientY;
-  const d=drag={row,pointer:e.pointerId,horizontal,touch,start:pos,pos};
+  const d=drag={row,pointer:e.pointerId,horizontal,touch,x:e.clientX,y:e.clientY,start:pos,pos};
   row.setPointerCapture(d.pointer);
-  d.timer=setTimeout(beginDrag,260);
+  if(touch)d.timer=setTimeout(beginDrag,450);
 });
-// Leave swipes to the browser until a long press has actually lifted the tab.
+document.addEventListener("touchstart",e=>{
+  if(e.touches.length>1)endDrag(true);
+},{capture:true,passive:true});
+function movedBeforeHold(point){
+  return Math.hypot(point.clientX-drag.x,point.clientY-drag.y)>8;
+}
+// Touch events can arrive before the corresponding pointer move.
 rail.addEventListener("touchmove",e=>{
-  if(drag?.horizontal&&drag.ghost&&e.cancelable)e.preventDefault();
+  if(!drag?.touch)return;
+  if(e.touches.length!==1||!e.cancelable)return endDrag(true);
+  if(drag.ghost)e.preventDefault();
+  else if(movedBeforeHold(e.touches[0]))endDrag(true);
 },{passive:false});
 function beginDrag(){
   const d=drag;
   if(!d||d.ghost)return;
+  if(!d.row.isConnected||d.horizontal!==mobileFolders.matches||!d.row.hasPointerCapture(d.pointer))return endDrag(true);
+  // Keep capture on the rail while its children move in the DOM.
+  rail.setPointerCapture(d.pointer);
+  d.next=d.row.nextElementSibling;
+  if(d.touch)d.start=d.pos;
   d.ghost=d.row.cloneNode(true);d.ghost.className="folderGhost";
   d.ghost.disabled=true;d.ghost.setAttribute("aria-hidden","true");
   d.ghost.removeAttribute("data-folder");
   const rect=d.row.getBoundingClientRect();
   Object.assign(d.ghost.style,{left:rect.left+"px",width:rect.width+"px",height:rect.height+"px"});
   document.body.append(d.ghost);
+  d.ghost.style.top=rect.top+"px";
+  d.row.classList.add("moving");
+  d.offset=d.start-rect[d.horizontal?"left":"top"];
+  // A touch can start anywhere on the row, including its bottom label.
+  d.center=d.touch?rect[d.horizontal?"width":"height"]/2-d.offset:0;
+}
+function moveFolder(){
+  const d=drag;
   const edge=d.horizontal?"left":"top",size=d.horizontal?"width":"height";
   const scroll=d.horizontal?"scrollLeft":"scrollTop";
-  d.ghost.style.top=rect.top+"px";
-  d.row.classList.add("moving");d.offset=d.start-rect[edge];
-  function move(){
-    if(d!==drag)return;
-    d.ghost.style[edge]=d.pos-d.offset+"px";
-    const area=rail.getBoundingClientRect();
-    if(Math.abs(d.pos-d.start)>6){
-      if(d.pos<area[edge]+35)rail[scroll]-=9;
-      else if(d.pos>area[edge]+area[size]-35)rail[scroll]+=9;
-    }
-    const rows=[...rail.children].filter(row=>row!==d.row);
-    const before=rows.find(row=>{
-      const r=(d.horizontal?row:row.firstElementChild).getBoundingClientRect();
-      return d.pos<r[edge]+r[size]/2;
-    });
-    if(d.row.nextElementSibling!==(before||null)){
-      rail.insertBefore(d.row,before||null);
-      rail.setPointerCapture(d.pointer);
-    }
-    d.frame=requestAnimationFrame(move);
+  d.ghost.style[edge]=d.pos-d.offset+"px";
+  const area=rail.getBoundingClientRect();
+  if(Math.abs(d.pos-d.start)>6){
+    if(d.pos<area[edge]+35)rail[scroll]-=9;
+    else if(d.pos>area[edge]+area[size]-35)rail[scroll]+=9;
   }
-  move();
+  placeFolder(d);
+  d.frame=requestAnimationFrame(moveFolder);
+}
+function placeFolder(d){
+  const edge=d.horizontal?"left":"top",size=d.horizontal?"width":"height";
+  const before=[...rail.children].find(row=>{
+    if(row===d.row)return false;
+    const r=(d.horizontal||d.touch?row:row.firstElementChild).getBoundingClientRect();
+    return d.pos+d.center<r[edge]+r[size]/2;
+  });
+  if(d.row.nextElementSibling!==(before||null))rail.insertBefore(d.row,before||null);
+  d.placedAt=d.pos;
 }
 rail.addEventListener("pointermove",e=>{
   if(!drag||drag.pointer!==e.pointerId)return;
   drag.pos=drag.horizontal?e.clientX:e.clientY;
-  if(!drag.ghost&&Math.abs(drag.pos-drag.start)>6){
-    if(drag.horizontal&&drag.touch)endDrag(true);
-    else beginDrag();
+  if(!drag.ghost&&drag.touch){
+    if(movedBeforeHold(e))endDrag(true);
+    return;
   }
+  if(drag.frame||Math.abs(drag.pos-drag.start)<=6)return;
+  if(!drag.ghost)beginDrag();
+  if(drag?.ghost)moveFolder();
 });
-let ignoreDrop=false;
 function endDrag(cancel){
   const d=drag;if(!d)return;
   drag=null;clearTimeout(d.timer);
+  ignoreDrop=cancel||!!d.ghost;
   if(!d.ghost)return;
   cancelAnimationFrame(d.frame);d.ghost.remove();d.row.classList.remove("moving");
-  if(cancel)renderFolders();else saveFolders();
-  ignoreDrop=true;setTimeout(()=>ignoreDrop=false,300);
+  if(!cancel&&d.frame&&d.pos!==d.placedAt)placeFolder(d);
+  if(d.row.nextElementSibling===d.next)return;
+  if(cancel)rail.insertBefore(d.row,d.next);
+  else saveFolders();
 }
-window.addEventListener("pointerup",e=>{if(drag?.pointer===e.pointerId)endDrag(false)},true);
+window.addEventListener("pointerup",e=>{
+  if(drag?.pointer!==e.pointerId)return;
+  const pos=drag.horizontal?e.clientX:e.clientY;
+  if(Number.isFinite(pos))drag.pos=pos;
+  endDrag(drag.horizontal!==mobileFolders.matches);
+},true);
 window.addEventListener("pointercancel",e=>{if(drag?.pointer===e.pointerId)endDrag(true)},true);
+rail.addEventListener("lostpointercapture",e=>{
+  if(drag?.pointer===e.pointerId&&e.target===(drag.ghost?rail:drag.row))endDrag(true);
+});
 window.addEventListener("blur",()=>endDrag(true));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)endDrag(true)});
 mobileFolders.addEventListener("change",()=>{
   endDrag(true);
   rail.querySelector(".selected")?.scrollIntoView({inline:"nearest",block:"nearest"});
 });
 document.addEventListener("keydown",e=>{if(e.key==="Escape")endDrag(true)});
-rail.addEventListener("click",e=>{if(ignoreDrop&&e.detail){e.stopPropagation();ignoreDrop=false}},true);
+rail.addEventListener("click",e=>{if(ignoreDrop&&e.detail){e.preventDefault();e.stopPropagation()}},true);
 rail.oncontextmenu=e=>{if(drag)e.preventDefault()};
 const themes={mist:"Дымка",day:"День",night:"Ночь",glass:"Liquid Glass"};
 const papers={plain:"Без узора",coast:"Прибой",lilac:"Сирень",dawn:"Рассвет",sky:"Сумерки"};
