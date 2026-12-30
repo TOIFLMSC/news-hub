@@ -28,7 +28,7 @@ from .telegram import TelegramError
 from .vision_meter import DOLLAR, PHOTO, TEXT, Meter, Paused
 from .vision_meter import FEED_VERSION as VERSION
 
-TTL = 48 * 3600
+TTL = store.PHOTO_TTL
 log = logging.getLogger(__name__)
 
 
@@ -64,6 +64,7 @@ def prepared(db, path, tg):
             """
         SELECT t.id,t.stamp FROM cloud_topics t JOIN jobs j USING(source,mid)
          JOIN cloud_cache c USING(id,stamp) WHERE c.created>?
+         AND (j.source,j.mid) NOT IN (SELECT source,mid FROM origin_work)
          AND (j.pending OR (SELECT requested FROM pilot)=1)
          ORDER BY j.pending DESC,c.created DESC LIMIT 4096""",
             (time.time() - TTL,),
@@ -75,6 +76,7 @@ def prepared(db, path, tg):
 class Cloud:
     def __init__(self, path, tg, config):
         self.path, self.tg = Path(path), tg
+        tg.reader_state.cloud = self
         self.batch = config["batch"]
         self.provider = config["key"]
         self.cipher = Fernet(config["storage"].encode("ascii"))
@@ -141,9 +143,7 @@ class Cloud:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
             if not db.execute(
-                """SELECT 1 FROM jobs JOIN posts USING(source,mid)
-                JOIN sources s ON s.id=source WHERE source=? AND mid=? AND revision=?
-                AND s.active AND NOT s.excluded AND NOT seen AND mid>s.read_until""",
+                "SELECT 1 FROM cloud_work WHERE source=? AND mid=? AND revision=?",
                 (*address, row["revision"]),
             ).fetchone():
                 return
@@ -160,10 +160,22 @@ class Cloud:
                 "parent": post.parent[:1200] if post else "",
             }
             blob = self.cipher.encrypt(json.dumps(data, ensure_ascii=False).encode())
+            created = int(time.time())
             db.execute(
                 "INSERT OR IGNORE INTO cloud_cache VALUES(?,?,?,?,?,?,?)",
-                (key, stamp, int(time.time()), blob, *address, parent["mid"] if parent else None),
+                (key, stamp, created, blob, *address, parent["mid"] if parent else None),
             )
+            if result and post.photos and data["summary"]:
+                added = db.execute(
+                    "INSERT OR IGNORE INTO paid_photos VALUES(?,?,?,?,?,?)",
+                    (*address, row["revision"], raw["original_stamp"],
+                     self.cipher.encrypt(data["summary"].encode()), created),
+                )
+                if added.rowcount:
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paid_photo_parts VALUES(?,?,?)",
+                        [(row["source"], part, row["mid"]) for part in row["album"]],
+                    )
             if result:
                 origin = {
                     "stamp": raw["original_stamp"],
@@ -273,6 +285,23 @@ class Cloud:
                     metadata_only=metadata_only,
                 )
 
+        with source.reading(self.path) as db:
+            selected = db.execute(
+                "SELECT stamp,revision FROM origin_work JOIN posts USING(source,mid) "
+                "WHERE source=? AND mid=?", address
+            ).fetchone()
+        if selected:
+            with store.transaction(self.path) as db:
+                if db.execute(
+                    "SELECT 1 FROM cloud_work WHERE (source,mid,revision,stamp)=(?,?,?,?)",
+                    (*address, selected["revision"], selected["stamp"]),
+                ).fetchone() and store.paid_original(
+                    db, *address, selected["revision"], selected["stamp"]
+                ):
+                    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
+                    store._refresh(db)
+                    db.execute("UPDATE pilot SET requested=1")
+                    return True
         if metadata_only:
             await read(can_bill=False)
             log.warning("Cloud job deferred (paid_without_context)")
@@ -338,6 +367,18 @@ class Cloud:
             if not row:
                 return False
             data = self.unpack(key, stamp, row[0])
+            selected = db.execute(
+                "SELECT stamp,revision FROM cloud_work WHERE source=? AND mid=?", address
+            ).fetchone()
+            if selected and selected["stamp"]:
+                # A liked original is evidence for the profile, never a feed card.
+                # Keep only the encrypted description after retiring the paid job.
+                if data["summary"]:
+                    store.paid_original(db, *address, selected["revision"], selected["stamp"])
+                    store._refresh(db)
+                    db.execute("UPDATE pilot SET requested=1")
+                db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
+                return True
             if not old or old[0] != stamp:
                 db.execute(
                     """INSERT OR REPLACE INTO cloud_topics SELECT source,mid,revision,?,?,?
@@ -362,6 +403,7 @@ class Cloud:
         self.finish_refresh()
         with store.transaction(self.path) as db:
             db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
+            store.expire_photos(db)
             prompt_memory.expire(db)
             retired = store.retire_imported(db)
         if retired:
@@ -424,7 +466,7 @@ class Cloud:
                     continue
                 work.append((key, (row["source"], row["mid"]), metadata_only))
         # Revalidate existing results before scheduling another paid call.
-        work.sort(key=lambda job: job[0] not in cached)
+        work.sort(key=lambda job: (not jobs[job[0]]["expected_stamp"], job[0] not in cached))
         # Bound memory use during image decoding. No writer lock across network I/O.
         advanced = False
         for i in range(0, min(len(work), 32), 2):

@@ -290,12 +290,15 @@ class Reader:
         self.chat_lock = asyncio.Lock()
         self.preview_slots = asyncio.Semaphore(2)
         self.rich_slots = asyncio.Semaphore(3)
+        self.cloud = None
         self.clear()
 
     def clear(self):
         from .forward import Forwards
+        from .origins import Origins
 
         self.forwards = Forwards(self)
+        self.origins = Origins(self)
         self.dialogs = Dialogs(self)
         self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
@@ -324,6 +327,7 @@ class Reader:
         self.excluded = set()
         self.checked = set()
         self.blocked = set()
+        self.left = set()
         self.completed_scans = set()
         self.scan_tokens = {}
         self.due = {}
@@ -341,6 +345,11 @@ class Reader:
         with store.transaction(self.path) as db:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
+            self.left = {int(r[0]) for r in db.execute("SELECT id FROM left_channels")}
+        for cid in self.left:
+            self.chats.pop(cid, None)
+            self.memberships.pop(cid, None)
+            self.origins.recheck(cid)
         self.due = dict.fromkeys(self.active, 0)
         for cid in self.active | self.excluded:
             self.check_protection(cid)
@@ -499,6 +508,10 @@ class Reader:
 
     def remember(self, c):
         cid = c["id"]
+        if cid in self.left:
+            if channel(c) and c["type"].get("supergroup_id"):
+                self.dialogs.group_chats[c["type"]["supergroup_id"]] = cid
+            return
         if c["type"]["@type"] == "chatTypeSecret":
             return
         meta = self.dialogs.metadata(c)
@@ -598,6 +611,9 @@ class Reader:
                     self.due[cid] = 0
 
     def update(self, e):
+        if e["@type"] == "updateChatJoinResult":
+            self.origins.join_update(e)
+            return
         self.interactions.update(e)
         self.forwards.update(e)
         self.dialogs.update(e)
@@ -610,7 +626,22 @@ class Reader:
             self.warm_folders()
         if typ == "updateNewChat":
             self.remember(e["chat"])
+            self.origins.recheck(e["chat"]["id"])
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
+        if typ == "updateSupergroup":
+            group = e["supergroup"]
+            if group.get("is_channel"):
+                known = self.dialogs.group_chats.get(group["id"])
+                if known is None and (group.get("status") or {}).get("@type") in (
+                    "chatMemberStatusMember", "chatMemberStatusAdministrator", "chatMemberStatusCreator"
+                ):
+                    # After restart a private channel can be known only by its chat ID.
+                    for left in self.left:
+                        self.origins.recheck(left)
+                else:
+                    self.origins.recheck(known)
+        elif typ == "updateChatAddedToList":
+            self.origins.recheck(cid)
         c = self.chats.get(cid)
         if c:
             if (
@@ -724,6 +755,8 @@ class Reader:
                     self.prompt_retry.pop(key, None)
 
     async def read_call(self, method, *, chat_id, **kwargs):
+        if chat_id in self.left and method != "getChat":
+            raise TelegramError(403)
         if chat_id in self.dialogs.banned.values():
             raise TelegramError(403, channel_private=True)
         try:
@@ -753,6 +786,7 @@ class Reader:
         ).fetchone()
         if album and album[0] != mid:
             store.invalidate_prompt(db, src, album[0])
+        store.invalidate_origin(db, src, album[0] if album else mid)
         return album
 
     def changed_content(self, cid, mid):
@@ -854,6 +888,35 @@ class Reader:
             )
             self.reset_predictions(db)
 
+    def left_channel(self, cid):
+        """Keep owner decisions, but remove content and stale access after a confirmed exit."""
+        src = str(cid)
+        with store.transaction(self.path) as db:
+            store.exclude(db, src)
+            db.execute("UPDATE sources SET excluded=0 WHERE id=?", (src,))
+            db.execute("INSERT OR IGNORE INTO left_channels VALUES(?)", (src,))
+            db.execute("UPDATE posts SET body='' WHERE source=?", (src,))
+            db.execute("DELETE FROM audit WHERE source=?", (src,))
+            self.reset_predictions(db)
+        self.left.add(cid)
+        self.active.discard(cid)
+        self.excluded.discard(cid)
+        self.due.pop(cid, None)
+        self.unavailable(cid)
+        self.chats.pop(cid, None)
+        self.memberships.pop(cid, None)
+        for window, (opened, _) in list(self.views.items()):
+            if opened == cid:
+                del self.views[window]
+        self.read_changed(cid)
+
+    def restore_channel(self, cid):
+        if cid in self.left:
+            with store.transaction(self.path) as db:
+                db.execute("DELETE FROM left_channels WHERE id=?", (str(cid),))
+            self.left.discard(cid)
+            self.blocked.discard(cid)
+
     async def load(self, key):
         if key in self.loads or key in self.full:
             return
@@ -941,7 +1004,7 @@ class Reader:
         if chat["id"] != cid or chat["type"]["@type"] == "chatTypeSecret":
             raise TelegramError(403)
         self.remember(chat)
-        if cid in self.dialogs.banned.values() or self.chats[cid].get("visibility") == "denied":
+        if cid in self.dialogs.banned.values() or self.chats.get(cid, {}).get("visibility") == "denied":
             raise TelegramError(403, channel_private=True)
         return chat
 
@@ -1111,10 +1174,15 @@ class Reader:
         forward = None
         if info:
             origin = info["origin"]
-            forward = self.dialogs.author(origin) or {"name": "Скрытый источник"}
+            forward = self.dialogs.author(origin) or {
+                "name": "Канал" if origin["@type"] == "messageOriginChannel" else "Скрытый источник"
+            }
             forward["person"] = origin["@type"] in ("messageOriginUser", "messageOriginHiddenUser")
             if origin["@type"] == "messageOriginChannel" and origin.get("message_id"):
-                forward = dict(forward, chat=str(origin["chat_id"]), mid=str(origin["message_id"]))
+                forward = dict(
+                    forward, chat=str(origin["chat_id"]), mid=str(origin["message_id"]),
+                    ref=self.origins.reference(parts),
+                )
             signature = origin.get("author_signature")
             if signature:
                 forward = dict(forward, signature=signature)
@@ -1372,6 +1440,12 @@ class Reader:
 
     async def sync(self):
         while self.tg.state == "ready" and not self.tg.stopping:
+            try:
+                await self.origins.check_pending()
+            except TelegramError as exc:
+                if exc.code in (401, 429):
+                    await asyncio.sleep(60)
+                    continue
             now = time.monotonic()
             cid = min(self.due, key=self.due.get, default=None)
             if cid is None or self.due[cid] > now:
@@ -1513,6 +1587,8 @@ class Reader:
                 break
             processed += 1
             key = pilot.token(r["source"], r["mid"], r["revision"])
+            if r["context_stamp"]:
+                key = pilot.token(key, r["context_stamp"])
             chat = self.chats.get(int(r["source"]))
             if chat and not can_analyze(self, int(r["source"])):
                 continue
@@ -1522,6 +1598,7 @@ class Reader:
                 continue
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
+            meta[key]["key"] = key
             if topics and r["topic"]:
                 meta[key]["broadTopic" if r["broad"] else "topic"] = r["topic"]
             if ads and r["not_ad"]:
@@ -1536,7 +1613,13 @@ class Reader:
                 if max(p.get("edit_date") or p["date"] for p in parts) == r["revision"] and all(
                     p["chat_id"] == int(r["source"]) and can_process(self, p) for p in parts
                 ):
-                    fresh[key] = combined(parts)
+                    text = combined(parts)
+                    if r["context_stamp"]:
+                        if not self.cloud or interactions.message_stamp(parts) != r["context_stamp"]:
+                            continue
+                        summary = self.cloud.cipher.decrypt(r["context_data"]).decode()
+                        text = "\n".join(filter(None, (text, summary)))
+                    fresh[key] = text
             except TelegramError as exc:
                 if exc.code in (401, 429):
                     raise

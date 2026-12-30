@@ -47,21 +47,22 @@ def allowed(row, reader):
 
 
 def candidates(db, scope, reader, address=None):
-    # Both scopes follow the owner's active channel selection. Only the live
-    # feed requires an unread job. Offline comparisons still require a label.
+    # The cloud queue additionally accepts explicitly selected rated originals.
     where = (
         "c.mid IS NOT NULL"
         if scope == "bench"
-        else "j.mid IS NOT NULL AND NOT p.seen AND p.mid>s.read_until"
+        else "w.mid IS NOT NULL"
     )
     if address:
         where += " AND p.source=? AND p.mid=?"
     rows = db.execute(
-        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score
+        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score,
+        w.stamp AS expected_stamp
         FROM posts p JOIN sources s ON p.source=s.id
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN broad_topics b USING(source,mid,revision)
         LEFT JOIN jobs j USING(source,mid)
+        LEFT JOIN cloud_work w USING(source,mid,revision)
         WHERE s.active AND NOT s.excluded AND {where}
         AND NOT EXISTS(SELECT 1 FROM private_posts x
                        WHERE x.source=p.source AND x.mid=p.mid AND x.suspended)
@@ -98,6 +99,8 @@ def check_parts(reader, parts, row):
     require(max(m.get("edit_date") or m["date"] for m in parts) == row["revision"])
     require([m["id"] for m in parts] == (row["album"] or [row["mid"]]))
     require(bool(row["album"]) == bool(albums.key(parts[-1])))
+    if row.get("expected_stamp"):
+        require(message_stamp(parts) == row["expected_stamp"])
     for part in parts:
         require(
             str(part["chat_id"]) == row["source"]
@@ -136,6 +139,8 @@ def with_album(db, r):
     # Queue progress is not part of the original or its sharing proof.
     result.pop("pending", None)
     result.pop("score", None)
+    if not result.get("expected_stamp"):
+        result.pop("expected_stamp", None)
     return result
 
 
