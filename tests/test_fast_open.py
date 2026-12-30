@@ -70,6 +70,41 @@ class FastOpen(unittest.IsolatedAsyncioTestCase):
             "toggleChatIsMarkedAsUnread", chat_id=101, is_marked_as_unread=False
         )
 
+    async def test_read_through_does_not_include_a_newer_post(self):
+        r = self.r
+        self.c.update(last_message=post(28), unread_count=7)
+        r.call.side_effect = [self.c, post(27), {}]
+        self.assertEqual(await r.read_all(101, through=27), 27)
+        r.call.assert_awaited_with(
+            "viewMessages",
+            chat_id=101,
+            message_ids=[27],
+            force_read=True,
+            source={"@type": "messageSourceChatHistory"},
+        )
+        r.call.reset_mock()
+        r.call.side_effect = [self.c, dict(post(27), chat_id=102)]
+        with self.assertRaises(TelegramError):
+            await r.read_all(101, through=27)
+        self.assertEqual(r.call.await_count, 2)
+
+    async def test_tail_uses_the_requested_channel_post_and_ignores_warmed_page(self):
+        r = self.r
+        r.page = AsyncMock(return_value=[post(i) for i in range(28, 6, -1)])
+        r.interactions.prepare = AsyncMock()
+        await r.preview_channel(101)
+        r.opened = 101
+        data = await r.history(101, 27, "first", tail=True)
+        r.page.assert_awaited_with(101, 27, 0)
+        self.assertEqual(data["messages"][-1]["mid"], "27")
+        self.assertFalse(data["gap"])
+        r.page.return_value = [post(26)]
+        with self.assertRaises(TelegramError):
+            await r.history(101, 27, "first", tail=True)
+        r.opened = 102
+        with self.assertRaises(TelegramError):
+            await r.history(101, 27, "first", tail=True)
+
     async def test_chat_read_requires_explicit_scope(self):
         for kind in ("chatTypePrivate", "chatTypeBasicGroup", "chatTypeSupergroup"):
             self.c["type"] = {"@type": kind}

@@ -207,8 +207,10 @@ def register(app, tg, access):
         return response
 
     @app.post("/api/read-all/{cid}")
-    async def read_all(cid: int, scope: Literal["channel", "chat", "forum"] = "channel"):
-        boundary = await reader().read_all(cid, scope)
+    async def read_all(
+        cid: int, scope: Literal["channel", "chat", "forum"] = "channel", through: int | None = None
+    ):
+        boundary = await reader().read_all(cid, scope, through)
         return {"ok": True, "boundary": str(boundary)}
 
     @app.get("/api/preview/{cid}")
@@ -254,8 +256,10 @@ def register(app, tg, access):
         return await gallery.download(reader(), cid, mid, topic, BLOCK)
 
     @app.get("/api/history/{cid}")
-    async def history(cid: int, anchor: int = 0, direction: str = "first", topic: int = 0):
-        return await reader().history(cid, anchor, direction, topic)
+    async def history(
+        cid: int, anchor: int = 0, direction: str = "first", topic: int = 0, tail: bool = False
+    ):
+        return await reader().history(cid, anchor, direction, topic, tail=tail)
 
     @app.get("/api/reply/{cid}/{mid}")
     async def reply_preview(cid: int, mid: int):

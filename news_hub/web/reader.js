@@ -230,22 +230,56 @@ function warmNearby(){
   clearTimeout(warmTimer);
   warmTimer=setTimeout(()=>{
     if(news||document.hidden||forum||chat&&mobileFolders.matches||navigator.connection?.saveData)return;
-    const box=chatList.getBoundingClientRect();
-    const rows=[...chatList.querySelectorAll("button[data-cid]")].filter(row=>{
-      const r=row.getBoundingClientRect();
-      return r.bottom>box.top&&r.top<box.bottom;
-    });
+    const rows=[],top=chatList.scrollTop,bottom=top+chatList.clientHeight;
+    // Rows have a uniform height. Only inspect visible candidates, even after a long scroll.
+    const height=chatList.firstElementChild?.offsetHeight;
+    if(!height)return;
+    for(let i=Math.floor(top/height);i<chatList.children.length&&i*height<bottom;i++){
+      const row=chatList.children[i];
+      if(row.chat)rows.push(row);
+    }
     if(scrollDirection<0)rows.reverse();
     const candidates=rows.map(row=>row.chat).filter(c=>c.channel&&!c.protected&&chat?.id!==c.id);
     for(const c of candidates.slice(0,2))warmRow(c);
   },260);
 }
-async function readDialog(c){
+function lastChannelPost(){
+  const last=posts.lastElementChild;
+  return last?.dataset.mid?last:last?.previousElementSibling;
+}
+async function jumpToPost(id,through){
+  jumping=true;jumpButton.disabled=true;
+  clearTimeout(viewTimer);viewTimer=0;sweep=null;
+  if(loading)await activePage;
+  if(id!==epoch||!firstReady)return false;
+  const find=()=>posts.querySelector('[data-mid="'+through+'"]');
+  if(through&&!find())await page("tail",through);
+  if(id!==epoch)return false;
+  const last=find();
+  if(through&&!last)throw Error();
+  // A newer post may have arrived while the previous history page was loading.
+  const newer=last?.nextElementSibling?.dataset.mid;
+  sc.scrollTop=newer?last.offsetTop+last.offsetHeight-sc.clientHeight:sc.scrollHeight;
+  lastScroll=sc.scrollTop;sweep=null;
+  jumpBoundary=BigInt(through||0);
+  syncJump();
+  return true;
+}
+async function readDialog(c,jump=false){
   if(readingAll.has(c.id))return;
-  readingAll.add(c.id);openings.delete(c.id);
   const id=epoch;
+  const move=jump&&chat?.id===c.id&&!news;
+  const known=move?chat.lastMid:c.lastMid;
+  const mounted=move?lastChannelPost()?.dataset.mid:null;
+  const target=BigInt(mounted||0)>BigInt(known||0)?mounted:known;
+  const through=jump&&Number(target)>0?target:null;
+  // An empty channel has no post to acknowledge. A later getChat could already
+  // include a new post, so never issue an unbounded read for this gesture.
+  if(jump&&!through)return;
+  readingAll.add(c.id);openings.delete(c.id);
   try{
-    const scope=c.forum?"?scope=forum":c.channel?"":"?scope=chat";
+    if(move&&!await jumpToPost(id,through))return;
+    const scope=c.forum?"?scope=forum":c.channel?(through?"?through="+through:""):"?scope=chat";
     const result=await writeFeed("/api/read-all/"+c.id+scope,{});
     if(id===epoch&&chat?.id===c.id&&!c.forum){
       readThrough=Math.max(readThrough,Number(result.boundary||0));
@@ -253,10 +287,14 @@ async function readDialog(c){
       gap=false;ui("readHere")?.remove();
     }
   }catch{
-    toast(c.forum?"Не удалось прочитать все темы. Повтори попытку.":"Не удалось отметить чат прочитанным. Повтори попытку.");
+    if(id===epoch)toast(c.forum?"Не удалось прочитать все темы. Повтори попытку.":"Не удалось отметить чат прочитанным. Повтори попытку.");
   }finally{
     readingAll.delete(c.id);
-    if(!news)refresh().catch(error);
+    if(move&&id===epoch){
+      jumping=false;jumpButton.disabled=false;
+      syncNextChannel();schedule();
+    }
+    if(id===epoch&&!news)refresh().catch(error);
   }
 }
 let tapRow=null;
@@ -270,7 +308,7 @@ function activateRow(b,e){
   if(c.channel&&e.detail>0&&mobileFolders.matches){
     // The list disappears on narrow screens. Keep the target under the second tap.
     if(again){
-      if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(c);
+      if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(c,true);
       return;
     }
     warmRow(c);
@@ -301,7 +339,7 @@ function chatRow(b,c){
       }
     };
     b.ondblclick=e=>{
-      if(b.chat.channel&&!mobileFolders.matches&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(b.chat);
+      if(b.chat.channel&&!mobileFolders.matches&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)readDialog(b.chat,true);
     };
     b.onpointerenter=()=>{clearTimeout(hoverTimer);hoverTimer=setTimeout(()=>warmRow(b.chat),75)};
     b.onpointerleave=()=>clearTimeout(hoverTimer);
@@ -346,8 +384,8 @@ function renderDirectory(){
     node.warmedKey=key;warmNearby();
   }
   node.onscroll=()=>{
-    if(count>=items.length||node.scrollHeight-node.scrollTop-node.clientHeight>=node.clientHeight*1.6)return;
-    const chunk=items.slice(count,count+60);
+    if(count>=items.length||node.scrollHeight-node.scrollTop-node.clientHeight>=node.clientHeight*2)return;
+    const chunk=items.slice(count,count+12);
     count+=chunk.length;
     node.append(...chunk.map(c=>chatRow(null,c)));
   };
@@ -397,6 +435,8 @@ function reset(){
   pressedChannel=null;
   cancelPull();
   nextButton.hidden=true;
+  jumpButton.hidden=true;jumpButton.disabled=false;
+  jumping=false;jumpBoundary=0n;
   cancelRowTap();
   readThrough=0;
   posts.inert=false;scrollIntent=0;lastScroll=0;
@@ -512,9 +552,13 @@ function channelControl(excluded){
   };
   for(const f of posts.querySelectorAll(".votes"))f.hidden=!b.hidden&&!chat.active;
 }
-async function page(dir){
-  if(loading||!chat||(!firstReady&&dir!=="first"))return;
+let activePage;
+function page(dir,target){
+  if(loading||!chat||(!firstReady&&dir!=="first")||jumping&&dir!=="tail")return Promise.resolve();
   loading=true;
+  return activePage=loadPage(dir,target);
+}
+async function loadPage(dir,target){
   const id=epoch,c=chat,latestAtRequest=c.lastMid;
   const old=posts.querySelectorAll("article[data-mid]");
   const anchor=(dir==="before"?old[0]?.dataset.first:old[old.length-1]?.dataset.mid)||0;
@@ -532,8 +576,17 @@ async function page(dir){
         empty("Telegram отвечает дольше обычного. Повторяем запрос…");
         data=await api(url,{});
       }
-    }else data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
+    }else if(dir==="tail")data=await api("/api/history/"+c.id+"?direction=first&anchor="+target+"&tail=true");
+    else data=await api("/api/history/"+c.id+"?direction="+dir+"&anchor="+anchor+"&topic="+tid);
     if(id!==epoch)return;
+    if(dir==="tail"){
+      if(!data.messages.every(m=>m.source===c.id)||data.messages.at(-1)?.mid!==target)throw Error();
+      clearPhotos(posts);
+      for(const el of posts.querySelectorAll("video,audio"))unload(el);
+      posts.replaceChildren();
+      topEnd=end=afterStalled=false;
+      revision=data.revision||revision;
+    }
     // Preserve the reader's actual position if they scrolled a provisional page.
     let keep;
     if(posts.inert&&posts.previewStart!==sc.scrollTop){
@@ -1199,6 +1252,14 @@ function canRead(){
   return !document.hidden&&sc.clientWidth>0&&sc.clientHeight>0&&!picker.open&&!viewer.open&&!contextBox.open&&(news||firstReady);
 }
 const nextButton=ui("nextChannel"),pullPreview=ui("channelPull");
+const jumpButton=ui("jumpEnd");
+let jumping=false,jumpBoundary=0n;
+jumpButton.onclick=()=>{if(firstReady&&chat?.channel)readDialog(chat,true)};
+function syncJump(){
+  const anchor=lastChannelPost()?.dataset.mid;
+  jumpButton.hidden=!firstReady||!chat?.channel||news||
+    (sc.scrollHeight-sc.clientHeight-sc.scrollTop<=2&&BigInt(chat.lastMid||0)<=BigInt(anchor||0));
+}
 const pullThreshold=90, wheelIdle=200,passedChannels=new Map();
 let pull=null,lastWheel=-Infinity,pressedChannel=null;
 function nextChannel(){
@@ -1247,13 +1308,13 @@ function syncNextChannel(latest){
     const retry=afterStalled&&latest.lastMid!==chat.lastMid;
     if(retry)afterStalled=false;
     chat.lastMid=latest.lastMid;
-    const last=posts.lastElementChild;
-    const anchor=last?.dataset.mid||last?.previousElementSibling?.dataset.mid;
-    if(retry||end&&Number(chat.lastMid)>Number(anchor)){
+    const anchor=lastChannelPost()?.dataset.mid;
+    if(retry||end&&BigInt(chat.lastMid)>BigInt(anchor||0)){
       end=false;
       schedule();
     }
   }
+  syncJump();
   const target=end&&!gap&&nextChannel();
   if(pull&&(!atChannelEnd()||pull.target.id!==target?.id))cancelPull();
   if(pressedChannel?.id!==target?.id)pressedChannel=null;
@@ -1433,6 +1494,7 @@ function recordFeed(flush=false){
 }
 function record(){
   viewTimer=0;
+  if(jumping){sweep=null;return}
   if(!canRead()||!document.hasFocus()){sweep=null;stopFeedClock();return}
   if(news)return recordFeed();
   trackScroll();
@@ -1444,6 +1506,7 @@ function record(){
   for(const el of posts.querySelectorAll("article")){
     if(el.classList.contains("replyContext"))continue;
     const mid=el.dataset.mid||el.dataset.sponsor;
+    if(jumpBoundary&&el.dataset.mid&&BigInt(mid)>jumpBoundary)continue;
     const key=el.dataset.source+"/"+mid;
     // Reading any later Telegram message advances the whole inbox boundary.
     if(el.message?.partial){
@@ -1484,12 +1547,13 @@ let scrollIntent=0,lastScroll=0,scrollFrame=0,lastPreload=0,feedPrefetch;
 function nearEdge(){
   scrollFrame=0;
   if(!canRead())return;
+  if(chat?.channel)syncJump();
   if(news&&groupTopics()&&document.hasFocus()){
     clearTimeout(viewTimer);viewTimer=0;
     recordFeed();
   }
   if(performance.now()-lastPreload>180)preload();
-  if(loading)return;
+  if(loading||jumping)return;
   const h=sc.clientHeight,top=sc.scrollTop,bottom=sc.scrollHeight-h-top;
   if(news){
     const id=epoch;
@@ -1516,7 +1580,10 @@ function schedule(){
 }
 sc.addEventListener("scroll",()=>{
   if(pull&&!atChannelEnd())cancelPull();
-  if(sc.scrollTop!==lastScroll)scrollIntent=Math.sign(sc.scrollTop-lastScroll);
+  if(sc.scrollTop!==lastScroll){
+    scrollIntent=Math.sign(sc.scrollTop-lastScroll);
+    if(!jumping)jumpBoundary=0n;
+  }
   lastScroll=sc.scrollTop;
   trackScroll();schedule();
 },{passive:true});
@@ -1563,16 +1630,15 @@ function stopObservingIcon(img){
 }
 function fillIcons(){
   if(!iconQueue.size||pendingIcons.size>=4)return;
-  const area=chatList.getBoundingClientRect(),queue=[];
+  const top=chatList.scrollTop,height=chatList.clientHeight,queue=[];
   for(const img of iconQueue){
     if(!img.isConnected){stopObservingIcon(img);continue}
     let rank=0;
     if(img.inList){
-      if(!area.height)continue;
-      const rect=img.getBoundingClientRect();
-      const below=rect.top-area.bottom,above=area.top-rect.bottom;
+      if(!height)continue;
+      const below=img.listTop-top-height,above=top-img.listBottom;
       const ahead=scrollDirection>0?below:above,behind=scrollDirection>0?above:below;
-      if(ahead>area.height*1.5||behind>area.height*.5)continue;
+      if(ahead>height*1.5||behind>height*.5)continue;
       rank=Math.max(0,ahead,behind*3);
     }
     queue.push({img,rank});
@@ -1595,8 +1661,13 @@ function fillIcons(){
   }
 }
 function queueIcons(entries){
-  for(const {target:img,isIntersecting} of entries){
+  const top=chatList.scrollTop,origin=chatList.getBoundingClientRect().top;
+  for(const {target:img,isIntersecting,boundingClientRect:rect} of entries){
     if(!isIntersecting||!img.isConnected){iconQueue.delete(img);continue}
+    if(img.inList){
+      img.listTop=top+rect.top-origin;
+      img.listBottom=top+rect.bottom-origin;
+    }
     if(cachedIcon(img))stopObservingIcon(img);
     else iconQueue.add(img);
   }
@@ -1667,13 +1738,17 @@ function warn(e){
 }
 function searchBox(label){
   const input=create("input");input.type="search";input.placeholder=label;input.setAttribute("aria-label",label);
-  pickerBody.append(input);input.focus();return input;
+  pickerBody.append(input);
+  if(!matchMedia("(pointer:coarse)").matches)input.focus();
+  return input;
 }
-let forum=null,threadRun=0;
+let forum=null,threadRun=0,forumScrollTop=0;
 function hideTopics(){
+  const restore=!!forum;
   threadRun++;forum=null;ui("threadPanel").hidden=true;ui("list").classList.remove("drilled");
   if(sendContext)composer.hidden=false;
   ui("search").hidden=false;
+  if(restore)chatList.scrollTop=forumScrollTop;
 }
 function selectTopic(){
   for(const b of ui("threads").querySelectorAll("[data-topic]")){
@@ -1761,6 +1836,8 @@ function topics(c,choose,back,browse=false){
   load(true);
 }
 function browseTopics(c){
+  // Hiding the search field increases the viewport and can clamp the list at its end.
+  if(!forum)forumScrollTop=chatList.scrollTop;
   forum=c;
   if(c.id!==chat?.id)composer.hidden=true;
   ui("forumName").textContent=c.name;
@@ -1774,6 +1851,28 @@ ui("threadBack").onclick=()=>{
   hideTopics();row?.focus({preventScroll:true});
 };
 ui("threadPanel").onkeydown=e=>{if(e.key==="Escape"&&!ui("threadSearch").value)ui("threadBack").click()};
+let topicSwipe=null;
+const topicPanel=ui("threadPanel");
+topicPanel.addEventListener("touchstart",e=>{
+  topicSwipe=e.touches.length===1&&!e.target.closest("input")?e.touches[0]:null;
+},{passive:true});
+topicPanel.addEventListener("touchmove",e=>{
+  if(!topicSwipe)return;
+  const point=e.touches[0];
+  if(e.touches.length!==1||Math.abs(point.clientY-topicSwipe.clientY)>Math.abs(point.clientX-topicSwipe.clientX))
+    topicSwipe=null;
+},{passive:true});
+topicPanel.addEventListener("touchcancel",()=>{topicSwipe=null});
+topicPanel.addEventListener("touchend",e=>{
+  const start=topicSwipe;
+  topicSwipe=null;
+  if(!start||e.touches.length||!forum)return;
+  const point=e.changedTouches[0];
+  const dx=point.clientX-start.clientX,dy=point.clientY-start.clientY;
+  if(dx<64||dx<Math.abs(dy)*1.5)return;
+  if(e.cancelable)e.preventDefault();
+  ui("threadBack").click();
+},{passive:false});
 topicButton.onclick=()=>browseTopics(chat);
 function formatted(m,tag="p"){
   const p=create(tag),text=m.body||"",tokens=m.entities||[];
@@ -1959,7 +2058,7 @@ function forwardFrom(m,single=false,select=false,batch=null,story=null){
         if(!changed)return append([...fresh.values()]);
         const focused=document.activeElement.dataset.recipient;
         render([...kept,...fresh.values()]);
-        if(focused)([...list.children].find(b=>b.dataset.recipient===focused)||input).focus({preventScroll:true});
+        if(focused)([...list.children].find(b=>b.dataset.recipient===focused)||ui("close")).focus({preventScroll:true});
       }catch(e){
         pending=false;
         if(id!==dialogRun||!picker.open)return;
