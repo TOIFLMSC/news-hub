@@ -642,7 +642,7 @@ def exclude(db, source, *, temporary=False):
         db.execute("DELETE FROM origin_links WHERE source=? OR target=?", (source, source))
         db.execute("DELETE FROM origin_context WHERE source=?", (source,))
         db.execute("DELETE FROM paid_photos WHERE source=?", (source,))
-    db.execute("DELETE FROM origin_requests WHERE source=? OR target=?", (source, source))
+        db.execute("DELETE FROM origin_requests WHERE source=? OR target=?", (source, source))
     db.execute("UPDATE sources SET active=0,excluded=1 WHERE id=?", (source,))
     db.execute(
         """DELETE FROM jobs WHERE source=? AND (NOT ? OR (source,mid) NOT IN (
