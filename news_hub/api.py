@@ -5,6 +5,7 @@ import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from typing import Literal
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -198,8 +199,17 @@ def create_app(path, revision, telegram=None):
                 break
         return out[:24]
 
+    decision_locks = WeakValueDictionary()
+
     @app.post("/api/decision")
     async def decide(item: Decision):
+        # A later vote or removal must wait for the earlier Telegram lookup and
+        # commit, without blocking decisions for other publications.
+        lock = decision_locks.setdefault((item.source, item.mid), asyncio.Lock())
+        async with lock:
+            return await apply_decision(item)
+
+    async def apply_decision(item: Decision):
         try:
             if tg and item.label not in ("remove", "seen"):
                 await tg.reader_state.decide(

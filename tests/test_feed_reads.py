@@ -130,6 +130,46 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT mid FROM jobs").fetchone()[0], 65)
         self.assertIsNone(self.r.opened)
 
+    async def test_later_vote_or_removal_wins_over_delayed_like(self):
+        self.add_channel(18, [post(40, 18)])
+        like = Decision(
+            source="17", mid=40, label="like", revision=40, stamp=message_stamp([post(40)])
+        )
+        for label in ("dislike", "remove", "topic"):
+            with self.subTest(label=label):
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def lookup(method, *, started=started, release=release, **args):
+                    if (
+                        method == "getMessage" and args["chat_id"] == 17
+                        and args["message_id"] == 40 and not started.is_set()
+                    ):
+                        started.set()
+                        await release.wait()
+                    return self.call(method, **args)
+
+                self.tg.call.side_effect = lookup
+                first = asyncio.create_task(self.decide(like))
+                await asyncio.wait_for(started.wait(), 2)
+                second = asyncio.create_task(self.decide(like.model_copy(update={"label": label})))
+                try:
+                    # Both a different post and the same ID in another channel can finish.
+                    await asyncio.wait_for(asyncio.gather(
+                        self.decide(Decision(source="17", mid=20, label="style")),
+                        self.decide(Decision(source="18", mid=40, label="repeat")),
+                    ), 2)
+                finally:
+                    release.set()
+                    await asyncio.gather(first, second)
+                with store.transaction(self.path) as db:
+                    ratings = {(s, m): v for s, m, v in db.execute(
+                        "SELECT source,mid,label FROM ratings"
+                    )}
+                    expected = {("17", 20): "style", ("18", 40): "repeat"}
+                    if label != "remove":
+                        expected["17", 40] = label
+                    self.assertEqual(ratings, expected)
+
     async def test_refresh_before_ack_hides_only_ordinary_feed_without_retiring_jobs(self):
         self.restart()
         await self.seen(40)
