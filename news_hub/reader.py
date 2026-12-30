@@ -94,6 +94,24 @@ def media(msg):
     return None
 
 
+def video_poster(msg):
+    """Use only a small still image attached to the same accessible video."""
+    content = msg["content"]
+    if content["@type"] != "messageVideo" or not media(msg):
+        return None
+    thumb = content["video"].get("thumbnail") or {}
+    file = thumb.get("file") or {}
+    size = file.get("size") or file.get("expected_size") or 0
+    if (
+        (thumb.get("format") or {}).get("@type") == "thumbnailFormatJpeg"
+        and 0 < size <= 1024 * 1024
+        and file.get("id")
+        and file["id"] != content["video"]["video"]["id"]
+    ):
+        return file
+    return None
+
+
 def link_media(msg):
     """Use only files included in Telegram's link preview, never a remote player URL."""
     content = msg["content"]
@@ -185,10 +203,13 @@ def present(msg):
                 "width": w,
                 "height": h,
                 "duration": (
-                    data.get("video_note") or data.get("video") or data.get("animation") or {}
+                    data.get("video_note") or data.get("voice_note") or data.get("video")
+                    or data.get("animation") or {}
                 ).get("duration", 0),
                 "spoiler": data.get("has_spoiler", False),
             }
+            if video_poster(msg):
+                result["media"]["poster"] = True
     return result
 
 
@@ -287,6 +308,8 @@ class Reader:
         self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
         self.views = {}
+        self.playback_key = secrets.token_bytes(32)
+        self.playback_epoch = {}
         self.folders = {}
         self.main_position = 0
         self.read_revision = 0
@@ -638,6 +661,7 @@ class Reader:
 
     def unavailable(self, cid):
         # Loss of access is reversible. Keep the subscription, queue and watermark.
+        self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.blocked.add(cid)
         self.checked.discard(cid)
         self.invalidate_scan(cid)
@@ -661,7 +685,9 @@ class Reader:
             result = await self.call(method, chat_id=chat_id, **kwargs)
         except TelegramError as exc:
             if exc.channel_private or (
-                exc.code == 403 and method in ("getChat", "getChatHistory", "getMessage")
+                exc.code == 403 and method in (
+                    "getChat", "getChatHistory", "getForumTopicHistory", "getMessage"
+                )
             ):
                 self.unavailable(chat_id)
             raise
@@ -758,6 +784,7 @@ class Reader:
         store._refresh(db)
 
     def revoke(self, cid):
+        self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.forwards.revoke(cid)
         self.active.discard(cid)
         self.excluded.discard(cid)
@@ -1031,6 +1058,10 @@ class Reader:
             signature=m.get("author_signature"),
             first=str(parts[0]["id"]),
         )
+        if result.get("media") and result["kind"] in ("messageVoiceNote", "messageVideoNote"):
+            from . import gallery
+
+            gallery.allow_playback(self, m, result)
         if len(parts) > 1:
             target = next(
                 (
@@ -1065,10 +1096,22 @@ class Reader:
         self, cid, anchor, direction, topic=0, topic_info=None, *, preview=False, tail=False
     ):
         revision = self.interactions.revision
-        if not preview and direction != "inspect" and (cid != self.opened or self.topic != topic):
-            raise TelegramError(409)
         if cid not in self.chats:
             raise TelegramError(404)
+        epoch = self.playback_epoch.get(cid, 0)
+        open_history = not preview and direction != "inspect"
+
+        def check_history_access():
+            if (
+                cid in self.dialogs.banned.values()
+                or self.chats.get(cid, {}).get("visibility") == "denied"
+                or self.playback_epoch.get(cid, 0) != epoch
+            ):
+                raise TelegramError(403, channel_private=True)
+            if open_history and (cid, topic) != (self.opened, self.topic):
+                raise TelegramError(409)
+
+        check_history_access()
         c = dict(self.chats[cid])
         if tail and (preview or direction != "first" or topic or not c["channel"] or anchor <= 0):
             raise TelegramError(403)
@@ -1086,11 +1129,11 @@ class Reader:
             c.get("date"),
             c.get("protected"),
         )
-        cached = self.previews.get(cid) if initial else None
+        cached = self.previews.get(cid) if initial and cid not in self.blocked else None
         if cached and (cached[0] != version or cached[1] < time.monotonic()):
             self.previews.pop(cid, None)
             cached = None
-        if preview and c["protected"]:
+        if preview and (c["protected"] or cid in self.blocked):
             raise TelegramError(403)
 
         async def page(start, offset):
@@ -1098,7 +1141,7 @@ class Reader:
                 if preview:
                     return await self.page(cid, start, offset, limit=12)
                 return await self.page(cid, start, offset)
-            result = await self.call(
+            result = await self.read_call(
                 "getForumTopicHistory",
                 chat_id=cid,
                 forum_topic_id=topic,
@@ -1162,6 +1205,15 @@ class Reader:
             self.previews.pop(cid, None)
         if direction in ("after", "before"):
             msgs = [m for m in msgs if (m["id"] > anchor if newer else m["id"] < anchor)]
+        check_history_access()
+        # Only a fresh page in the open chat can lift a temporary media denial.
+        # Active sources still require scan() to restore their processing proofs.
+        if (
+            cid in self.blocked and cid not in self.active
+            and open_history and not cached
+            and msgs and all(m["chat_id"] == cid for m in msgs)
+        ):
+            self.blocked.discard(cid)
         groups = albums.groups(msgs)
         mids = [parts[-1]["id"] for parts in groups]
         placeholders = ",".join("?" for _ in mids)
@@ -1182,8 +1234,9 @@ class Reader:
         messages = [
             dict(self.bundle(parts, index), label=ratings.get(parts[-1]["id"])) for parts in groups
         ]
-        if direction != "inspect" and not preview:
+        if open_history:
             await self.interactions.prepare(groups, messages, topic, revision)
+            check_history_access()
         return {
             "revision": revision,
             "replyMarkup": c.get("replyMarkup"),

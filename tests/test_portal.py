@@ -493,6 +493,103 @@ class AccessTests(unittest.TestCase):
         r.views[view] = (10, 0)
         self.request(url, 206, Range="bytes=0-2", **a)
 
+    def test_video_poster_and_playback_after_switch(self):
+        tg = SimpleNamespace(path=self.path, call=AsyncMock(), state="ready", me=1)
+        with patch.dict(os.environ, self.env):
+            self.portal = create_app(self.path, "demo", tg).state.portal
+        r = tg.reader_state
+        r.remember({
+            "id": 10, "title": "Forum", "unread_count": 0,
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 82, "is_channel": False},
+        })
+        video = {
+            "id": 1, "chat_id": 10, "date": 1, "topic_id": {"forum_topic_id": 2},
+            "content": {"@type": "messageVideo", "video": {
+                "video": {"id": 8, "size": 25},
+                "thumbnail": {"format": {"@type": "thumbnailFormatJpeg"},
+                              "file": {"id": 9, "size": 3}},
+            }},
+        }
+        note = dict(video, id=2, content={
+            "@type": "messageVideoNote", "video_note": {"video": {"id": 10, "size": 3}, "length": 180},
+        })
+        r.message = AsyncMock(side_effect=lambda cid, mid: {1: video, 2: note}[mid])
+        r.chunk = AsyncMock(return_value=b"abc")
+        r.dialogs.topic = AsyncMock()
+        tg.call.return_value = {"messages": [note]}
+        self.start()
+        a, view = self.unlock(self.codes[1])
+        r.views[view] = (10, 2)
+        url = "/media/10/1?poster=true&view=" + view
+        self.request(url + "&topic=3", 403, **a)
+        self.assertEqual(self.request(url + "&topic=2", **a)[1], b"abc")
+        r.chunk.assert_awaited_once_with(9, 0, 3)
+        handle = window_id.set(view)
+        try:
+            grant = r.bundle([note])["playback"]
+        finally:
+            window_id.reset(handle)
+        r.views[view] = (11, 0)
+        self.request(url + "&topic=2", 403, **a)
+        path = "/10/2?topic=2&playback=" + grant
+        self.assertEqual(self.request("/media" + path + "&view=" + view, **a)[1], b"abc")
+        r.chunk.assert_awaited_with(10, 0, 3)
+        self.request("/media" + path + "&view=" + view + "&poster=true", 403, **a)
+        self.request("/media" + path + "&view=" + view + "&preview=true", 403, **a)
+        self.request("/media/download" + path + "&view=" + view, 403, **a)
+        self.request("/api/playback" + path, 401)
+        self.assertEqual(json.loads(self.request("/api/playback" + path, **a)[1]), {"next": None})
+        group = {"@type": "supergroup", "id": 82, "is_channel": False, "is_forum": True,
+                 "status": {"@type": "chatMemberStatusBanned", "banned_until_date": 0}}
+        r.update({"@type": "updateSupergroup", "supergroup": group})
+        r.chunk.reset_mock()
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/api/playback" + path, 403, **a)
+        r.chunk.assert_not_awaited()
+        r.views[view] = (10, 2)
+        poster = url + "&topic=2"
+        self.request(poster, 403, **a)
+        r.update({"@type": "updateSupergroup", "supergroup": dict(
+            group, status={"@type": "chatMemberStatusMember"}
+        )})
+        r.interactions.prepare = AsyncMock()
+        tg.call.return_value = {"messages": [note, video]}
+        r.views[view] = (10, 0)
+        history = json.loads(self.request("/api/history/10", **a)[1])
+        restored = history["messages"][-1]["playback"]
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/media" + path.replace(grant, restored) + "&view=" + view, **a)
+        r.views[view] = (10, 2)
+
+        def revoke(*args):
+            r.unavailable(10)
+            return b"abc"
+
+        r.chunk.side_effect = revoke
+        self.assertNotEqual(self.request(poster, 403, **a)[1], b"abc")
+        r.chunk.reset_mock(side_effect=True)
+        self.request(poster, 403, **a)
+        r.chunk.assert_not_awaited()
+        r.views[view] = (10, 0)
+        history = json.loads(self.request("/api/history/10", **a)[1])
+        fresh = history["messages"][-1]["playback"]
+        self.assertNotEqual(fresh, grant)
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/media" + path.replace(grant, fresh) + "&view=" + view, **a)
+        self.assertEqual(self.request(url, **a)[1], b"abc")
+        r.chunk.reset_mock()
+
+        async def restore(*args):
+            r.unavailable(10)
+            await r.history(10, 0, "first")
+            return video
+
+        r.message.side_effect = restore
+        self.request(url, 403, **a)
+        r.chunk.assert_not_awaited()
+        self.request("/access/lock", body={}, **a)
+        self.request("/media" + path + "&view=" + view, 401, **a)
+
     def test_budget_settings_require_current_window(self):
         self.start()
         url = "/api/settings/budget"

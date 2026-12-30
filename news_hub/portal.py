@@ -24,7 +24,7 @@ from .protection import COOKIE, LOCK, TRUST, Owner, digest, required
 GET = re.compile(
     r"/api/(?:settings/(?:budget|categorization)|chats|unread|emoji|timeline"
     r"|(?:topics|preview|sponsors|history|keyboard|changes)/-?\d+"
-    r"|(?:original|rich|gallery|reply|menu|reactions|updated)/-?\d+/\d+)"
+    r"|(?:original|rich|gallery|playback|reply|menu|reactions|updated)/-?\d+/\d+)"
 )
 POST = re.compile(
     r"/api/(?:settings/(?:budget|categorization/rollback)|resume|exclude|decision|compose|send|emoji/custom|story/preview"
