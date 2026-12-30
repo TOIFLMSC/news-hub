@@ -173,7 +173,7 @@ async function continuity(browser){
       "/api/auth":{state:"ready",connection:"Ready",sources:2},
       "/api/pilot":{threshold,sources:2,counts:{},ratings:{},days:[]},
       "/api/chats":{folders:{},counts:{},total:2,chats:access.sources.map(id=>({id,name:"Канал "+id,channel:true,active:true}))},
-      "/api/open/22":{messages:[items[3]],boundary:"0"},
+      "/api/open/22":{messages:[items[3],items[4]],boundary:"0"},
       "/api/history/22":{messages:[]}
     }[path]||{sources:2}});
   });
@@ -231,6 +231,29 @@ async function continuity(browser){
     delayedLike=null;
   }
   assert.equal(votes.filter(v=>v.source==="22"&&v.label==="like").length,4);
+  for(const [mid,status,remove] of [[2,503,false],[3,200,false],[2,503,true],[3,200,true]]){
+    delayedLike={started:true};
+    const target=card(22,mid),key="like/22/"+mid;
+    const started=page.waitForRequest(req=>req.url().endsWith("/api/decision")&&req.postDataJSON().label==="like");
+    await target.locator(".votes button").first().evaluate(b=>b.click());
+    await started;
+    await click("#tg");
+    await click('[data-cid="22"]');
+    await target.locator(".down").evaluate(b=>b.click());
+    await target.locator(".down.chosen").waitFor();
+    if(remove){
+      await target.locator(".down.chosen").evaluate(b=>b.click());
+      await page.waitForFunction(n=>document.querySelector('article[data-mid="'+n+'"]')?.message.label===null,mid);
+    }
+    delayedLike.resume(status);
+    await page.waitForFunction(()=>!pendingWrites.size);
+    assert.equal(await page.evaluate(k=>retries.has(k),key),false);
+    delayedLike=null;
+    await click("#news");
+    await target.waitFor();
+    assert.equal(await target.evaluate(el=>el.message.label),remove?null:"dislike");
+  }
+  assert.equal(votes.filter(v=>v.source==="22"&&v.label==="like").length,8);
   await click("#savedPosts");
   await card(11,3).locator(".votes button").first().click();
   await page.waitForFunction(()=>!pendingWrites.size);

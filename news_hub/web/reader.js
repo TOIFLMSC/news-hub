@@ -1161,6 +1161,11 @@ function actions(el,m){
   const foot=create("div",null,"votes");el.append(foot);
   const reasons=[["ad","Реклама"],["topic","Не моя тема"],["repeat","Уже видел"],["style","Не нравится подача"]];
   const card=el.closest("article");
+  card.applyVote=label=>{
+    m.label=label;
+    if(label)m.confirmedVote=true;
+    draw();
+  };
   async function vote(label,undo=true,prev=m.label??null){
     foot.inert=true;
     if(label==="ad")m.pendingAd=true;
@@ -1170,8 +1175,13 @@ function actions(el,m){
     }
     const key=m.source+"/"+m.mid;
     retries.delete("like/"+key);
-    try{await writeFeed("/api/decision",body)}
+    pendingVotes.set(key,body);
+    try{
+      await writeFeed("/api/decision",body);
+      if(pendingVotes.get(key)!==body)return false;
+    }
     catch(e){
+      if(pendingVotes.get(key)!==body)return false;
       if(label==="like"&&body.stamp)retryDecision(body,e,()=>{
         m.label=label;draw();
         m.confirmedVote=true;
@@ -1180,11 +1190,17 @@ function actions(el,m){
       throw e;
     }
     finally{
+      if(pendingVotes.get(key)===body)pendingVotes.delete(key);
       foot.inert=false;
       if(label==="ad"){m.pendingAd=false;schedule()}
     }
-    m.label=label;draw();
-    if(!card.isConnected){if(label)m.confirmedVote=true;return}
+    card.applyVote(label);
+    for(const held of heldFeeds.values()){
+      if(!held.feedKeys.has(key))continue;
+      const cached=held.content.querySelector('article[data-source="'+m.source+'"][data-mid="'+m.mid+'"]');
+      if(cached!==card&&cached?.message.revision===m.revision)cached.applyVote?.(label);
+    }
+    if(!card.isConnected)return;
     if(news&&groupTopics()&&label)confirmRead(m);
     let joined=false;
     if(!news&&chat?.id===m.source&&label){
@@ -1205,7 +1221,7 @@ function actions(el,m){
     const down=button(m.label==="ad"?"Реклама":"Неинтересно",async()=>{
       if(neg)return vote(null);
       const prior=m.label??null;
-      await vote("dislike",false);
+      if(await vote("dislike",false)===false)return;
       ui("toast").hidden=true;
       for(const [k,n] of reasons)foot.append(button(n,()=>vote(k,true,prior),"reason"));
     },neg?"down chosen":"down");
@@ -3471,6 +3487,7 @@ function checkFeedRevision(previous,next){
      (next.feedRevision==null||next.feedRevision!==previous.feedRevision))warmPage=null;
 }
 const pendingWrites=new Set();
+const pendingVotes=new Map();
 const retries=new Map();
 function retryDecision(body,e,done,failed){
   if(e.status&&e.status<500&&e.status!==429){failed?.();return}
