@@ -85,6 +85,57 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
+    async def test_paid_reply_to_private_parent_survives_visibility_changes(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=False)
+
+    async def test_paid_reply_to_already_paid_parent(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=True)
+
+    async def check_paid_reply_to_private_parent(self, *, parent_paid):
+        self.msg["can_be_saved"] = False
+        reply = dict(self.msg, id=2, date=101, can_be_saved=True, reply_to={
+            "@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1,
+        })
+        self.r.message = AsyncMock(side_effect=lambda cid, mid: self.msg if mid == 1 else reply)
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 77, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        chat = {
+            "id": 17, "title": "Private", "unread_count": 2, "last_read_inbox_message_id": 0,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 77},
+            "has_protected_content": False, "last_message": reply,
+        }
+        self.r.chat = AsyncMock(return_value=chat)
+        self.r.page = AsyncMock(return_value=[reply, self.msg])
+        self.r.update(group)
+        self.r.remember(chat)
+        await self.r.scan(17)
+        if not parent_paid:
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        public = dict(group, supergroup=dict(group["supergroup"],
+                      usernames={"active_usernames": ["public"]}))
+        self.r.update(public)
+        await self.r.scan(17)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        self.r.update(group)
+        await self.r.scan(17)
+        if not parent_paid:
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        if parent_paid:
+            await self.runner.process(self.key, ("17", 1))
+        self.runner.retry.clear()
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE mid=2 AND pending").fetchone())
+            store._enqueue(db, "17")
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE mid=2 AND pending").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+
     async def test_restored_paid_private_photo_is_retired_without_rebilling(self):
         from PIL import Image
 

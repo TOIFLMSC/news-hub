@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS private_posts(
  source TEXT NOT NULL,mid INTEGER NOT NULL,suspended INTEGER NOT NULL DEFAULT 0,
  retired INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS private_context(
+ source TEXT NOT NULL,mid INTEGER NOT NULL,parent INTEGER NOT NULL,stamp TEXT NOT NULL,
+ retired INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS album_parts(
  source TEXT, part INTEGER, mid INTEGER, PRIMARY KEY(source,part),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
@@ -276,7 +280,9 @@ def _enqueue(db, source, mid=None):
         SELECT p.source,p.mid FROM posts p JOIN sources s ON s.id=p.source
         WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until
         AND NOT EXISTS(SELECT 1 FROM private_posts x WHERE x.source=p.source
-                       AND x.mid=p.mid AND (x.suspended OR x.retired))"""
+                       AND x.mid=p.mid AND (x.suspended OR x.retired))
+        AND NOT EXISTS(SELECT 1 FROM private_context x WHERE x.source=p.source
+                       AND x.mid=p.mid AND x.retired)"""
         + (" AND p.mid=?" if mid is not None else "")
         + " RETURNING mid",
         (source, mid) if mid is not None else (source,),
@@ -313,6 +319,7 @@ def ingest(db, source, mid, published, body, revision, *, kind):
     )
     if changed.rowcount:
         db.execute("DELETE FROM private_posts WHERE source=? AND mid=?", (source, mid))
+        db.execute("DELETE FROM private_context WHERE source=? AND mid=?", (source, mid))
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
         if (
             corrected
@@ -326,13 +333,22 @@ def ingest(db, source, mid, published, body, revision, *, kind):
 
 def retire_private(db, source, mid, key, stamp):
     """A verified, already paid input with no surviving context cannot be bought again."""
+    if not db.execute(
+        """SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
+           WHERE a.id=? AND a.stamp=? AND c.state='ok' AND c.cost IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM cloud_cache WHERE id=a.id AND stamp=a.stamp)""",
+        (key, stamp),
+    ).fetchone():
+        return False
     changed = db.execute(
-        """UPDATE private_posts SET retired=1 WHERE source=? AND mid=? AND NOT suspended
-        AND EXISTS(SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
-                   WHERE a.id=? AND a.stamp=? AND c.state='ok' AND c.cost IS NOT NULL)
-        AND NOT EXISTS(SELECT 1 FROM cloud_cache WHERE id=? AND stamp=?)""",
-        (source, mid, key, stamp, key, stamp),
+        "UPDATE private_posts SET retired=1 WHERE source=? AND mid=? AND NOT suspended",
+        (source, mid),
     )
+    if not changed.rowcount:
+        changed = db.execute(
+            "UPDATE private_context SET retired=1 WHERE source=? AND mid=? AND stamp=?",
+            (source, mid, stamp),
+        )
     if not changed.rowcount:
         return False
     db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
@@ -350,6 +366,21 @@ def suspend_private(db, source):
     if not mids:
         return
     keys = [(source, mid) for mid in mids]
+    # Retain only the proof of a paid dependency before the job trigger clears its cache.
+    db.execute(
+        """INSERT OR IGNORE INTO private_context(source,mid,parent,stamp)
+           SELECT c.source,c.mid,c.parent,c.stamp FROM cloud_cache c
+           JOIN private_posts x ON x.source=c.source AND x.mid=c.parent
+           JOIN cloud_attempts a ON a.id=c.id AND a.stamp=c.stamp
+           JOIN calls t ON t.id=a.request
+           WHERE c.source=? AND x.suspended AND t.state='ok' AND t.cost IS NOT NULL""",
+        (source,),
+    )
+    db.execute(
+        """DELETE FROM cloud_topics WHERE source=? AND mid IN
+           (SELECT mid FROM private_context WHERE source=?)""",
+        (source, source),
+    )
     db.executemany("DELETE FROM jobs WHERE source=? AND mid=?", keys)
     db.executemany("DELETE FROM cloud_cache WHERE source=? AND (mid=? OR parent=?)",
                    ((source, mid, mid) for mid in mids))
