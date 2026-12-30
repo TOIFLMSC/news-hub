@@ -29,6 +29,7 @@ GET = re.compile(
 POST = re.compile(
     r"/api/(?:settings/(?:budget|categorization/rollback)|resume|exclude|decision|compose|send|emoji/custom|story/preview"
     r"|forward/(?:preview|confirm|status)|pilot/(?:topic|not-ad|bookmark|time|split)"
+    r"|origin/(?:open|preview)|subscription/(?:preview|confirm)"
     r"|(?:read-all|open)/-?\d+|(?:visible|sponsor|menu|reactions|buttons)/-?\d+/\d+)"
 )
 MEDIA = re.compile(r"/media/(?:avatar/[\w-]+/[\w.-]+|(?:download/)?-?\d+/\d+)")

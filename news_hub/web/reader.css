@@ -219,6 +219,11 @@ aside #list{min-height:0}
 .origin button,.origin b,.origin small{color:var(--blue);font-size:14px;max-width:100%;overflow-wrap:anywhere}
 .origin button,.origin b{display:flex;align-items:center;gap:6px;font-weight:650;padding:2px 0}
 .origin button:hover{text-decoration:underline}
+.origin button:has(small){min-height:44px;flex-wrap:wrap}
+#bar .subscription{color:var(--blue);min-height:44px;padding:0 5px;font-size:13px}
+#picker .originPost{overflow-y:auto;overscroll-behavior:contain;flex:1;margin:0 10px}
+#picker .originPost .actionSummary{display:block;color:var(--blue)}
+#pickerBody>.primary,#pickerBody>.dangerOption,#pickerBody>.cancelOption{min-height:44px}
 blockquote{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:inherit}
 article a{color:#79caff;text-decoration:none}article a:hover{text-decoration:underline}
 article code{background:#0e16218f;border-radius:4px;white-space:pre-wrap;padding:1px 4px}

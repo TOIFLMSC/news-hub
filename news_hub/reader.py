@@ -298,12 +298,15 @@ class Reader:
         self.chat_lock = asyncio.Lock()
         self.preview_slots = asyncio.Semaphore(2)
         self.rich_slots = asyncio.Semaphore(3)
+        self.cloud = None
         self.clear()
 
     def clear(self):
         from .forward import Forwards
+        from .origins import Origins
 
         self.forwards = Forwards(self)
+        self.origins = Origins(self)
         self.dialogs = Dialogs(self)
         self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
@@ -708,6 +711,7 @@ class Reader:
         ).fetchone()
         if album and album[0] != mid:
             store.invalidate_prompt(db, src, album[0])
+        store.invalidate_origin(db, src, album[0] if album else mid)
         return album
 
     def changed_content(self, cid, mid):
@@ -1037,10 +1041,15 @@ class Reader:
         forward = None
         if info:
             origin = info["origin"]
-            forward = self.dialogs.author(origin) or {"name": "Скрытый источник"}
+            forward = self.dialogs.author(origin) or {
+                "name": "Канал" if origin["@type"] == "messageOriginChannel" else "Скрытый источник"
+            }
             forward["person"] = origin["@type"] in ("messageOriginUser", "messageOriginHiddenUser")
             if origin["@type"] == "messageOriginChannel" and origin.get("message_id"):
-                forward = dict(forward, chat=str(origin["chat_id"]), mid=str(origin["message_id"]))
+                forward = dict(
+                    forward, chat=str(origin["chat_id"]), mid=str(origin["message_id"]),
+                    ref=self.origins.reference(parts),
+                )
             signature = origin.get("author_signature")
             if signature:
                 forward = dict(forward, signature=signature)
@@ -1282,6 +1291,12 @@ class Reader:
 
     async def sync(self):
         while self.tg.state == "ready" and not self.tg.stopping:
+            try:
+                await self.origins.check_pending()
+            except TelegramError as exc:
+                if exc.code in (401, 429):
+                    await asyncio.sleep(60)
+                    continue
             now = time.monotonic()
             cid = min(self.due, key=self.due.get, default=None)
             if cid is None or self.due[cid] > now:
@@ -1411,6 +1426,8 @@ class Reader:
                 break
             processed += 1
             key = pilot.token(r["source"], r["mid"], r["revision"])
+            if r["context_stamp"]:
+                key = pilot.token(key, r["context_stamp"])
             chat = self.chats.get(int(r["source"]))
             if chat and (chat.get("protected") or not chat["channel"]):
                 continue
@@ -1418,6 +1435,7 @@ class Reader:
                 continue
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
+            meta[key]["key"] = key
             if topics and r["topic"]:
                 meta[key]["broadTopic" if r["broad"] else "topic"] = r["topic"]
             if ads and r["not_ad"]:
@@ -1433,7 +1451,13 @@ class Reader:
                 if max(p.get("edit_date") or p["date"] for p in parts) == r["revision"] and all(
                     eligible(p) for p in parts
                 ):
-                    fresh[key] = combined(parts)
+                    text = combined(parts)
+                    if r["context_stamp"]:
+                        if not self.cloud or interactions.message_stamp(parts) != r["context_stamp"]:
+                            continue
+                        summary = self.cloud.cipher.decrypt(r["context_data"]).decode()
+                        text = "\n".join(filter(None, (text, summary)))
+                    fresh[key] = text
             except TelegramError as exc:
                 if exc.code in (401, 429):
                     raise

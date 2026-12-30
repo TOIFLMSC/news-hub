@@ -1,0 +1,329 @@
+"""Synthetic TDLib and billing fixtures for original-channel subscriptions."""
+
+import asyncio
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+from PIL import Image
+
+from news_hub import cloud, pilot, store, vision_source
+from news_hub.api import create_app
+from news_hub.reader import window_id
+
+
+def post(cid, mid, text):
+    return {
+        "chat_id": cid, "id": mid, "date": 200 + mid, "is_channel_post": True,
+        "can_be_saved": True, "content": {"@type": "messageText", "text": {"text": text}},
+    }
+
+
+class Origins(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "news.sqlite3"
+        store.migrate(self.path)
+        self.tg = SimpleNamespace(path=self.path, state="ready", call=self.call, me=1)
+        self.app = create_app(self.path, "synthetic", self.tg)
+        self.r = self.tg.reader_state
+        self.r.opened = -20
+        self.o = self.r.origins
+        self.role = "Left"
+        self.hidden = False
+        self.public = True
+        self.visible = True
+        self.join = "chatJoinResultSuccess"
+        self.ops = []
+        self.paid = []
+        self.posts = {
+            (-20, 1): post(-20, 1, "Копия"),
+            (-10, 1): post(-10, 1, "Точный оригинал"),
+            (-10, 2): post(-10, 2, "Соседний пост"),
+            (-10, 3): post(-10, 3, "Новое"),
+        }
+        self.posts[-20, 1]["forward_info"] = {
+            "origin": {"@type": "messageOriginChannel", "chat_id": -10, "message_id": 1}
+        }
+        self.r.remember(self.chat(-20))
+        self.ref = self.r.bundle([self.posts[-20, 1]])["forwarded"]["ref"]
+        with store.transaction(self.path) as db:
+            store.bind_owner(db, "1")
+            db.execute("INSERT INTO cloud_control VALUES(1,'batch',1,1,0)")
+            db.execute("""INSERT INTO calls(id,kind,month,model,started,frames,reserved,state,cost,sent)
+                        VALUES('earlier','feed',strftime('%Y-%m','now'),'old',1,0,200,'ok',100,1)""")
+        self.config = {
+            "key": "test", "batch": "batch", "storage": Fernet.generate_key().decode(),
+            "instructions": "topic",
+        }
+        self.runner = self.app.state.cloud = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+
+    def chat(self, cid):
+        main = {"@type": "chatListMain"}
+        listed = cid == -20 or (self.role != "Left" and not self.hidden and self.visible)
+        return {
+            "id": cid, "type": {"@type": "chatTypeSupergroup", "is_channel": True,
+                                 "supergroup_id": -cid},
+            "title": "А" if cid == -10 else "Б", "last_read_inbox_message_id": 2,
+            "unread_count": 1, "chat_lists": [main] if listed else [],
+            "positions": [{"list": main, "order": "100"}] if listed else [],
+        }
+
+    async def call(self, op, **args):
+        cid = args.get("chat_id")
+        if op == "getChat":
+            return self.chat(cid)
+        if op == "getSupergroup":
+            return {
+                "id": args["supergroup_id"], "is_channel": True,
+                "status": {"@type": "chatMemberStatus" + self.role},
+                "usernames": {"active_usernames": ["example"]} if self.public else None,
+                "is_hidden_from_chat_lists": self.hidden,
+            }
+        if op == "getMessage":
+            return self.posts[cid, args["message_id"]]
+        if op == "getChatHistory":
+            return {"messages": [m for (c, _), m in self.posts.items() if c == cid]}
+        self.ops.append(op)
+        if op == "joinChat":
+            if self.join == "chatJoinResultSuccess":
+                self.role = "Member"
+            return {"@type": self.join, "chat_id": cid}
+        if op == "toggleChatIsHiddenFromChatLists":
+            self.hidden = args["is_hidden_from_chat_lists"]
+            return {"@type": "chatJoinResultSuccess", "chat_id": cid}
+        if op == "leaveChat":
+            self.role = "Left"
+            return {"@type": "ok"}
+        raise AssertionError(op)
+
+    def send(self, credential, body):
+        self.paid.append(body["model"])
+        photos = len(body["input"][0]["content"]) - 1
+        output = {
+            "category": "science", "uncertain": False,
+            "media_summary": "Схема орбиты" if photos else "",
+            "evidence": ["photo" if photos else "text"],
+            "images": [
+                {"index": i + 1, "facts": "Орбита", "illegible": False} for i in range(photos)
+            ],
+        }
+        return 200, {
+            "model": body["model"], "status": "completed",
+            "usage": {"input_tokens": 100, "output_tokens": 100, "total_tokens": 200},
+            "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": json.dumps(output)}
+            ]}],
+        }
+
+    async def preview(self):
+        await self.r.decide(-20, 1, "like")
+        return await self.o.preview("owner", ref=self.ref)
+
+    async def test_original_is_scoped_and_read_only(self):
+        self.assertNotIn(-10, self.r.chats)
+        forwarded = self.r.bundle([self.posts[-20, 1]])["forwarded"]
+        self.assertEqual(forwarded["name"], "Канал")
+        self.assertTrue(forwarded["ref"])
+        view = await self.o.open(self.ref)
+        self.assertEqual(view["message"]["body"], "Точный оригинал")
+        self.assertEqual(view["name"], "А")
+        self.assertFalse(view["subscribed"])
+        self.assertEqual(self.r.opened, -20)
+        self.assertFalse(self.ops)
+        with self.assertRaises(HTTPException):
+            self.o.check_media(view["media"], -10, 2)
+        token = window_id.set("another")
+        try:
+            with self.assertRaises(HTTPException):
+                await self.o.open(self.ref)
+        finally:
+            window_id.reset(token)
+        self.posts[-20, 1]["forward_info"]["origin"]["message_id"] = 2
+        with self.assertRaises(HTTPException):
+            await self.o.open(self.ref)
+        with self.assertRaises(HTTPException):
+            await self.o.open("x" * 32)
+
+    async def test_confirmation_and_unread_queue(self):
+        result = await self.preview()
+        self.assertEqual(result["action"], "link")
+        self.assertEqual(self.ops, [])
+        outcomes = await asyncio.gather(
+            self.o.confirm("owner", result["ticket"]),
+            self.o.confirm("owner", result["ticket"]), return_exceptions=True,
+        )
+        self.assertEqual(outcomes[0]["state"], "linked")
+        self.assertIsInstance(outcomes[1], HTTPException)
+        self.assertEqual(self.ops, ["joinChat"])
+        await self.r.scan(-10)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                {tuple(row) for row in db.execute("SELECT source,mid FROM ratings")},
+                {("-20", 1), ("-10", 1)},
+            )
+            self.assertEqual(
+                {tuple(row) for row in db.execute("SELECT source,mid FROM jobs")},
+                {("-10", 1), ("-10", 3)},
+            )
+            self.assertEqual(db.execute("SELECT read_until FROM sources WHERE id='-10'").fetchone()[0], 2)
+            self.assertEqual(len(pilot.examples(db, True, 0)), 1)
+            store.read_to(db, "-10", 3)
+            store.mark(db, "-10", 1)
+            self.assertEqual(len(vision_source.candidates(db, "feed", self.r)), 1)
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.TEXT])
+        self.assertEqual((await self.preview())["state"], "linked")
+        self.assertEqual(self.ops, ["joinChat"])
+
+    async def test_archived_channel_is_already_visible(self):
+        self.role = "Member"
+        self.visible = False
+        chat = self.chat
+
+        def archived(cid):
+            result = chat(cid)
+            if cid == -10:
+                archive = {"@type": "chatListArchive"}
+                result["chat_lists"] = [archive]
+                result["positions"] = [{"list": archive, "order": "123"}]
+            return result
+
+        self.chat = archived
+        result = await self.preview()
+        self.assertTrue(result["visible"])
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "linked")
+        self.assertEqual(self.ops, [])
+
+    async def test_pending_then_restart_and_hidden_channel(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "pending")
+        self.assertEqual((await self.preview())["state"], "pending")
+        self.assertNotIn(-10, self.r.active)
+        self.r.clear()
+        self.r.active.add(-20)
+        self.role, self.hidden = "Member", True
+        await self.r.origins.check_pending()
+        self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
+        self.assertIn(-10, self.r.active)
+        self.assertIsNone(self.r.origins.request(-10))
+
+    async def test_changed_while_waiting_does_not_rate_other_contents(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.role = "Member"
+        self.posts[-10, 1]["content"]["text"]["text"] = "Другая публикация"
+        await self.o.check_pending()
+        self.assertNotIn(-10, self.r.active)
+        self.assertIsNone(self.o.request(-10))
+        self.assertEqual(self.ops, ["joinChat"])
+
+    async def test_already_paid_original_reuses_cache(self):
+        self.role = "Member"
+        self.r.remember(self.chat(-10))
+        self.r.active.add(-10)
+        self.r.checked.add(-10)
+        with store.transaction(self.path) as db:
+            store.read_to(db, "-10", 0)
+            db.execute("UPDATE sources SET active=1")
+            store.ingest(db, "-10", 1, 201, "Точный оригинал", 201, kind="channel")
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.TEXT])
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.TEXT])
+        self.assertEqual(self.ops, [])
+        with store.transaction(self.path) as db:
+            self.assertEqual(len(cloud.pending_receipts(db)), 1)
+            self.assertFalse(db.execute("SELECT 1 FROM origin_work").fetchone())
+
+    async def test_budget_blocks_new_charge_and_keeps_original_job(self):
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.r.checked.add(-10)
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_budget SET cents=0")
+        await self.runner.wave()
+        self.assertEqual(self.paid, [])
+        with store.transaction(self.path) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM origin_work").fetchone())
+        self.r.changed_content(-10, 1)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_work").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM origin_links").fetchone())
+
+    async def test_conflict_and_absent_in_chat_list(self):
+        self.role = "Member"
+        await self.r.decide(-10, 1, "dislike")
+        self.assertEqual((await self.preview())["state"], "conflict")
+        self.assertEqual(self.ops, [])
+        with store.transaction(self.path) as db:
+            store.rate(db, "-10", 1, None)
+        self.visible = False
+        result = await self.preview()
+        with self.assertRaises(HTTPException):
+            await self.o.confirm("owner", result["ticket"])
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_links").fetchone())
+        self.assertEqual(self.ops, [])
+
+    async def test_leave_private_only_after_confirmation(self):
+        self.r.opened = -10
+        self.role = "Administrator"
+        self.assertEqual((await self.o.preview("owner", source=-10))["state"], "managed")
+        self.role, self.public = "Member", False
+        await self.r.decide(-10, 1, "like")
+        result = await self.o.preview("owner", source=-10)
+        self.assertTrue(result["private"])
+        self.assertEqual(result["action"], "leave")
+        with self.assertRaises(HTTPException):
+            await self.o.confirm("other", result["ticket"])
+        self.assertEqual(self.ops, [])
+        result = await self.o.preview("owner", source=-10)
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "left")
+        self.assertEqual(self.ops, ["leaveChat"])
+        self.assertNotIn(-10, self.r.active)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='-10'").fetchone())
+
+    async def test_photo_album_cached_or_unread_once(self):
+        photo = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(photo, "JPEG")
+        for mid in (1, 2):
+            self.posts[-10, mid].update(
+                media_album_id="11",
+                content={"@type": "messagePhoto", "photo": {"sizes": [
+                    {"type": "x", "width": 20, "height": 20,
+                     "photo": {"id": mid, "size": len(photo.getvalue())}}
+                ]}},
+            )
+        self.r.chunk = AsyncMock(return_value=photo.getvalue())
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.r.checked.add(-10)
+        self.r.vision_proofs.clear()
+        self.runner = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+        await self.runner.wave()
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.PHOTO])
+        self.assertEqual(self.r.chunk.await_count, 2)
+        examples = await self.r.examples(set(), semantic=True)
+        self.assertEqual(list(examples["texts"].values()), ["Схема орбиты"])
+        self.assertEqual(list(examples["labels"].values()), ["like"])
+        with store.transaction(self.path) as db:
+            row = db.execute("SELECT data FROM origin_context").fetchone()
+            self.assertNotIn("Схема".encode(), row[0])
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+            self.assertEqual(len(cloud.pending_receipts(db)), 1)

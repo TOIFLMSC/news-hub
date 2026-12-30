@@ -1,0 +1,444 @@
+"""Resolve Telegram forwards and apply an explicitly confirmed channel subscription."""
+
+import asyncio
+import secrets
+import time
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, Field
+
+from . import store
+from .dialogs import forum_id
+from .forward import fingerprint, owner
+from .interactions import message_stamp, paid_post
+from .reader import channel, eligible, original, window_id
+from .telegram import TelegramError
+
+
+class Reference(BaseModel, extra="forbid"):
+    ref: str = Field(pattern=r"^[\w-]{32}$")
+
+
+class Channel(BaseModel, extra="forbid"):
+    source: int = Field(lt=0, gt=-(2**53))
+
+
+@dataclass(frozen=True)
+class Forward:
+    source: int
+    mid: int
+    target: int
+    origin: int
+    proof: str
+
+
+def require(condition, why="Публикация или доступ изменились. Открой её снова."):
+    if not condition:
+        raise HTTPException(409, why)
+
+
+def forwarded(parts):
+    origins = [
+        (part.get("forward_info") or {}).get("origin") or {} for part in parts
+    ]
+    links = [
+        (o["chat_id"], o["message_id"])
+        for o in origins
+        if o.get("@type") == "messageOriginChannel" and o.get("chat_id") and o.get("message_id")
+    ]
+    if not links or len(links) != len(parts) or len({cid for cid, _ in links}) != 1:
+        return None
+    cid, mid = links[0]
+    if cid >= 0 or mid <= 0:
+        return None
+    proof = fingerprint([message_stamp(parts), links]).hex()
+    return Forward(parts[-1]["chat_id"], parts[-1]["id"], cid, mid, proof)
+
+
+class Origins:
+    def __init__(self, reader):
+        self.r = reader
+        self.refs = {}
+        self.tickets = {}
+        self.media = {}
+        self.lock = asyncio.Lock()
+        self.next_check = 0
+        self.cursor = ""
+
+    @staticmethod
+    def issue(cache, value, timeout):
+        if len(cache) >= 4096:
+            cache.pop(next(iter(cache)))
+        token = secrets.token_urlsafe(24)
+        cache[token] = (time.monotonic() + timeout, window_id.get(), value)
+        return token
+
+    @staticmethod
+    def get(cache, token, *, consume=False):
+        item = cache.get(token)
+        require(item and item[0] > time.monotonic() and item[1] == window_id.get())
+        if consume:
+            del cache[token]
+        return item[2]
+
+    def reference(self, parts):
+        link = forwarded(parts)
+        if link:
+            return self.issue(self.refs, link, 3600)
+
+    def check_media(self, ref, cid, mid):
+        source, stamps, version = self.get(self.media, ref)
+        require(
+            cid == source and mid in stamps and cid not in self.r.blocked
+            and self.r.content_versions.get(cid, 0) == version
+        )
+        return stamps[mid]
+
+    async def parts(self, cid, mid):
+        msg = await self.r.message(cid, mid)
+        require(msg["chat_id"] == cid and msg["id"] == mid)
+        parts = await self.r.parts(msg)
+        require(
+            0 < len(parts) <= 10 and all(
+                p["chat_id"] == cid and not p.get("restriction_info")
+                and not p.get("self_destruct_type") for p in parts
+            )
+        )
+        return parts
+
+    def liked(self, db, link):
+        return db.execute(
+            """SELECT p.revision FROM ratings r JOIN posts p USING(source,mid,revision)
+            JOIN sources s ON s.id=p.source WHERE source=? AND mid=? AND r.label='like'
+            AND s.active AND NOT s.excluded""", (str(link.source), link.mid)
+        ).fetchone()
+
+    async def verify(self, link, *, like=False, background=False):
+        r = self.r
+        if background:
+            chat = await r.chat(link.source)
+            require(chat["id"] == link.source and channel(chat))
+        require(link.source not in r.blocked and link.source in r.chats)
+        require(background or r.opened == link.source or link.source in r.active)
+        parts = await self.parts(link.source, link.mid)
+        require(forwarded(parts) == link)
+        if like:
+            require(all(eligible(p) for p in parts))
+            with store.transaction(r.path) as db:
+                rating = self.liked(db, link)
+                require(rating and rating[0] == max(p.get("edit_date") or p["date"] for p in parts))
+        elif link.source == r.opened and r.topic:
+            require(all(forum_id(p) == r.topic for p in parts))
+        elif link.source != r.opened:
+            require(link.source in r.checked)
+
+    async def membership(self, cid):
+        r = self.r
+        chat = await r.chat(cid)
+        kind = chat["type"]
+        require(chat["id"] == cid and channel(chat) and kind["@type"] == "chatTypeSupergroup")
+        gid = kind["supergroup_id"]
+        group = await r.call("getSupergroup", supergroup_id=gid)
+        require(group["id"] == gid and group.get("is_channel") and not group.get("restriction_info"))
+        status = group["status"]
+        role = status["@type"].removeprefix("chatMemberStatus")
+        require(role in ("Member", "Administrator", "Creator", "Left"))
+        require(status.get("is_member", True))
+        public = bool((group.get("usernames") or {}).get("active_usernames"))
+        hidden = group.get("is_hidden_from_chat_lists", False)
+        visible = not hidden and any(
+            key in r.chat_lists(cid) and r.chats[cid]["positions"].get(key)
+            for key in ("main", "archive")
+        )
+        return chat, role, public, hidden, visible
+
+    async def target(self, link):
+        parts = await self.parts(link.target, link.origin)
+        require(all(p.get("is_channel_post") for p in parts))
+        return parts
+
+    async def open(self, ref):
+        link = self.get(self.refs, ref)
+        await self.verify(link)
+        chat, role, public, _, visible = await self.membership(link.target)
+        require(role != "Left" or public)
+        parts = await self.target(link)
+        r = self.r
+        mid = parts[-1]["id"]
+        with store.transaction(r.path) as db:
+            label = db.execute(
+                "SELECT label FROM ratings WHERE source=? AND mid=?", (str(link.target), mid)
+            ).fetchone()
+        item = r.bundle(parts)
+        media = self.issue(self.media, (
+            link.target, {p["id"]: message_stamp([p]) for p in parts},
+            r.content_versions.get(link.target, 0)
+        ), 900)
+        return {
+            "name": chat["title"], "source": str(link.target), "message": item,
+            "label": label[0] if label else None, "media": media,
+            "subscribed": role != "Left", "visible": visible,
+            "active": link.target in r.active,
+        }
+
+    def request(self, cid):
+        with store.transaction(self.r.path) as db:
+            return db.execute("SELECT * FROM origin_requests WHERE target=?", (str(cid),)).fetchone()
+
+    async def preview(self, who, *, ref=None, source=None):
+        link = self.get(self.refs, ref) if ref else None
+        if link:
+            await self.verify(link, like=True)
+            cid = link.target
+        else:
+            cid = source
+            require(cid == self.r.opened and not self.r.topic)
+        chat, role, public, hidden, visible = await self.membership(cid)
+        name = chat["title"]
+        pending = self.request(cid)
+        if pending and role == "Left":
+            return {"name": name, "state": pending["state"]}
+        if link:
+            require(cid not in self.r.excluded, "Канал исключён из разбора. Верни его в разбор.")
+            require(role != "Left" or public, "Канал доступен только по приглашению.")
+            require(not chat.get("has_protected_content"), "Канал недоступен для разбора.")
+            parts = await self.target(link)
+            stamp = message_stamp(parts)
+            with store.transaction(self.r.path) as db:
+                require(all(eligible(p) and not paid_post(p) for p in parts))
+                previous = db.execute(
+                    "SELECT label FROM ratings WHERE source=? AND mid=?",
+                    (str(cid), parts[-1]["id"]),
+                ).fetchone()
+                if previous and previous[0] != "like":
+                    return {"name": name, "state": "conflict"}
+                if db.execute(
+                    """SELECT 1 FROM origin_links WHERE (source,mid,target,original)=(?,?,?,?)""",
+                    (str(link.source), link.mid, str(cid), parts[-1]["id"]),
+                ).fetchone():
+                    return {"name": name, "state": "linked"}
+            action = "link"
+        else:
+            stamp = None
+            if role == "Left":
+                require(public, "Канал доступен только по приглашению.")
+                action = "join"
+            elif hidden:
+                action = "show"
+            elif role == "Member":
+                action = "leave"
+            else:
+                return {"name": name, "state": "managed"}
+        ticket = self.issue(self.tickets, (who, cid, link, action, role, stamp, name), 180)
+        return {
+            "ticket": ticket, "action": action, "name": name, "private": not public,
+            "subscribed": role != "Left", "visible": visible,
+        }
+
+    async def confirm(self, who, ref):
+        async with self.lock:
+            actor, cid, link, action, before, stamp, name = self.get(
+                self.tickets, ref, consume=True
+            )
+            require(who == actor)
+            if link:
+                await self.verify(link, like=True)
+                require(cid not in self.r.excluded)
+            else:
+                require(cid == self.r.opened and not self.r.topic)
+            chat, role, public, hidden, visible = await self.membership(cid)
+            require(name == chat["title"])
+            if action == "leave":
+                require(role == before == "Member")
+                result = await self.r.call("leaveChat", chat_id=cid)
+                require(result["@type"] == "ok")
+                self.r.revoke(cid)
+                _, role, _, _, _ = await self.membership(cid)
+                require(role == "Left", "Telegram ещё не подтвердил выход из канала.")
+                return self.result("left")
+            require(role != "Left" or (before == "Left" and public))
+            if link:
+                parts = await self.target(link)
+                require(stamp == message_stamp(parts))
+                self.check_rating(link, parts)
+            if role == "Left":
+                pending = self.request(cid)
+                if pending:
+                    return self.result(pending["state"])
+                self.save_request(cid, link, "checking", stamp)
+                try:
+                    reply = await self.r.call("joinChat", chat_id=cid)
+                except TelegramError as exc:
+                    if exc.code in (400, 403, 404, 429):
+                        self.delete_request(cid)
+                    raise
+                state = self.join_state(cid, link, reply, stamp)
+                if state:
+                    return self.result(state)
+                chat, role, public, hidden, visible = await self.membership(cid)
+            require(role != "Left", "Telegram ещё не подтвердил подписку.")
+            if hidden:
+                reply = await self.r.call(
+                    "toggleChatIsHiddenFromChatLists", chat_id=cid,
+                    is_hidden_from_chat_lists=False,
+                )
+                state = self.join_state(cid, link, reply, stamp)
+                if state:
+                    return self.result(state)
+                chat, role, public, hidden, visible = await self.membership(cid)
+            require(role != "Left" and visible, "Канал ещё не появился в чатах Telegram.")
+            if link:
+                await self.verify(link, like=True)
+                parts = await self.target(link)
+                require(stamp == message_stamp(parts))
+                chat, role, _, _, visible = await self.membership(cid)
+                require(role != "Left" and visible)
+                return self.apply(chat, link, parts)
+            self.delete_request(cid)
+            return self.result("subscribed")
+
+    def result(self, state):
+        return {"state": state, "sources": len(self.r.active)}
+
+    def save_request(self, cid, link, state, stamp):
+        with store.transaction(self.r.path) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO origin_requests VALUES(?,?,?,?,?,?,?,?)",
+                (str(cid), state, str(link.source) if link else None, link.mid if link else None,
+                 link.origin if link else None, link.proof if link else None, stamp, int(time.time())),
+            )
+
+    def delete_request(self, cid):
+        with store.transaction(self.r.path) as db:
+            db.execute("DELETE FROM origin_requests WHERE target=?", (str(cid),))
+
+    def join_state(self, cid, link, reply, stamp):
+        kind = reply.get("@type")
+        if kind == "chatJoinResultSuccess":
+            require(reply.get("chat_id") == cid)
+            return None
+        if kind == "chatJoinResultDeclined":
+            self.delete_request(cid)
+            return "declined"
+        state = {
+            "chatJoinResultRequestSent": "pending",
+            "chatJoinResultGuardBotApprovalRequired": "guard",
+        }.get(kind)
+        require(state, "Telegram не подтвердил подписку.")
+        self.save_request(cid, link, state, stamp)
+        return state
+
+    def check_rating(self, link, parts, db=None):
+        if db is None:
+            with store.transaction(self.r.path) as conn:
+                return self.check_rating(link, parts, conn)
+        require(self.liked(db, link))
+        require(all(eligible(p) and not paid_post(p) for p in parts))
+        previous = db.execute(
+            "SELECT label FROM ratings WHERE source=? AND mid=?", (str(link.target), parts[-1]["id"])
+        ).fetchone()
+        require(not previous or previous[0] == "like", "Оригинал уже оценён иначе.")
+
+    def apply(self, chat, link, parts):
+        cid, mid = link.target, parts[-1]["id"]
+        src = str(cid)
+        r = self.r
+        require(cid not in r.excluded and cid not in r.blocked)
+        require(cid == chat["id"] and not chat.get("has_protected_content"))
+        stamp = message_stamp(parts)
+        with store.transaction(r.path) as db:
+            self.check_rating(link, parts, db)
+            require(store.room(db, r.path), "Недостаточно места для разбора.")
+            original(db, parts)
+            revision = max(p.get("edit_date") or p["date"] for p in parts)
+            require(db.execute(
+                "SELECT 1 FROM posts WHERE source=? AND mid=? AND revision=?",
+                (src, mid, revision),
+            ).fetchone())
+            ready = db.execute(
+                """SELECT 1 FROM origin_context WHERE source=? AND mid=? AND revision=? AND stamp=?
+                UNION SELECT 1 FROM origin_work WHERE source=? AND mid=? AND stamp=?""",
+                (src, mid, revision, stamp, src, mid, stamp),
+            ).fetchone()
+            store.rate(db, src, mid, "like", analyze=None if ready else stamp)
+            db.execute(
+                """INSERT OR REPLACE INTO origin_links VALUES(?,?,?,?,?,?)""",
+                (str(link.source), link.mid, self.liked(db, link)[0], src, mid, revision),
+            )
+            db.execute("DELETE FROM origin_requests WHERE target=?", (src,))
+            if chat.get("last_read_inbox_message_id") is not None:
+                store.read_to(db, src, chat["last_read_inbox_message_id"])
+            store._refresh(db)
+            db.execute("UPDATE pilot SET requested=1")
+        r.active.add(cid)
+        r.due[cid] = 0
+        return self.result("linked")
+
+    async def check_pending(self):
+        if self.lock.locked() or self.next_check > time.monotonic():
+            return
+        self.next_check = time.monotonic() + 60
+        with store.transaction(self.r.path) as db:
+            waiting = db.execute(
+                "SELECT * FROM origin_requests ORDER BY target<=?, target LIMIT 8",
+                (self.cursor,),
+            ).fetchall()
+        for row in waiting:
+            self.cursor = row["target"]
+            cid = int(row["target"])
+            async with self.lock:
+                if self.request(cid) != row:
+                    continue
+                try:
+                    chat, role, _, hidden, visible = await self.membership(cid)
+                    if role == "Left":
+                        continue
+                    link = None
+                    if row["source"]:
+                        link = Forward(
+                            int(row["source"]), row["mid"], cid, row["origin"], row["proof"]
+                        )
+                        await self.verify(link, like=True, background=True)
+                        parts = await self.target(link)
+                        require(message_stamp(parts) == row["original_stamp"])
+                        self.check_rating(link, parts)
+                    if hidden:
+                        require(self.request(cid) == row)
+                        reply = await self.r.call(
+                            "toggleChatIsHiddenFromChatLists", chat_id=cid,
+                            is_hidden_from_chat_lists=False,
+                        )
+                        if self.join_state(cid, link, reply, row["original_stamp"]):
+                            continue
+                        chat, role, _, _, visible = await self.membership(cid)
+                    if role != "Left" and visible:
+                        if link:
+                            require(self.request(cid) == row)
+                            self.apply(chat, link, parts)
+                        else:
+                            self.delete_request(cid)
+                except HTTPException:
+                    if self.request(cid) == row:
+                        self.delete_request(cid)
+                except TelegramError as exc:
+                    if exc.code in (401, 429):
+                        raise
+
+
+def register(app, reader):
+    @app.post("/api/origin/open")
+    async def open_origin(item: Reference):
+        return await reader().origins.open(item.ref)
+
+    @app.post("/api/origin/preview")
+    async def preview_origin(request: Request, item: Reference):
+        return await reader().origins.preview(owner(request), ref=item.ref)
+
+    @app.post("/api/subscription/preview")
+    async def preview_subscription(request: Request, item: Channel):
+        return await reader().origins.preview(owner(request), source=item.source)
+
+    @app.post("/api/subscription/confirm")
+    async def confirm_subscription(request: Request, item: Reference):
+        return await reader().origins.confirm(owner(request), item.ref)

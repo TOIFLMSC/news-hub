@@ -58,6 +58,44 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE TABLE IF NOT EXISTS worker_state(
  id INTEGER PRIMARY KEY CHECK(id=1), last_poll INTEGER);
 CREATE INDEX IF NOT EXISTS waiting ON jobs(pending,expires);
+-- A confirmed repost can request analysis of a rated, already read original.
+-- Keep this work off the timeline and out of the desktop ranking workset.
+CREATE TABLE IF NOT EXISTS origin_work(
+ source TEXT, mid INTEGER, stamp TEXT NOT NULL, PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS origin_context(
+ source TEXT, mid INTEGER, revision INTEGER NOT NULL, stamp TEXT NOT NULL,
+ data BLOB NOT NULL, PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS origin_links(
+ source TEXT, mid INTEGER, revision INTEGER NOT NULL,
+ target TEXT, original INTEGER, target_revision INTEGER NOT NULL, PRIMARY KEY(source,mid),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE,
+ FOREIGN KEY(target,original) REFERENCES posts ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS origin_targets ON origin_links(target,original);
+CREATE TABLE IF NOT EXISTS origin_requests(
+ target TEXT PRIMARY KEY, state TEXT NOT NULL, source TEXT, mid INTEGER, origin INTEGER,
+ proof TEXT, original_stamp TEXT, created INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS origin_changed AFTER UPDATE OF revision ON posts
+WHEN OLD.revision!=NEW.revision BEGIN
+ DELETE FROM origin_links WHERE (source,mid)=(OLD.source,OLD.mid)
+    OR (target,original)=(OLD.source,OLD.mid);
+ DELETE FROM origin_context WHERE (source,mid)=(OLD.source,OLD.mid);
+ DELETE FROM origin_requests WHERE (source,mid)=(OLD.source,OLD.mid);
+END;
+CREATE TRIGGER IF NOT EXISTS origin_excluded AFTER UPDATE OF active,excluded ON sources
+WHEN NOT NEW.active OR NEW.excluded BEGIN
+ DELETE FROM origin_links WHERE source=NEW.id OR target=NEW.id;
+ DELETE FROM origin_context WHERE source=NEW.id;
+ DELETE FROM origin_requests WHERE source=NEW.id OR target=NEW.id;
+END;
+CREATE VIEW IF NOT EXISTS cloud_work AS
+ SELECT p.source,p.mid,p.revision,w.stamp FROM jobs j JOIN posts p USING(source,mid)
+ JOIN sources s ON s.id=p.source LEFT JOIN origin_work w USING(source,mid)
+ WHERE s.active AND NOT s.excluded AND
+ ((NOT p.seen AND p.mid>s.read_until) OR
+  (w.stamp IS NOT NULL AND EXISTS(SELECT 1 FROM ratings r WHERE
+   (r.source,r.mid,r.revision)=(p.source,p.mid,p.revision) AND r.label='like')));
 -- Persist feed impressions until a Telegram inbox update confirms the boundary.
 CREATE TABLE IF NOT EXISTS feed_read_state(
  id INTEGER PRIMARY KEY CHECK(id=1), sent INTEGER NOT NULL DEFAULT 0);
@@ -326,6 +364,24 @@ def invalidate_prompt(db, source, mid):
     )
 
 
+def invalidate_origin(db, source, mid):
+    address = (source, mid)
+    removed = db.execute(
+        "DELETE FROM origin_links WHERE (source,mid)=(?,?) OR (target,original)=(?,?)",
+        (*address, *address),
+    ).rowcount
+    removed += db.execute(
+        "DELETE FROM origin_context WHERE source=? AND mid=?", address
+    ).rowcount
+    db.execute("DELETE FROM origin_requests WHERE source=? AND mid=?", address)
+    db.execute(
+        """DELETE FROM jobs WHERE (source,mid)=(?,?)
+        AND (source,mid) IN (SELECT source,mid FROM origin_work)""", address
+    )
+    if removed:
+        _refresh(db)
+
+
 def read_to(db, source, boundary):
     previous = db.execute("SELECT read_until FROM sources WHERE id=?", (source,)).fetchone()
     if previous and previous[0] is not None and previous[0] >= boundary:
@@ -336,7 +392,8 @@ def read_to(db, source, boundary):
         (source, boundary),
     )
     count = db.execute(
-        "SELECT count(*) FROM jobs WHERE source=? AND mid<=? AND score IS NULL", (source, boundary)
+        """SELECT count(*) FROM jobs WHERE source=? AND mid<=? AND score IS NULL
+        AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""", (source, boundary)
     ).fetchone()[0]
     if count:
         db.execute(
@@ -344,7 +401,10 @@ def read_to(db, source, boundary):
           ON CONFLICT(day) DO UPDATE SET read_before=read_before+excluded.read_before""",
             (count,),
         )
-    db.execute("DELETE FROM jobs WHERE source=? AND mid<=?", (source, boundary))
+    db.execute(
+        """DELETE FROM jobs WHERE source=? AND mid<=?
+        AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""", (source, boundary)
+    )
     compact(db, source)
     if not previous or previous[0] is None:
         _enqueue(db, source)
@@ -355,7 +415,10 @@ def mark(db, source, mid):
         "UPDATE posts SET seen=1,body='' WHERE source=? AND mid=?", (source, mid)
     ).rowcount:
         raise KeyError("unknown original")
-    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
+    db.execute(
+        """DELETE FROM jobs WHERE source=? AND mid=?
+        AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""", (source, mid)
+    )
 
 
 def retire_imported(db):
@@ -403,7 +466,9 @@ def _refresh(db):
     retire_imported(db)
 
 
-def rate(db, source, mid, label):
+def rate(db, source, mid, label, *, analyze=None):
+    if label != "like":
+        invalidate_origin(db, source, mid)
     if label is None:
         if db.execute("DELETE FROM ratings WHERE source=? AND mid=?", (source, mid)).rowcount:
             _refresh(db)
@@ -419,7 +484,19 @@ def rate(db, source, mid, label):
         raise ValueError("explicitly excluded channel")
     if not db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid)).rowcount:
         raise KeyError("unknown original")
-    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
+    if analyze:
+        db.execute("INSERT OR IGNORE INTO jobs(source,mid) VALUES(?,?)", (source, mid))
+        db.execute("INSERT OR REPLACE INTO origin_work VALUES(?,?,?)", (source, mid, analyze))
+        db.execute(
+            """UPDATE jobs SET score=NULL,model=NULL,pending=1,lease=NULL,expires=NULL
+            WHERE source=? AND mid=?""", (source, mid)
+        )
+        for table in ("workset", "staging", "predictions", "deferred_jobs", "cloud_topics"):
+            db.execute(f"DELETE FROM {table} WHERE source=? AND mid=?", (source, mid))
+    elif label != "like" or not db.execute(
+        "SELECT 1 FROM origin_work WHERE source=? AND mid=?", (source, mid)
+    ).fetchone():
+        db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
     if db.execute(
         """SELECT 1 FROM ratings JOIN posts USING(source,mid,revision)
                    WHERE source=? AND mid=? AND label=?""",

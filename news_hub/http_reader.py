@@ -156,9 +156,11 @@ def register(app, tg, access):
             raise HTTPException(409)
         return tg.reader_state
 
+    from . import origins
     from .forward import routes
 
     routes(app, reader)
+    origins.register(app, reader)
     interactions.register(app, reader)
 
     @app.get("/api/topics/{cid}")
@@ -364,24 +366,28 @@ def register(app, tg, access):
     @app.get("/media/{cid}/{mid}")
     async def attachment(
         request: Request, cid: int, mid: int, preview: bool = False, block: int = -1,
-        topic: int = 0, poster: bool = False, playback: str = "",
+        topic: int = 0, poster: bool = False, playback: str = "", origin: str = "",
     ):
         r = reader()
         if playback and (preview or poster or block >= 0):
             raise HTTPException(403)
-        if not playback and r.opened != cid and cid not in r.active:
+        if origin and (preview or block >= 0 or topic or playback):
+            raise HTTPException(403)
+        if not playback and not origin and r.opened != cid and cid not in r.active:
             raise HTTPException(403)
 
         epoch = r.playback_epoch.get(cid, 0)
 
         def check_scope():
             gallery.check_access(r, cid, epoch)
+            if origin:
+                return r.origins.check_media(origin, cid, mid)
             if playback:
                 gallery.check_playback(r, cid, mid, topic, playback)
             elif "hub_window" in request.scope or poster:
                 gallery.scoped(r, cid, topic)
 
-        check_scope()
+        stamp = check_scope()
         if block >= 0:
             m = await full_message(r, cid, mid, topic)
             content = rich.attachment(m, block)
@@ -393,6 +399,10 @@ def register(app, tg, access):
             if topic and forum_id(m) != topic:
                 raise HTTPException(403)
         check_scope()
+        if origin and (
+            m["chat_id"] != cid or m["id"] != mid or interactions.message_stamp([m]) != stamp
+        ):
+            raise HTTPException(409)
         if playback:
             gallery.verify_playback(m, cid, mid, topic, playback)
         if poster:

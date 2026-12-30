@@ -258,12 +258,19 @@ def stats(db):
 def examples(db, topics, offset, ads=False):
     return db.execute(
         """SELECT p.*,r.label,t.media,s.active,c.category topic,
+      x.stamp AS context_stamp,x.data AS context_data,
       b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_exceptions e USING(source,mid,revision)
+      LEFT JOIN origin_context x USING(source,mid,revision)
       WHERE (? OR r.label IS NOT 'ad')
+        AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
+          ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)
+          JOIN sources z ON z.id=o.source WHERE z.active AND NOT z.excluded
+          AND o.label='like' AND r.label='like'
+          AND (l.source,l.mid,l.revision)=(p.source,p.mid,p.revision))
         AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))
       ORDER BY p.source,p.mid LIMIT 256 OFFSET ?""",
         (ads, topics, ads, offset),

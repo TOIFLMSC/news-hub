@@ -64,6 +64,7 @@ def prepared(db, path, tg):
             """
         SELECT t.id,t.stamp FROM cloud_topics t JOIN jobs j USING(source,mid)
          JOIN cloud_cache c USING(id,stamp) WHERE c.created>?
+         AND (j.source,j.mid) NOT IN (SELECT source,mid FROM origin_work)
          AND (j.pending OR (SELECT requested FROM pilot)=1)
          ORDER BY j.pending DESC,c.created DESC LIMIT 4096""",
             (time.time() - TTL,),
@@ -75,6 +76,7 @@ def prepared(db, path, tg):
 class Cloud:
     def __init__(self, path, tg, config):
         self.path, self.tg = Path(path), tg
+        tg.reader_state.cloud = self
         self.batch = config["batch"]
         self.provider = config["key"]
         self.cipher = Fernet(config["storage"].encode("ascii"))
@@ -141,9 +143,7 @@ class Cloud:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
             if not db.execute(
-                """SELECT 1 FROM jobs JOIN posts USING(source,mid)
-                JOIN sources s ON s.id=source WHERE source=? AND mid=? AND revision=?
-                AND s.active AND NOT s.excluded AND NOT seen AND mid>s.read_until""",
+                "SELECT 1 FROM cloud_work WHERE source=? AND mid=? AND revision=?",
                 (*address, row["revision"]),
             ).fetchone():
                 return
@@ -338,6 +338,23 @@ class Cloud:
             if not row:
                 return False
             data = self.unpack(key, stamp, row[0])
+            selected = db.execute(
+                "SELECT stamp FROM origin_work WHERE source=? AND mid=?", address
+            ).fetchone()
+            if selected:
+                # A liked original is evidence for the profile, never a feed card.
+                # Keep only the encrypted description after retiring the paid job.
+                if data["summary"]:
+                    summary = self.cipher.encrypt(data["summary"].encode())
+                    db.execute(
+                        """INSERT OR REPLACE INTO origin_context
+                        SELECT source,mid,revision,?,? FROM posts WHERE source=? AND mid=?""",
+                        (selected[0], summary, *address),
+                    )
+                    store._refresh(db)
+                    db.execute("UPDATE pilot SET requested=1")
+                db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
+                return True
             if not old or old[0] != stamp:
                 db.execute(
                     """INSERT OR REPLACE INTO cloud_topics SELECT source,mid,revision,?,?,?
@@ -424,7 +441,7 @@ class Cloud:
                     continue
                 work.append((key, (row["source"], row["mid"]), metadata_only))
         # Revalidate existing results before scheduling another paid call.
-        work.sort(key=lambda job: job[0] not in cached)
+        work.sort(key=lambda job: (not jobs[job[0]]["expected_stamp"], job[0] not in cached))
         # Bound memory use during image decoding. No writer lock across network I/O.
         advanced = False
         for i in range(0, min(len(work), 32), 2):

@@ -551,7 +551,8 @@ def register(app, path, tg):
             valid = checked()
             db.execute(
                 """INSERT INTO workset SELECT source,mid FROM jobs
-                WHERE ? IS NULL OR source IN (SELECT value FROM json_each(?))""",
+                WHERE (? IS NULL OR source IN (SELECT value FROM json_each(?)))
+                AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""",
                 (valid, valid),
             )
             # Keep old scores visible. Jobs outside the verified snapshot must not
@@ -561,6 +562,7 @@ def register(app, path, tg):
                 # Only successful publication acknowledges this request.
                 db.execute("UPDATE pilot SET requested=1")
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
+                          WHERE (source,mid) NOT IN (SELECT source,mid FROM origin_work)
                           EXCEPT SELECT source,mid FROM workset""")
             prepared = item.prepared if "prepared" in item.model_fields_set else None
             if cloud.enabled(db):
