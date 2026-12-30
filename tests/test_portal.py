@@ -494,11 +494,14 @@ class AccessTests(unittest.TestCase):
         self.request(url, 206, Range="bytes=0-2", **a)
 
     def test_video_poster_and_playback_after_switch(self):
-        tg = SimpleNamespace(path=self.path, call=AsyncMock(), state="ready")
+        tg = SimpleNamespace(path=self.path, call=AsyncMock(), state="ready", me=1)
         with patch.dict(os.environ, self.env):
             self.portal = create_app(self.path, "demo", tg).state.portal
         r = tg.reader_state
-        r.chats[10] = {}
+        r.remember({
+            "id": 10, "title": "Forum", "unread_count": 0,
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 82, "is_channel": False},
+        })
         video = {
             "id": 1, "chat_id": 10, "date": 1, "topic_id": {"forum_topic_id": 2},
             "content": {"@type": "messageVideo", "video": {
@@ -536,11 +539,27 @@ class AccessTests(unittest.TestCase):
         self.request("/media/download" + path + "&view=" + view, 403, **a)
         self.request("/api/playback" + path, 401)
         self.assertEqual(json.loads(self.request("/api/playback" + path, **a)[1]), {"next": None})
+        group = {"@type": "supergroup", "id": 82, "is_channel": False, "is_forum": True,
+                 "status": {"@type": "chatMemberStatusBanned", "banned_until_date": 0}}
+        r.update({"@type": "updateSupergroup", "supergroup": group})
+        r.chunk.reset_mock()
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/api/playback" + path, 403, **a)
+        r.chunk.assert_not_awaited()
         r.views[view] = (10, 2)
         poster = url + "&topic=2"
-        r.dialogs.banned[1] = 10
         self.request(poster, 403, **a)
-        r.dialogs.banned.clear()
+        r.update({"@type": "updateSupergroup", "supergroup": dict(
+            group, status={"@type": "chatMemberStatusMember"}
+        )})
+        r.interactions.prepare = AsyncMock()
+        tg.call.return_value = {"messages": [note, video]}
+        r.views[view] = (10, 0)
+        history = json.loads(self.request("/api/history/10", **a)[1])
+        restored = history["messages"][-1]["playback"]
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/media" + path.replace(grant, restored) + "&view=" + view, **a)
+        r.views[view] = (10, 2)
 
         def revoke(*args):
             r.unavailable(10)
@@ -551,10 +570,7 @@ class AccessTests(unittest.TestCase):
         r.chunk.reset_mock(side_effect=True)
         self.request(poster, 403, **a)
         r.chunk.assert_not_awaited()
-        r.chats[10].update(channel=False, unread=0, boundary=0, protected=False)
         r.views[view] = (10, 0)
-        r.interactions.prepare = AsyncMock()
-        tg.call.return_value = {"messages": [note, video]}
         history = json.loads(self.request("/api/history/10", **a)[1])
         fresh = history["messages"][-1]["playback"]
         self.assertNotEqual(fresh, grant)

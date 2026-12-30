@@ -57,10 +57,12 @@ class Dialogs:
     def metadata(self, c):
         kind = c["type"]
         gid = kind.get("supergroup_id")
-        if gid:
-            self.group_chats[gid] = c["id"]
-            if gid in self.banned:
-                self.banned[gid] = c["id"]
+        # Basic groups and supergroups have independent identifier spaces.
+        key = ("basic", kind["basic_group_id"]) if kind.get("basic_group_id") else gid
+        if key:
+            self.group_chats[key] = c["id"]
+            if key in self.banned:
+                self.banned[key] = c["id"]
                 self.r.unavailable(c["id"])
         return {
             "avatar": self.photo(c["id"], c.get("photo")),
@@ -80,15 +82,10 @@ class Dialogs:
                 self.groups[gid] = group["is_forum"]
                 if c:
                     c["forum"] = group["is_forum"]
-            status = (group.get("status") or {}).get("@type")
-            if status == "chatMemberStatusBanned" and (group.get("is_channel") or (c and c["channel"])):
-                self.banned[gid] = cid
-                if cid is not None:
-                    self.r.unavailable(cid)
-            elif status and status != "chatMemberStatusBanned" and gid in self.banned:
-                del self.banned[gid]
-                if cid in self.r.active:
-                    self.r.due[cid] = 0
+            self.update_membership(gid, group, channel=group.get("is_channel", bool(c and c["channel"])))
+        if kind == "updateBasicGroup":
+            group = e["basic_group"]
+            self.update_membership(("basic", group["id"]), group, channel=False)
         if kind == "updateUser":
             user = e["user"]
             uid = user["id"]
@@ -98,6 +95,23 @@ class Dialogs:
             }
         if kind == "updateChatPhoto" and e["chat_id"] in self.r.chats:
             self.r.chats[e["chat_id"]]["avatar"] = self.photo(e["chat_id"], e.get("photo"))
+
+    def update_membership(self, key, group, *, channel):
+        status = group.get("status") or {}
+        role = status.get("@type")
+        if not role:
+            return
+        cid = self.group_chats.get(key)
+        public = bool((group.get("usernames") or {}).get("active_usernames"))
+        departed = role == "chatMemberStatusLeft" or status.get("is_member") is False
+        if role == "chatMemberStatusBanned" or (departed and not channel and not public):
+            self.banned[key] = cid
+            if cid is not None:
+                self.r.unavailable(cid)
+        elif key in self.banned:
+            del self.banned[key]
+            if cid in self.r.active:
+                self.r.due[cid] = 0
 
     def author(self, sender):
         uid = sender.get("user_id") or sender.get("sender_user_id")
