@@ -399,6 +399,52 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.r.update(dict(event, query_id="121"))
         self.assertEqual((await self.preview())["state"], "declined")
 
+    async def test_pending_origin_recovers_after_temporary_read_denial(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.role, self.hidden = "Member", True
+        reads = []
+
+        async def temporary_denial(op, **args):
+            if op == "getMessage" and args["chat_id"] == -10:
+                reads.append(args["message_id"])
+                if len(reads) == 1:
+                    raise TelegramError(403)
+            return await self.call(op, **args)
+
+        self.r.call = temporary_denial
+        await self.o.check_pending()
+        self.assertIn(-10, self.r.blocked)
+        self.assertNotIn(-10, self.r.active)
+        self.assertNotIn(-10, self.r.left)
+        self.assertIsNotNone(self.o.request(-10))
+        self.assertEqual(self.ops, ["joinChat"])
+        self.o.next_check = 0
+        await self.o.check_pending()
+        self.assertEqual(reads, [1, 1, 1])
+        self.assertNotIn(-10, self.r.blocked)
+        self.assertIn(-10, self.r.active)
+        self.assertIsNone(self.o.request(-10))
+        self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
+        with store.transaction(self.path) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM origin_work WHERE source='-10'").fetchone())
+
+    async def test_pending_origin_cannot_restore_access_during_a_new_revocation(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.role, self.public = "Member", False
+        self.r.unavailable(-10)
+        self.leave_during_read("getMessage", -10)
+        await self.o.check_pending()
+        self.assertIn(-10, self.r.blocked)
+        self.assertEqual(self.r.chats[-10]["visibility"], "denied")
+        self.assertNotIn(-10, self.r.active)
+        self.assertIsNotNone(self.o.request(-10))
+        self.assertEqual(self.ops, ["joinChat"])
+        self.assertFalse(self.o.media)
+
     async def test_approved_request_survives_new_message_and_full_disk(self):
         self.join = "chatJoinResultRequestSent"
         result = await self.preview()
@@ -813,3 +859,32 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         examples = await self.r.examples(set(), semantic=True)
         self.assertEqual(list(examples["texts"].values()), ["Точный оригинал"])
         self.assertEqual(list(examples["labels"].values()), ["like"])
+
+    async def test_pending_subscription_survives_temporary_source_pause(self):
+        self.join = "chatJoinResultRequestSent"
+        original_chat = self.chat
+        self.chat = lambda cid: dict(original_chat(cid), has_protected_content=cid == -20)
+        self.r.remember(self.chat(-20))
+
+        def visibility(public):
+            self.r.update({"@type": "updateSupergroup", "supergroup": {
+                "id": 20, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+                "usernames": {"active_usernames": ["public"]} if public else None,
+            }})
+
+        visibility(False)
+        result = await self.preview()
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "pending")
+        visibility(True)
+        self.role = "Member"
+        await self.o.check_pending()
+        self.assertIsNotNone(self.o.request(-10))
+        self.assertNotIn(-10, self.r.active)
+        visibility(False)
+        resume = next(route.endpoint for route in self.app.routes if route.path == "/api/resume")
+        await resume("-20")
+        self.o.next_check = 0
+        await self.o.check_pending()
+        self.assertIsNone(self.o.request(-10))
+        self.assertIn(-10, self.r.active)
+        self.assertEqual(self.ops, ["joinChat"])

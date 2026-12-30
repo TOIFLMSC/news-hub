@@ -198,6 +198,39 @@ class Origins:
         require(all(p.get("is_channel_post") for p in parts))
         return parts
 
+    async def pending_target(self, link, row):
+        """Called after membership verification for a confirmed, still pending request."""
+        r, cid = self.r, link.target
+        if cid not in r.blocked:
+            target = self.snapshot(cid)
+            source = await self.verify(link, like=True, background=True)
+            parts = await self.target(link, source, target)
+            unchanged(message_stamp(parts) == row["original_stamp"])
+            return parts
+
+        # Active channels recover through scan(). A new hidden channel can only
+        # be checked by fetching the exact original that the owner confirmed.
+        require(cid not in r.active and cid not in r.left and cid not in r.excluded)
+        require(r.chats.get(cid, {}).get("visibility") in ("private", "public"))
+        version = r.content_versions.get(cid, 0)
+        epoch = r.playback_epoch.get(cid, 0)
+        source = await self.verify(link, like=True, background=True)
+        parts = await self.parts(cid, link.origin, source)
+        require(
+            version == r.content_versions.get(cid, 0)
+            and epoch == r.playback_epoch.get(cid, 0)
+            and cid not in r.active and cid not in r.left and cid not in r.excluded
+            and cid not in r.dialogs.banned.values()
+            and r.chats.get(cid, {}).get("visibility") in ("private", "public")
+            and self.request(cid) == row
+        )
+        unchanged(message_stamp(parts) == row["original_stamp"])
+        r.blocked.discard(cid)
+        if not all(can_process(r, p) for p in parts):
+            r.blocked.add(cid)
+            raise HTTPException(403)
+        return parts
+
     @staticmethod
     def photo_missing(db, parts):
         if not any(p["content"]["@type"] == "messagePhoto" for p in parts):
@@ -536,10 +569,7 @@ class Origins:
                         link = Forward(
                             int(row["source"]), row["mid"], cid, row["origin"], row["proof"]
                         )
-                        target = self.snapshot(cid)
-                        source = await self.verify(link, like=True, background=True)
-                        parts = await self.target(link, source, target)
-                        unchanged(message_stamp(parts) == row["original_stamp"])
+                        parts = await self.pending_target(link, row)
                         self.check_rating(link, parts)
                     if hidden and row["state"] in ("pending", "approved", "checking"):
                         require(self.request(cid) == row)
@@ -550,10 +580,7 @@ class Origins:
                             continue
                         chat, role, _, _, visible = await self.membership(cid)
                         if link:
-                            target = self.snapshot(cid)
-                            source = await self.verify(link, like=True, background=True)
-                            parts = await self.target(link, source, target)
-                            unchanged(message_stamp(parts) == row["original_stamp"])
+                            parts = await self.pending_target(link, row)
                     if role != "Left" and visible:
                         if link:
                             require(self.request(cid) == row)
