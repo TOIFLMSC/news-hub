@@ -406,6 +406,17 @@ def retire_private(db, source, mid, key, stamp):
     return True
 
 
+def remember_private_dependency(db, source, mid, revision, parent, stamp):
+    """A paid reply can outlive its parent's access without retaining the response."""
+    db.execute(
+        """INSERT OR IGNORE INTO private_context(source,mid,parent,stamp)
+           SELECT p.source,p.mid,x.mid,? FROM posts p
+           JOIN private_posts x ON x.source=p.source AND x.mid=? AND x.suspended
+           WHERE p.source=? AND p.mid=? AND p.revision=?""",
+        (stamp, parent, source, mid, revision),
+    )
+
+
 def suspend_private(db, source):
     """A confirmed public channel loses the exception. Keep feedback, not its input."""
     mids = [r[0] for r in db.execute(

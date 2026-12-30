@@ -142,6 +142,12 @@ class Cloud:
             # The receipt is still due after a revoke, but no content survives.
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
+            if result and parent:
+                # Payment and the missing dependency must commit together. A public
+                # transition during transport can precede the first cache write.
+                store.remember_private_dependency(
+                    db, *address, row["revision"], parent["mid"], stamp
+                )
             if not db.execute(
                 "SELECT 1 FROM cloud_work WHERE source=? AND mid=? AND revision=?",
                 (*address, row["revision"]),

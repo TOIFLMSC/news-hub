@@ -91,7 +91,15 @@ class Queue(unittest.IsolatedAsyncioTestCase):
     async def test_paid_reply_to_already_paid_parent(self):
         await self.check_paid_reply_to_private_parent(parent_paid=True)
 
-    async def check_paid_reply_to_private_parent(self, *, parent_paid):
+    async def test_paid_reply_revoked_during_transport_then_public_scan(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=False, inflight=True)
+
+    async def test_paid_reply_revoked_during_transport_then_immediate_restore(self):
+        await self.check_paid_reply_to_private_parent(
+            parent_paid=False, inflight=True, public_scan=False
+        )
+
+    async def check_paid_reply_to_private_parent(self, *, parent_paid, inflight=False, public_scan=True):
         self.msg["can_be_saved"] = False
         reply = dict(self.msg, id=2, date=101, can_be_saved=True, reply_to={
             "@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1,
@@ -113,14 +121,35 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         if not parent_paid:
             with store.transaction(self.path) as db:
                 db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
-        await self.runner.wave()
-        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
         public = dict(group, supergroup=dict(group["supergroup"],
                       usernames={"active_usernames": ["public"]}))
-        self.r.update(public)
-        await self.r.scan(17)
+        if inflight:
+            loop = asyncio.get_running_loop()
+
+            async def revoke():
+                self.r.update(public)
+
+            def transport(key, body):
+                if not self.calls:
+                    asyncio.run_coroutine_threadsafe(revoke(), loop).result(timeout=5)
+                return self.send(key, body)
+
+            self.runner.transport = transport
         await self.runner.wave()
         self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        if not inflight:
+            self.r.update(public)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache WHERE mid=2").fetchone())
+            self.assertEqual(
+                tuple(db.execute("SELECT parent,retired FROM private_context WHERE mid=2").fetchone()),
+                (1, 0),
+            )
+        if public_scan:
+            await self.r.scan(17)
+            self.runner.retry.clear()
+            await self.runner.wave()
+            self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
         self.r.update(group)
         await self.r.scan(17)
         if not parent_paid:
@@ -135,6 +164,19 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             store._enqueue(db, "17")
             self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE mid=2 AND pending").fetchone())
         self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        self.runner.retry.clear()
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            # The refresh may schedule the never-paid parent. Only the reply's
+            # own receipt identifies a duplicate charge for this original.
+            actual = db.execute(
+                """SELECT t.state,d.parent,d.retired FROM cloud_attempts a
+                   JOIN calls t ON t.id=a.request LEFT JOIN private_context d
+                     ON d.source='17' AND d.mid=2 AND d.stamp=a.stamp
+                   WHERE a.id=?""",
+                (pilot.token("17", 2, 101),),
+            ).fetchall()
+            self.assertEqual([tuple(row) for row in actual], [("ok", 1, 1)])
 
     async def test_restored_paid_private_photo_is_retired_without_rebilling(self):
         from PIL import Image
