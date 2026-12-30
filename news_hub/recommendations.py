@@ -336,7 +336,9 @@ def register(app, path, tg):
                                 "INSERT INTO posts(source,mid,revision,published,body) VALUES(?,?,?,?,'')",
                                 (*key, parts[0]["date"]),
                             )
-                            track_private(db, parts)
+                            track_private(
+                                db, parts, protected=tg.reader_state.chats[int(item.source)].get("protected", False)
+                            )
                             db.execute(
                                 "INSERT INTO tags VALUES(?,?,?)",
                                 (*key[:2], int(parts[-1]["content"]["@type"] != "messageText")),
@@ -351,7 +353,10 @@ def register(app, path, tg):
                                             409, "Состав альбома изменился. Обнови ленту."
                                         )
                         else:
-                            original(db, verified[key[:2]])
+                            original(
+                                db, verified[key[:2]],
+                                protected=tg.reader_state.chats[int(item.source)].get("protected", False),
+                            )
                         if state[1] or item.mid <= (state[2] or 0):
                             store.mark(db, *key[:2])
                 row = db.execute(

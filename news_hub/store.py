@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS posts(
  PRIMARY KEY(source,mid));
 CREATE TABLE IF NOT EXISTS private_posts(
  source TEXT NOT NULL,mid INTEGER NOT NULL,suspended INTEGER NOT NULL DEFAULT 0,
+ retired INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS album_parts(
  source TEXT, part INTEGER, mid INTEGER, PRIMARY KEY(source,part),
@@ -280,6 +281,8 @@ def migrate(path):
                LEFT JOIN broad_topics b USING(source,mid,revision)
                WHERE m.parts IS NULL OR c.category IS NOT d.category OR b.mid IS NOT NULL)"""
         )
+        if "retired" not in {r[1] for r in db.execute("PRAGMA table_info(private_posts)")}:
+            db.execute("ALTER TABLE private_posts ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
         if "legacy" not in {r[1] for r in db.execute("PRAGMA table_info(feed_reads)")}:
             # Earlier queues mixed unstamped client requests with imported views.
             db.execute("ALTER TABLE feed_reads ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
@@ -329,7 +332,7 @@ def _enqueue(db, source, mid=None):
         SELECT p.source,p.mid FROM posts p JOIN sources s ON s.id=p.source
         WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until
         AND NOT EXISTS(SELECT 1 FROM private_posts x WHERE x.source=p.source
-                       AND x.mid=p.mid AND x.suspended)"""
+                       AND x.mid=p.mid AND (x.suspended OR x.retired))"""
         + (" AND p.mid=?" if mid is not None else "")
         + " RETURNING mid",
         (source, mid) if mid is not None else (source,),
@@ -360,7 +363,7 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         (excluded.revision=posts.revision AND posts.body='' AND NOT posts.seen
          AND (EXISTS(SELECT 1 FROM annotations WHERE source=posts.source AND mid=posts.mid)
               OR EXISTS(SELECT 1 FROM private_posts WHERE source=posts.source AND mid=posts.mid
-                        AND suspended))
+                        AND suspended AND NOT retired))
          AND NOT EXISTS(SELECT 1 FROM jobs WHERE source=posts.source AND mid=posts.mid))""",
         (source, mid, published, body, revision),
     )
@@ -375,6 +378,23 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         ):
             _refresh(db)
         _enqueue(db, source, mid)
+
+
+def retire_private(db, source, mid, key, stamp):
+    """A verified, already paid input with no surviving context cannot be bought again."""
+    changed = db.execute(
+        """UPDATE private_posts SET retired=1 WHERE source=? AND mid=? AND NOT suspended
+        AND EXISTS(SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
+                   WHERE a.id=? AND a.stamp=? AND c.state='ok' AND c.cost IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM cloud_cache WHERE id=? AND stamp=?)""",
+        (source, mid, key, stamp, key, stamp),
+    )
+    if not changed.rowcount:
+        return False
+    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
+    _refresh(db)
+    db.execute("UPDATE pilot SET requested=1")
+    return True
 
 
 def suspend_private(db, source):

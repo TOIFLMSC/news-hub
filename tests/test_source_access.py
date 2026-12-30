@@ -189,6 +189,50 @@ class SourceAccess(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(cid, self.r.active)
         self.assertNotIn(("17", 30), self.snapshot()[1])
 
+    async def test_protected_saveable_feedback_survives_public_revoke(self):
+        self.r.update(status(17, "Member"))
+        protected = dict(chat(17), has_protected_content=True)
+        self.r.remember(protected)
+        self.tg.call.side_effect = lambda method, **args: (
+            protected if method == "getChat" else self.rpc(method, **args)
+        )
+        await self.r.scan(17)
+        await self.r.decide(17, 20, "like")
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO bookmarks VALUES('17',30,30,'tech')")
+        public = status(17, "Member")
+        public["supergroup"]["usernames"] = {"active_usernames": ["public"]}
+        self.r.update(public)
+        with store.transaction(self.path) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM ratings WHERE mid=20").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM bookmarks WHERE mid=30").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='17' AND body!=''").fetchone())
+            self.assertFalse(pilot.examples(db, True, 0))
+            self.assertFalse(pilot.page(db, "saved", "all", (-1, "", 0))[0])
+
+    async def test_late_loss_of_access_discards_all_examples(self):
+        self.r.update(status(17, "Member"))
+        self.r.remember(dict(chat(17), has_protected_content=True))
+        self.r.checked.add(17)
+        with store.transaction(self.path) as db:
+            for mid in (20, 30):
+                store.ingest(db, "17", mid, mid, "private", mid, kind="channel")
+                store.rate(db, "17", mid, "like")
+        def get(cid, mid):
+            if mid == 30:
+                self.r.update(status(17, "Left"))
+            return dict(post(cid, mid), can_be_saved=False)
+
+        self.r.message = AsyncMock(side_effect=get)
+        for semantic in (True, False):
+            self.r.update(status(17, "Member"))
+            self.r.blocked.discard(17)
+            self.r.checked.add(17)
+            result = await self.r.examples(set(), semantic=semantic)
+            self.assertFalse(result["texts"])
+            self.assertFalse(result["labels"])
+            self.assertFalse(result.get("meta"))
+
     async def test_private_rows_are_suspended_and_restored_after_restart(self):
         def rpc(method, **args):
             reply = self.rpc(method, **args)

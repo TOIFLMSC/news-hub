@@ -85,6 +85,48 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
+    async def test_restored_paid_private_photo_is_retired_without_rebilling(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(data, "JPEG")
+        self.msg.update(can_be_saved=False, content={
+            "@type": "messagePhoto", "caption": {"text": "private"},
+            "photo": {"sizes": [{"type": "x", "width": 20, "height": 20,
+                                "photo": {"id": 10, "size": len(data.getvalue())}}]},
+        })
+        self.r.chunk = AsyncMock(return_value=data.getvalue())
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 77, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        chat = {
+            "id": 17, "title": "Private", "unread_count": 1, "last_read_inbox_message_id": 0,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 77},
+            "has_protected_content": False, "last_message": self.msg,
+        }
+        self.r.chat = AsyncMock(return_value=chat)
+        self.r.page = AsyncMock(return_value=[self.msg])
+        self.r.update(group)
+        self.r.remember(chat)
+        await self.r.scan(17)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        public = dict(group, supergroup=dict(group["supergroup"],
+                      usernames={"active_usernames": ["public"]}))
+        self.r.update(public)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+        self.r.update(group)
+        await self.r.scan(17)
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+            store._enqueue(db, "17")
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        self.r.chunk.assert_awaited_once()
+
     async def test_private_vps_photo_restart_and_single_desktop_result(self):
         from PIL import Image
 

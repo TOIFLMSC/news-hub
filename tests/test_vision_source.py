@@ -265,6 +265,23 @@ class Source(unittest.IsolatedAsyncioTestCase):
         self.feed_key = pilot.token("101", 2, 102)
         self.pick = Pick(scope="bench", key=pilot.token(self.feed_key, "it", False))
 
+    async def test_private_exception_is_vps_only(self):
+        self.r.chats[101].update(protected=True, visibility="private")
+        self.messages[101, 2]["can_be_saved"] = False
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO cloud_control VALUES(1,'batch',1,1,0)")
+        self.assertFalse((await self.listing(Scope(scope="bench")))["items"])
+        with self.assertRaises(HTTPException):
+            await self.get(self.pick)
+        self.r.chunk.assert_not_called()
+
+    async def test_benchmark_rechecks_parent_permissions(self):
+        self.r.chats[101]["visibility"] = "private"
+        self.messages[101, 1]["can_be_saved"] = False
+        with self.assertRaises(HTTPException):
+            await self.get(self.pick)
+        self.r.chunk.assert_not_called()
+
     async def test_revocation_and_changed_label_before_fetch(self):
         item = (await self.listing(Scope(scope="bench")))["items"][0]
         with store.transaction(self.path) as db:
