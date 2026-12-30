@@ -551,15 +551,25 @@ class AccessTests(unittest.TestCase):
         r.chunk.reset_mock(side_effect=True)
         self.request(poster, 403, **a)
         r.chunk.assert_not_awaited()
-        r.blocked.clear()
+        r.chats[10].update(channel=False, unread=0, boundary=0, protected=False)
+        r.views[view] = (10, 0)
+        r.interactions.prepare = AsyncMock()
+        tg.call.return_value = {"messages": [note, video]}
+        history = json.loads(self.request("/api/history/10", **a)[1])
+        fresh = history["messages"][-1]["playback"]
+        self.assertNotEqual(fresh, grant)
+        self.request("/media" + path + "&view=" + view, 403, **a)
+        self.request("/media" + path.replace(grant, fresh) + "&view=" + view, **a)
+        self.assertEqual(self.request(url, **a)[1], b"abc")
+        r.chunk.reset_mock()
 
-        def restore(*args):
+        async def restore(*args):
             r.unavailable(10)
-            r.blocked.clear()
+            await r.history(10, 0, "first")
             return video
 
         r.message.side_effect = restore
-        self.request(poster, 403, **a)
+        self.request(url, 403, **a)
         r.chunk.assert_not_awaited()
         self.request("/access/lock", body={}, **a)
         self.request("/media" + path + "&view=" + view, 401, **a)

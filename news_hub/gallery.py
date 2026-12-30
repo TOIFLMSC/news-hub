@@ -11,13 +11,15 @@ from .reader import media, present, window_id
 from .telegram import TelegramError
 
 
+def _available(r, cid):
+    return (
+        cid in r.chats and r.chats[cid].get("visibility") != "denied"
+        and cid not in r.blocked and cid not in r.dialogs.banned.values()
+    )
+
+
 def check_access(r, cid, epoch=None):
-    if (
-        cid not in r.chats
-        or cid in r.blocked
-        or cid in r.dialogs.banned.values()
-        or (epoch is not None and epoch != r.playback_epoch.get(cid, 0))
-    ):
+    if not _available(r, cid) or (epoch is not None and epoch != r.playback_epoch.get(cid, 0)):
         raise HTTPException(403)
 
 
@@ -55,7 +57,7 @@ def _grant(r, msg):
 def allow_playback(r, msg, item):
     # The grant survives opening another chat, but only for this file in this window.
     cid, topic = msg["chat_id"], forum_id(msg) or 0
-    if cid in r.chats and cid not in r.blocked and (
+    if _available(r, cid) and (
         (cid == r.opened and (not r.topic or topic == r.topic)) or (cid in r.active and not topic)
     ):
         item["playback"] = _grant(r, msg)

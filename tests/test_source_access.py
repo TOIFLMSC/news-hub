@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from news_hub import store
+from fastapi import HTTPException
+
+from news_hub import gallery, store
 from news_hub.reader import Reader
 from news_hub.telegram import Telegram, TelegramError
 
@@ -170,6 +172,65 @@ class SourceAccess(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(cid, self.r.checked)
             await self.r.scan(cid)
             self.assertIn(cid, self.r.checked)
+
+    async def test_history_recovers_media_only_after_fresh_authorized_read(self):
+        r = self.r
+        cid = 17
+        r.active.remove(cid)
+        r.excluded.add(cid)
+        r.remember(chat(cid))
+        r.opened = cid
+        r.interactions.prepare = AsyncMock()
+        self.failure = ("getChatHistory", cid, TelegramError(403))
+        with self.assertRaises(TelegramError):
+            await r.history(cid, 0, "first")
+        self.assertIn(cid, r.blocked)
+        self.failure = None
+        self.pages[cid] = []
+        await r.history(cid, 0, "first")
+        self.assertIn(cid, r.blocked)
+        self.pages[cid] = [30, 20, 10]
+        await r.history(cid, 0, "inspect")
+        self.assertIn(cid, r.blocked)
+        with self.assertRaises(TelegramError):
+            await r.preview_channel(cid)
+        self.assertIn(cid, r.blocked)
+        r.chats[cid]["visibility"] = "denied"
+        with self.assertRaises(TelegramError):
+            await r.history(cid, 0, "first")
+        self.assertIn(cid, r.blocked)
+        r.chats[cid]["visibility"] = "private"
+        r.dialogs.banned[1] = cid
+        with self.assertRaises(TelegramError):
+            await r.history(cid, 0, "first")
+        self.assertIn(cid, r.blocked)
+        r.dialogs.banned.clear()
+        await r.history(cid, 0, "first")
+        gallery.scoped(r, cid, 0)
+        self.assertNotIn(cid, r.checked)
+        self.assertNotIn(cid, r.active)
+        self.assertIn(cid, r.excluded)
+        r.chats[cid]["visibility"] = "denied"
+        with self.assertRaises(HTTPException):
+            gallery.scoped(r, cid, 0)
+
+    async def test_late_history_cannot_restore_revoked_media(self):
+        r = self.r
+        cid = 17
+        r.active.remove(cid)
+        r.remember(chat(cid))
+        r.opened = cid
+        r.unavailable(cid)
+        r.interactions.prepare = AsyncMock()
+
+        def late(method, **args):
+            r.unavailable(cid)
+            return self.rpc(method, **args)
+
+        self.tg.call.side_effect = late
+        with self.assertRaises(TelegramError):
+            await r.history(cid, 0, "first")
+        self.assertIn(cid, r.blocked)
 
     async def test_direct_read_refusal_invalidates_only_one_source(self):
         for cid in (17, 18):
