@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
 from news_hub import gallery, pilot, store
+from news_hub.api import create_app
 from news_hub.channel_access import can_analyze, can_process
 from news_hub.reader import Reader
 from news_hub.telegram import Telegram, TelegramError
@@ -209,6 +210,56 @@ class SourceAccess(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='17' AND body!=''").fetchone())
             self.assertFalse(pilot.examples(db, True, 0))
             self.assertFalse(pilot.page(db, "saved", "all", (-1, "", 0))[0])
+
+    async def test_resume_private_feedback_after_public_revoke(self):
+        app = create_app(self.path, "synthetic", self.tg)
+        self.tg.background = lambda job: job.close()
+        self.r = self.tg.reader_state
+        self.r.start()
+        resume = next(route.endpoint for route in app.routes if route.path == "/api/resume")
+        protected = dict(chat(17), has_protected_content=True)
+
+        def rpc(method, **args):
+            if method == "getChat":
+                return protected
+            reply = self.rpc(method, **args)
+            if method == "getMessage" and reply["id"] == 20:
+                reply["can_be_saved"] = False
+            return reply
+
+        self.tg.call.side_effect = rpc
+        self.r.update(status(17, "Member"))
+        self.r.remember(protected)
+        await self.r.scan(17)
+        for mid in (20, 30):
+            await self.r.decide(17, mid, "like")
+        with store.transaction(self.path) as db:
+            db.executemany("INSERT INTO bookmarks VALUES('17',?,?,'tech')", [(20, 20), (30, 30)])
+        public = status(17, "Member")
+        public["supergroup"]["usernames"] = {"active_usernames": ["public"]}
+        self.r.update(public)
+        with self.assertRaises(HTTPException):
+            await resume("17")
+        self.r.update(status(17, "Member"))
+        await resume("17")
+        await self.r.scan(17)
+        self.assertIn(17, self.r.checked)
+        self.assertNotIn(17, self.r.excluded)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                [tuple(row) for row in db.execute("SELECT mid,suspended FROM private_posts ORDER BY mid")],
+                [(20, 0), (30, 0)],
+            )
+            self.assertEqual(len(pilot.page(db, "saved", "all", (-1, "", 0))[0]), 2)
+        self.assertEqual(len((await self.r.examples(set()))["texts"]), 2)
+
+        self.r.update(public)
+        self.r.update({"@type": "updateDeleteMessages", "chat_id": 17,
+                       "is_permanent": True, "message_ids": [20]})
+        with store.transaction(self.path) as db:
+            for table in ("private_posts", "ratings", "bookmarks"):
+                self.assertEqual([r[0] for r in db.execute(f"SELECT mid FROM {table}")], [30])
+        self.assertIn(17, self.r.excluded)
 
     async def test_late_loss_of_access_discards_all_examples(self):
         self.r.update(status(17, "Member"))

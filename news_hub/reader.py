@@ -872,7 +872,7 @@ class Reader:
         self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.forwards.revoke(cid)
         self.active.discard(cid)
-        self.excluded.discard(cid)
+        self.excluded.add(cid)
         self.invalidate_scan(cid)
         self.checked.discard(cid)
         self.due.pop(cid, None)

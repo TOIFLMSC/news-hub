@@ -66,6 +66,9 @@ def candidates(db, scope, reader, address=None):
         LEFT JOIN cloud_work w USING(source,mid,revision)
         WHERE s.active AND NOT s.excluded AND {where}
         AND x.suspended IS NOT 1
+        AND NOT EXISTS(SELECT 1 FROM private_context d JOIN private_posts h
+                       ON h.source=d.source AND h.mid=d.parent
+                       WHERE d.source=p.source AND d.mid=p.mid AND h.suspended)
         ORDER BY p.published DESC,p.source,p.mid DESC""",
         address or (),
     )
@@ -165,7 +168,12 @@ def parent_record(path, row, mid, scope, existing=None):
             LEFT JOIN jobs j USING(source,mid)
             WHERE p.source=? AND p.mid=coalesce((SELECT mid FROM album_parts
             WHERE source=? AND part=?),?) AND p.mid<? AND s.active AND NOT s.excluded
-            AND ((?='bench' AND c.mid IS NOT NULL) OR (j.mid IS NOT NULL AND NOT p.seen AND p.mid>s.read_until))
+            AND ((?='bench' AND c.mid IS NOT NULL) OR (NOT p.seen AND p.mid>s.read_until
+                 AND (j.mid IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM private_context d JOIN private_posts x
+                    ON x.source=d.source AND x.mid=d.parent
+                    WHERE d.source=p.source AND d.parent=p.mid AND d.mid=?
+                    AND NOT d.retired AND x.retired AND NOT x.suspended))))
             AND p.published BETWEEN ? AND ?""",
             (
                 row["source"],
@@ -174,6 +182,7 @@ def parent_record(path, row, mid, scope, existing=None):
                 mid,
                 row["mid"],
                 scope,
+                row["mid"],
                 row["published"] - 48 * 3600,
                 row["published"],
             ),
