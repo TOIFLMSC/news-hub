@@ -197,6 +197,14 @@ class Pilot(unittest.IsolatedAsyncioTestCase):
             pilot.publish(db, 2, "qwen", 1, 1, 20)
             self.assertTrue(store.feed(db))
         reader.excluded.add(17)
+        reader.update({"@type": "updateSupergroup", "supergroup": {
+            "id": 17, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+            "usernames": {"active_usernames": ["public"]},
+        }})
+        reader.remember({
+            "id": 17, "title": "Public", "unread_count": 0,
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 17, "is_channel": True},
+        })
         reader.update(
             {"@type": "updateChatHasProtectedContent", "chat_id": 17, "has_protected_content": True}
         )

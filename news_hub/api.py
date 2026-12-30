@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import categorization, cloud, feed_reads, recommendations, store
+from .channel_access import can_analyze, can_process
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
 from .telegram import Telegram, TelegramError, parameters
@@ -162,7 +163,9 @@ def create_app(path, revision, telegram=None):
                     )
                 return None
             chat = tg.reader_state.chats.get(cid)
-            if not chat or chat.get("protected") or cid not in tg.reader_state.active:
+            if cid not in tg.reader_state.active or not parts or not all(
+                p.get("chat_id") == cid and can_process(tg.reader_state, p) for p in parts
+            ):
                 return None
             if parts[-1]["id"] != int(row["mid"]):
                 tg.reader_state.due[cid] = 0
@@ -193,7 +196,7 @@ def create_app(path, revision, telegram=None):
                 for m in out
                 if (m["source"], m["mid"]) in eligible
                 and int(m["source"]) in tg.reader_state.checked
-                and not tg.reader_state.chats.get(int(m["source"]), {}).get("protected", True)
+                and can_analyze(tg.reader_state, int(m["source"]))
             ]
             if len(out) >= 24:
                 break
@@ -239,6 +242,8 @@ def create_app(path, revision, telegram=None):
 
     @app.post("/api/resume")
     async def resume(source: str):
+        if tg and not can_analyze(tg.reader_state, int(source)):
+            raise HTTPException(403, "Канал недоступен для разбора.")
         with store.transaction(path) as db:
             store.resume(db, source)
             if (

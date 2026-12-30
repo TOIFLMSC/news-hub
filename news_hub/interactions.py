@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from .channel_access import can_analyze, can_export, paid_post
 from .dialogs import forum_id
 from .forward import fingerprint
 from .telegram import TelegramError
@@ -43,10 +44,6 @@ class Click(BaseModel):
     row: int = Field(ge=0, lt=256)
     column: int = Field(ge=0, lt=64)
     revision: str = Field(max_length=64)
-
-
-def paid_post(m):
-    return bool(m.get("is_paid_star_suggested_post") or m.get("is_paid_gram_suggested_post"))
 
 
 def message_stamp(parts):
@@ -236,14 +233,15 @@ class Interactions:
             return all(x.get(field, False) for x in props)
 
         stamp = message_stamp(parts)
+        exportable = can_export(self.r, parts)
         return {
             "ids": list(map(str, ids)),
             "stamp": stamp,
             "paid": any(paid_post(m) for m in parts),
-            "link": link,
+            "link": link if exportable else None,
             "reply": p.get("can_be_replied", False),
-            "copy": not chat.get("protected") and all_can("can_be_saved"),
-            "forward": not chat.get("protected") and all_can("can_be_forwarded"),
+            "copy": exportable and all_can("can_be_saved"),
+            "forward": exportable and all_can("can_be_forwarded"),
             "pin": p.get("can_be_pinned", False),
             "pinned": msg.get("is_pinned", False),
             "private": chat.get("private", False),
@@ -453,6 +451,7 @@ def register(app, reader):
         s = reader().interactions
         s.scope(cid)
         return {
+            "analyzable": can_analyze(s.r, cid),
             "protected": s.r.chats[cid].get("protected", False),
             "replyMarkup": s.r.chats[cid].get("replyMarkup"),
             "revision": s.revision,

@@ -12,8 +12,9 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from . import albums, cloud, handoff, pilot, prompt_memory, store
+from .channel_access import can_analyze, can_process, track_private
 from .interactions import message_stamp
-from .reader import combined, eligible, original
+from .reader import combined, original
 from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
 from .vision_source import valid_keys, valid_rows
@@ -169,7 +170,7 @@ def register(app, path, tg):
             [
                 str(c)
                 for c in r.active & r.checked
-                if c in r.chats and r.chats[c]["channel"] and not r.chats[c].get("protected")
+                if can_analyze(r, c)
             ]
         )
 
@@ -237,7 +238,7 @@ def register(app, path, tg):
                 if (
                     not parts
                     or parts[-1]["id"] != item.mid
-                    or not all(eligible(p) and str(p["chat_id"]) == item.source for p in parts)
+                    or not all(can_process(reader, p) and str(p["chat_id"]) == item.source for p in parts)
                     or item.source not in json.loads(checked())
                 ):
                     raise HTTPException(409, "Проверь доступ к публикации и состав альбома.")
@@ -335,6 +336,7 @@ def register(app, path, tg):
                                 "INSERT INTO posts(source,mid,revision,published,body) VALUES(?,?,?,?,'')",
                                 (*key, parts[0]["date"]),
                             )
+                            track_private(db, parts)
                             db.execute(
                                 "INSERT INTO tags VALUES(?,?,?)",
                                 (*key[:2], int(parts[-1]["content"]["@type"] != "messageText")),
@@ -799,9 +801,9 @@ def register(app, path, tg):
             chat = reader.chats.get(cid)
             if (
                 not chat
-                or chat.get("protected")
+                or not can_analyze(reader, cid)
                 or not parts
-                or not all(p.get("chat_id") == cid and eligible(p) for p in parts)
+                or not all(p.get("chat_id") == cid and can_process(reader, p) for p in parts)
             ):
                 return None
             if parts[-1]["id"] != mid:

@@ -550,7 +550,7 @@ function positionFirst(data,c){
 function channelControl(excluded){
   if(!chat?.channel)return;
   const b=ui("toggle");
-  b.hidden=!chat.active&&!excluded;
+  b.hidden=!chat.active&&!excluded||chat.analyzable===false;
   b.textContent=excluded?"Вернуть в разбор":"Исключить из разбора";
   b.onclick=async()=>{
     try{
@@ -561,7 +561,7 @@ function channelControl(excluded){
       if(!news)await refresh();
     }catch(e){error(e)}
   };
-  for(const f of posts.querySelectorAll(".votes"))f.hidden=!b.hidden&&!chat.active;
+  for(const f of posts.querySelectorAll(".votes"))f.hidden=excluded||chat.analyzable===false;
 }
 let activePage;
 function page(dir,target){
@@ -1034,6 +1034,7 @@ function mountMedia(host,m,preview=false){
       const tag=item.media.mime.startsWith("image")?"img":item.media.mime.startsWith("video")?"video":"audio";
       const player=create(tag);
       const url=attachmentUrl(item);
+      if(!canExport(m)||!canExport(item))player.setAttribute("controlsList","nodownload");
       if(tag==="video")configureVideo(player,item,preview);
       else if(tag==="audio"){
         player.controls=true;player.preload=preview?"metadata":"none";
@@ -1286,6 +1287,9 @@ function mountQuote(host,m){
     if(!posts.inert)replyLoader.observe(node);
   }
 }
+function canExport(m){
+  return !chat?.protected&&m.exportable!==false;
+}
 function article(m,context=false){
   const el=create("article");el.message=m;
   if(context)el.classList.add("replyContext");
@@ -1320,8 +1324,8 @@ function article(m,context=false){
   if(context)return el;
   if(m.interactive)renderInteractions(el,m);
   const footer=create("footer");el.append(footer);
-  if((news||chat?.channel)&&!chat?.protected&&!m.out&&m.rateable!==false)actions(footer,m);
-  if(!bubble&&!chat?.protected){
+  if((news||chat?.channel)&&!m.out&&(m.rateable??!chat?.protected))actions(footer,m);
+  if(!bubble&&canExport(m)){
     const share=button("Переслать",()=>forwardFrom(m),"forward");
     share.setAttribute("aria-label",m.parts?"Переслать альбом":"Переслать");
     const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
@@ -2565,6 +2569,7 @@ function showMedia(item){
   const show=()=>{
     g.revealed.add(item.block??item.mid);
     const el=create(video?"video":"img");
+    if(!canExport(m)||!canExport(item))el.setAttribute("controlsList","nodownload");
     if(video){configureVideo(el,item,true)}
     else el.alt="Фотография";
     el.onerror=()=>{if(el.isConnected)canvas.replaceChildren(button("Загрузить ещё раз",show))};
@@ -2591,9 +2596,11 @@ function showMedia(item){
   }
   ui("caption").replaceChildren(...captions);
   const save=ui("saveMedia");
-  save.hidden=!!chat?.protected||!item.saveable||item.block!=null;
-  save.href=portal.media("/media/download/"+item.source+"/"+item.mid,g.tid);
-  ui("shareMedia").hidden=!!chat?.protected||item.block!=null||g.contextOnly;
+  const allowed=canExport(m)&&canExport(item);
+  save.hidden=!allowed||!item.saveable||item.block!=null;
+  if(save.hidden)save.removeAttribute("href");
+  else save.href=portal.media("/media/download/"+item.source+"/"+item.mid,g.tid);
+  ui("shareMedia").hidden=!allowed||item.block!=null||g.contextOnly;
   updateArrows(g);
 }
 function adjacent(g,side){
@@ -2636,6 +2643,7 @@ ui("prevMedia").onclick=()=>moveMedia(0);
 ui("nextMedia").onclick=()=>moveMedia(1);
 ui("exitMedia").onclick=()=>viewer.close();
 ui("shareMedia").onclick=()=>{
+  if(!gallery||ui("shareMedia").hidden)return;
   const item=gallery.item;
   viewer.close();forwardFrom(item,true).catch(error);
 };
@@ -2744,7 +2752,10 @@ function renderInteractions(el,m){
       buttons.forEach((b,j)=>{
         const btn=button(b.text,btn=>botClick(btn,el,m,keys,b,i,j));
         if(b.kind==="link")btn.append(" ↗");
-        if(b.kind==="copy")btn.title="Скопировать";
+        if(b.kind==="copy"){
+          if(!canExport(m))return;
+          btn.title="Скопировать";
+        }
         if(b.kind==="unsupported"){btn.disabled=true;btn.title="Доступно в Telegram"}
         row.append(btn);
       });
@@ -2791,7 +2802,8 @@ async function updateArticle(el,m){
   const fresh=await api("/api/updated/"+m.source+"/"+(m.first||m.mid));
   if(!el.isConnected||el.reacting||fresh.source!==m.source||
      (m.parts?fresh.album!==m.album:fresh.mid!==m.mid))return;
-  if(m.menuStamp!==fresh.menuStamp||m.interactionId!==fresh.interactionId||(m.kind==="messageText"&&
+  if(m.rateable!==fresh.rateable||m.exportable!==fresh.exportable||
+     m.menuStamp!==fresh.menuStamp||m.interactionId!==fresh.interactionId||(m.kind==="messageText"&&
      (m.body!==fresh.body||JSON.stringify(m.entities)!==JSON.stringify(fresh.entities)||
      JSON.stringify(m.link)!==JSON.stringify(fresh.link)))||
      m.keyboard?.revision!==fresh.keyboard?.revision){
@@ -2816,9 +2828,18 @@ setInterval(async()=>{
   try{
     const data=await api("/api/changes/"+chat.id+"?after="+revision);
     if(id!==epoch||!data.ids)return;
-    if(data.protected!=null&&!!chat.protected!==data.protected){
+    if(data.protected!=null&&!!chat.protected!==data.protected||
+       data.analyzable!=null&&chat.analyzable!==data.analyzable){
       chat.protected=data.protected;
-      if(chat.protected)endSelection();
+      chat.analyzable=data.analyzable;
+      if(chat.protected){
+        endSelection();
+        closeMenu();
+        for(const btn of posts.querySelectorAll(".forward,.botRow button[title='Скопировать']"))btn.remove();
+        ui("saveMedia").hidden=ui("shareMedia").hidden=true;
+        ui("saveMedia").removeAttribute("href");
+      }
+      for(const votes of posts.querySelectorAll(".votes"))votes.hidden=chat.analyzable===false;
       for(const el of posts.querySelectorAll("article[data-mid]")){
         if(!el.message.interactive)continue;
         el.message.menu=null;
@@ -3692,14 +3713,14 @@ function openMenu(el,m,trigger,event){
   }
   const rights=menuRights(m);
   if(!composer.hidden&&sendContext&&rights?.reply)row("reply","Ответить",()=>chooseReply(m));
-  if(m.body&&rights?.copy&&!chat.protected)row("copy","Копировать текст",async()=>{
+  if(m.body&&rights?.copy&&canExport(m))row("copy","Копировать текст",async()=>{
     const now=await refreshRights(el);
-    if(now?.copy&&!chat?.protected)return copyValue(m.body);
+    if(now?.copy&&canExport(m))return copyValue(m.body);
     if(run+1===contextRun)toast("Текст изменился или копирование недоступно.");
   });
-  if(rights?.link)row("link","Копировать ссылку",()=>copyValue(rights.link));
+  if(rights?.link&&canExport(m))row("link","Копировать ссылку",()=>copyValue(rights.link));
   if(rights?.pin)row("pin",rights.pinned?"Открепить":"Закрепить",()=>confirmMenu(el,m,rights,false));
-  if(rights?.forward&&!chat.protected){
+  if(rights?.forward&&canExport(m)){
     row("forward","Переслать",()=>forwardFrom(m));
     row("select","Выделить",()=>chat.channel?forwardFrom(m,false,true):startSelection(el));
   }
@@ -4511,6 +4532,7 @@ function storyBlock(group){
   head.append(create("small",group.length+(group.length<5?" источника":" источников")+" · по сообщению «"+lead.name+"»"),split);
   section.append(head,create("h2",first.length>116?first.slice(0,113)+"…":first));
   for(const m of group)section.append(originalCard(m));
+  if(!group.every(canExport))return section;
   const actions=create("div",null,"storyActions");
   actions.append(button("Переслать серию",()=>prepareStory(group,false)),button("Своя статья",()=>prepareStory(group,true)));
   section.append(actions);

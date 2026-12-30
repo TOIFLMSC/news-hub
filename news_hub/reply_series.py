@@ -10,7 +10,8 @@ from contextlib import closing
 
 from . import promotions
 from .albums import parent
-from .reader import combined, eligible, window_id
+from .channel_access import can_analyze, can_process
+from .reader import combined, window_id
 from .telegram import TelegramError
 
 SPAN = 48 * 3600
@@ -18,24 +19,21 @@ MAX_POSTS = 6
 
 
 def available(reader, cid):
-    c = reader.chats.get(cid)
     return (
         cid in reader.active
         and cid in reader.checked
-        and c
-        and c.get("channel")
-        and not c.get("protected")
+        and can_analyze(reader, cid)
     )
 
 
-def valid(parts, cid, mid, since):
+def valid(reader, parts, cid, mid, since):
     return bool(
         parts
         and any(p["id"] == mid for p in parts)
         and all(
             p["chat_id"] == cid
             and p["date"] >= since
-            and eligible(p)
+            and can_process(reader, p)
             and not p["content"].get("is_secret")
             for p in parts
         )
@@ -150,10 +148,10 @@ class Series:
 
         async def resolve(key):
             m = await reader.message(cid, key)
-            if m.get("chat_id") != cid or m.get("id") != key or not valid([m], cid, key, since):
+            if m.get("chat_id") != cid or m.get("id") != key or not valid(reader, [m], cid, key, since):
                 return []
             parts = await reader.parts(m)
-            return parts if valid(parts, cid, key, since) else []
+            return parts if valid(reader, parts, cid, key, since) else []
 
         try:
             async with asyncio.timeout(4), self.slots:
@@ -191,7 +189,7 @@ class Series:
                             continue
                         parts = await reader.parts(m)
                         if (
-                            not valid(parts, cid, m["id"], since)
+                            not valid(reader, parts, cid, m["id"], since)
                             or parts[0]["id"] <= tail[-1]["id"]
                             or parts[0]["date"] < tail[-1]["date"]
                             or parent(parts) not in {p["id"] for p in tail}

@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS posts(
  source TEXT REFERENCES sources(id), mid INTEGER, published INTEGER NOT NULL,
  body TEXT NOT NULL, revision INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(source,mid));
+CREATE TABLE IF NOT EXISTS private_posts(
+ source TEXT NOT NULL,mid INTEGER NOT NULL,suspended INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS album_parts(
  source TEXT, part INTEGER, mid INTEGER, PRIMARY KEY(source,part),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
@@ -167,7 +170,9 @@ def compact(db, source):
         """DELETE FROM posts WHERE source=? AND mid<=
         (SELECT read_until FROM sources WHERE id=?)
         AND NOT EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
-        AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)""",
+        AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)
+        AND NOT EXISTS(SELECT 1 FROM private_posts x JOIN bookmarks b USING(source,mid)
+                        WHERE x.source=posts.source AND x.mid=posts.mid)""",
         (source, source),
     )
     db.execute(
@@ -266,7 +271,9 @@ def _enqueue(db, source, mid=None):
     new = db.execute(
         """INSERT OR IGNORE INTO jobs(source,mid)
         SELECT p.source,p.mid FROM posts p JOIN sources s ON s.id=p.source
-        WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until"""
+        WHERE p.source=? AND s.active AND NOT p.seen AND p.mid>s.read_until
+        AND NOT EXISTS(SELECT 1 FROM private_posts x WHERE x.source=p.source
+                       AND x.mid=p.mid AND x.suspended)"""
         + (" AND p.mid=?" if mid is not None else "")
         + " RETURNING mid",
         (source, mid) if mid is not None else (source,),
@@ -295,11 +302,14 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         body=excluded.body, revision=excluded.revision
         WHERE excluded.revision>posts.revision OR
         (excluded.revision=posts.revision AND posts.body='' AND NOT posts.seen
-         AND EXISTS(SELECT 1 FROM annotations WHERE source=posts.source AND mid=posts.mid)
+         AND (EXISTS(SELECT 1 FROM annotations WHERE source=posts.source AND mid=posts.mid)
+              OR EXISTS(SELECT 1 FROM private_posts WHERE source=posts.source AND mid=posts.mid
+                        AND suspended))
          AND NOT EXISTS(SELECT 1 FROM jobs WHERE source=posts.source AND mid=posts.mid))""",
         (source, mid, published, body, revision),
     )
     if changed.rowcount:
+        db.execute("DELETE FROM private_posts WHERE source=? AND mid=?", (source, mid))
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
         if (
             corrected
@@ -309,6 +319,46 @@ def ingest(db, source, mid, published, body, revision, *, kind):
         ):
             _refresh(db)
         _enqueue(db, source, mid)
+
+
+def suspend_private(db, source):
+    """A confirmed public channel loses the exception. Keep feedback, not its input."""
+    mids = [r[0] for r in db.execute(
+        "UPDATE private_posts SET suspended=1 WHERE source=? AND NOT suspended RETURNING mid",
+        (source,),
+    )]
+    if not mids:
+        return
+    keys = [(source, mid) for mid in mids]
+    db.executemany("DELETE FROM jobs WHERE source=? AND mid=?", keys)
+    db.executemany("DELETE FROM cloud_cache WHERE source=? AND (mid=? OR parent=?)",
+                   ((source, mid, mid) for mid in mids))
+    db.executemany("DELETE FROM feed_reads WHERE source=? AND mid=?", keys)
+    db.executemany("DELETE FROM audit WHERE source=? AND mid=?", keys)
+    db.executemany("UPDATE posts SET body='' WHERE source=? AND mid=?", keys)
+    for mid in mids:
+        invalidate_prompt(db, source, mid)
+    _refresh(db)
+
+
+def restore_private(db, source):
+    """Revisit the unread range. Only a newly fetched original can restore a job."""
+    first = db.execute(
+        "SELECT min(mid) FROM private_posts WHERE source=? AND suspended", (source,)
+    ).fetchone()[0]
+    if first is None:
+        return
+    db.execute(
+        "UPDATE scans SET cursor=0,high=0,synced=min(synced,?) WHERE source=?",
+        (first - 1, source),
+    )
+    db.execute(
+        """UPDATE private_posts SET suspended=0 WHERE source=? AND EXISTS(
+             SELECT 1 FROM posts p JOIN sources s ON p.source=s.id
+             WHERE p.source=private_posts.source AND p.mid=private_posts.mid
+             AND (p.seen OR p.mid<=s.read_until))""",
+        (source,),
+    )
 
 
 def invalidate_prompt(db, source, mid):
@@ -444,7 +494,9 @@ def exclude(db, source):
     db.execute(
         """DELETE FROM posts WHERE source=? AND EXISTS(SELECT 1 FROM owner) AND NOT EXISTS(
          SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid)
-         AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)""",
+         AND NOT EXISTS(SELECT 1 FROM annotations c WHERE c.source=posts.source AND c.mid=posts.mid)
+         AND NOT EXISTS(SELECT 1 FROM private_posts x JOIN bookmarks b USING(source,mid)
+                         WHERE x.source=posts.source AND x.mid=posts.mid)""",
         (source,),
     )
     db.execute("UPDATE posts SET body='' WHERE source=? AND EXISTS(SELECT 1 FROM owner)", (source,))

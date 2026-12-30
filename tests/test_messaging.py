@@ -199,6 +199,24 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["items"][0]["mid"], "1")
         self.assertEqual(self.sent, [])
 
+    async def test_private_album_cannot_export_by_choosing_only_the_saveable_photo(self):
+        self.channel = True
+        self.r.tg.state = "ready"
+        self.r.update({"@type": "updateSupergroup", "supergroup": {
+            "id": 88, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }})
+        self.r.parts = AsyncMock(return_value=[photo(1), dict(photo(2), can_be_saved=False)])
+        self.r.chunk = AsyncMock()
+        draft = Draft(source=7, target=7, mids=[1], single=True)
+        with self.assertRaises(HTTPException):
+            await self.fw.preview(draft, b"me")
+        with self.assertRaises(HTTPException):
+            await gallery.download(self.r, 7, 1, 0, 4)
+        self.r.chunk.assert_not_called()
+        self.assertFalse(self.sent)
+        self.channel = False
+        self.assertEqual((await self.fw.preview(draft, b"me"))["count"], 1)
+
     async def test_forward_properties_block_only_confirmed_private_channel(self):
         self.r.checked.update({7, 8})
         draft = Draft(source=7, target=7, mids=[1], single=True)

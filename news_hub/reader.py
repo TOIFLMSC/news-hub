@@ -13,6 +13,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from . import albums, interactions, pilot, rich, store
+from .channel_access import can_analyze, can_export, can_process, track_private
 from .dialogs import Dialogs, forum_id, topic_summary
 from .forum_reads import ForumReads, published
 from .telegram import TelegramError
@@ -23,17 +24,8 @@ window_id = ContextVar("window_id", default="local")
 
 
 def channel(chat):
-    return bool(chat["type"].get("is_channel"))
-
-
-def eligible(m):
-    return (
-        m.get("is_channel_post")
-        and not m.get("is_outgoing")
-        and not m.get("self_destruct_type")
-        and m.get("can_be_saved", False)
-        and not m.get("restriction_info")
-    )
+    kind = chat["type"]
+    return bool(kind.get("is_channel") and kind.get("@type") == "chatTypeSupergroup")
 
 
 def body(msg):
@@ -172,7 +164,6 @@ def present(msg):
         "album": str(msg.get("media_album_id", "0")),
         "out": msg.get("is_outgoing", False),
         "saveable": bool(msg.get("can_be_saved") and not msg.get("restriction_info")),
-        "rateable": bool(eligible(msg)),
         "topic": forum_id(msg),
         "entities": (data.get("text") or data.get("caption") or {}).get("entities", [])
         if not msg.get("restriction_info")
@@ -258,6 +249,7 @@ def original(db, parts):
         max(p.get("edit_date") or p["date"] for p in parts),
         kind="channel",
     )
+    track_private(db, parts)
     db.execute(
         "INSERT OR REPLACE INTO tags VALUES(?,?,?)",
         (src, m["id"], int(m["content"]["@type"] != "messageText")),
@@ -325,6 +317,8 @@ class Reader:
         self.read_event = asyncio.Event()
         self.warming = False
         self.chats = {}
+        self.channel_groups = {}
+        self.pending_protection = {}
         self.memberships = {}
         self.active = set()
         self.excluded = set()
@@ -339,6 +333,9 @@ class Reader:
 
     def start(self):
         self.reset_prompt_proofs()
+        self.checked.clear()
+        self.completed_scans.clear()
+        self.scan_tokens.clear()
         for cid, c in self.chats.items():
             c["saved"] = cid == self.tg.me
         with store.transaction(self.path) as db:
@@ -346,8 +343,7 @@ class Reader:
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
         self.due = dict.fromkeys(self.active, 0)
         for cid in self.active | self.excluded:
-            if self.chats.get(cid, {}).get("protected"):
-                self.revoke(cid)
+            self.check_protection(cid)
         for key in ("main", "archive"):
             self.tg.background(self.load(key))
         self.warm_folders()
@@ -422,7 +418,8 @@ class Reader:
         )
         fields = ("id", "name", "avatar", "channel", "unread", "date", "lastMid", "protected")
         return [
-            dict({key: c[key] for key in fields}, active=cid in self.active)
+            dict({key: c[key] for key in fields}, active=cid in self.active,
+                 analyzable=can_analyze(self, cid))
             for cid, c in nlargest(limit, candidates, key=lambda item: (item[1]["date"], item[0]))
         ]
 
@@ -506,6 +503,13 @@ class Reader:
             return
         meta = self.dialogs.metadata(c)
         previous = self.chats.get(cid)
+        gid = c["type"].get("supergroup_id")
+        if channel(c) and gid:
+            self.channel_groups[cid] = gid
+        else:
+            self.channel_groups.pop(cid, None)
+        pending = self.pending_protection.pop(cid, False)
+        protected = c.get("has_protected_content", pending)
         if (
             previous and previous.get("channel") and previous.get("boundary") is not None
             and c.get("last_read_inbox_message_id") is not None
@@ -525,7 +529,8 @@ class Reader:
             "channel": channel(c),
             "private": c["type"]["@type"] == "chatTypePrivate",
             "supergroup": c["type"]["@type"] == "chatTypeSupergroup",
-            "protected": c.get("has_protected_content", False),
+            "protected": protected,
+            "visibility": self.dialogs.visibility.get(gid),
             "saved": self.tg.me is not None and c["type"].get("user_id") == self.tg.me,
             "unread": c["unread_count"],
             "marked": c.get("is_marked_as_unread", False),
@@ -548,8 +553,49 @@ class Reader:
             or previous.get("preview") != self.chats[cid]["preview"]
             or previous.get("positions") != self.chats[cid]["positions"]
             or previous.get("marked") != self.chats[cid]["marked"]
+            or previous.get("protected") != protected
+            or previous.get("visibility") != self.chats[cid]["visibility"]
         ):
             self.read_changed(cid)
+
+        if not previous or any(
+            previous.get(k) != self.chats[cid].get(k) for k in ("channel", "protected", "visibility")
+        ):
+            self.check_protection(cid, invalidate=previous is not None)
+
+    def change_visibility(self, cid, visibility):
+        self.chats[cid]["visibility"] = visibility
+        self.read_changed(cid)
+        self.check_protection(cid)
+
+    def check_protection(self, cid, *, invalidate=True):
+        chat = self.chats.get(cid)
+        if not chat:
+            return
+        if invalidate:
+            self.previews.pop(cid, None)
+            self.content_versions[cid] = self.content_versions.get(cid, 0) + 1
+        if chat.get("protected"):
+            self.forwards.revoke(cid)
+        if chat.get("visibility") == "denied":
+            self.unavailable(cid)
+            return
+        if getattr(self.tg, "state", None) != "ready" or cid not in self.active | self.excluded:
+            return
+        if chat.get("protected") and chat.get("visibility") == "public":
+            self.revoke(cid)
+        else:
+            if chat.get("visibility") in ("public", "private"):
+                with store.transaction(self.path) as db:
+                    if chat["visibility"] == "public":
+                        store.suspend_private(db, str(cid))
+                    else:
+                        store.restore_private(db, str(cid))
+            if invalidate:
+                self.checked.discard(cid)
+                self.invalidate_scan(cid)
+                if cid in self.active:
+                    self.due[cid] = 0
 
     def update(self, e):
         self.interactions.update(e)
@@ -589,7 +635,6 @@ class Reader:
                     "updateMessageEdited",
                     "updateMessageContent",
                     "updateChatLastMessage",
-                    "updateChatHasProtectedContent",
                     "updateChatIsMarkedAsUnread",
                     "updateChatReadInbox",
                 )
@@ -608,6 +653,7 @@ class Reader:
                 c["replyMarkup"] = str((e.get("reply_markup_message") or {}).get("id", 0))
             if typ == "updateChatHasProtectedContent":
                 c["protected"] = e["has_protected_content"]
+                self.check_protection(cid)
             if typ == "updateChatPosition":
                 p = e["position"]
                 c["positions"][folder_key(p["list"])] = int(p["order"])
@@ -630,16 +676,15 @@ class Reader:
             if typ == "updateChatReadInbox":
                 c.update(boundary=e["last_read_inbox_message_id"], unread=e["unread_count"])
                 self.read_changed(cid)
+        if typ == "updateChatHasProtectedContent" and not c:
+            self.pending_protection[cid] = e["has_protected_content"]
+            self.checked.discard(cid)
+            self.invalidate_scan(cid)
+            if cid in self.active:
+                self.due[cid] = 0
         if self.tg.state != "ready":
             return
-        if typ == "updateNewChat" and e["chat"].get("has_protected_content"):
-            cid = e["chat"]["id"]
-            if cid in self.active or cid in self.excluded:
-                self.revoke(cid)
-        elif typ == "updateChatHasProtectedContent" and e["has_protected_content"]:
-            if cid in self.active or cid in self.excluded:
-                self.revoke(cid)
-        elif typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
+        if typ == "updateDeleteMessages" and e.get("is_permanent") and not e.get("from_cache"):
             if cid in self.active or cid in self.excluded:
                 self.purge_deleted(cid, e["message_ids"])
         elif typ == "updateMessageEdited" and (cid in self.active or cid in self.excluded):
@@ -651,7 +696,7 @@ class Reader:
             return
         elif typ == "updateNewMessage":
             self.due[cid] = 0
-        elif typ == "updateChatReadInbox":
+        elif typ == "updateChatReadInbox" and can_analyze(self, cid):
             with store.transaction(self.path) as db:
                 store.read_to(db, str(cid), e["last_read_inbox_message_id"])
 
@@ -792,10 +837,21 @@ class Reader:
         self.checked.discard(cid)
         self.due.pop(cid, None)
         with store.transaction(self.path) as db:
-            store.exclude(db, str(cid))
-            db.execute("DELETE FROM posts WHERE source=?", (str(cid),))
-            db.execute("DELETE FROM audit WHERE source=?", (str(cid),))
-            db.execute("DELETE FROM bookmarks WHERE source=?", (str(cid),))
+            src = str(cid)
+            store.suspend_private(db, src)
+            store.exclude(db, src)
+            db.execute(
+                """DELETE FROM posts WHERE source=? AND NOT EXISTS(
+                   SELECT 1 FROM private_posts x WHERE x.source=posts.source AND x.mid=posts.mid)""",
+                (src,),
+            )
+            db.execute("DELETE FROM audit WHERE source=?", (src,))
+            db.execute(
+                """DELETE FROM bookmarks WHERE source=? AND NOT EXISTS(
+                   SELECT 1 FROM private_posts x WHERE x.source=bookmarks.source
+                   AND x.mid=bookmarks.mid)""",
+                (src,),
+            )
             self.reset_predictions(db)
 
     async def load(self, key):
@@ -851,7 +907,7 @@ class Reader:
                 self.forums.watch(cid, background=not included)
             if not included:
                 continue
-            row = dict(c, active=cid in self.active)
+            row = dict(c, active=cid in self.active, analyzable=can_analyze(self, cid))
             if c.get("forum"):
                 row.update(
                     self.forums.last_message(cid),
@@ -878,13 +934,31 @@ class Reader:
         }
 
     async def chat(self, cid):
+        version = self.content_versions.get(cid, 0)
         chat = await self.read_call("getChat", chat_id=cid)
-        if chat["type"]["@type"] == "chatTypeSecret":
+        if version != self.content_versions.get(cid, 0):
+            raise TelegramError(409)
+        if chat["id"] != cid or chat["type"]["@type"] == "chatTypeSecret":
             raise TelegramError(403)
         self.remember(chat)
-        if cid in self.dialogs.banned.values():
+        if cid in self.dialogs.banned.values() or self.chats[cid].get("visibility") == "denied":
             raise TelegramError(403, channel_private=True)
         return chat
+
+    async def confirm_visibility(self, cid):
+        gid = self.channel_groups.get(cid)
+        if not gid or self.chats[cid].get("visibility") is not None:
+            return
+        version = self.content_versions.get(cid, 0)
+        try:
+            group = await self.call("getSupergroup", supergroup_id=gid)
+        except TelegramError as exc:
+            if exc.channel_private:
+                self.unavailable(cid)
+            raise
+        if group.get("id") != gid or version != self.content_versions.get(cid, 0):
+            raise TelegramError(409)
+        self.dialogs.update({"@type": "updateSupergroup", "supergroup": group})
 
     async def message(self, cid, mid):
         return await self.read_call("getMessage", chat_id=cid, message_id=mid)
@@ -1077,7 +1151,12 @@ class Reader:
             result["pinned"] = bool(parts[0].get("is_pinned"))
             result["parts"] = [present(x) for x in parts]
             result["body"] = combined(parts)
-            result["rateable"] = all(eligible(x) for x in parts)
+        result["rateable"] = all(can_process(self, x) for x in parts)
+        result["exportable"] = can_export(self, parts)
+        if not result["exportable"]:
+            result["saveable"] = False
+            for part in result.get("parts", []):
+                part.update(saveable=False, exportable=False)
         return result
 
     async def preview_channel(self, cid):
@@ -1205,6 +1284,8 @@ class Reader:
             self.previews.pop(cid, None)
         if direction in ("after", "before"):
             msgs = [m for m in msgs if (m["id"] > anchor if newer else m["id"] < anchor)]
+        if c["channel"] and (c["protected"] or any(m.get("can_be_saved") is False for m in msgs)):
+            await self.confirm_visibility(cid)
         check_history_access()
         # Only a fresh page in the open chat can lift a temporary media denial.
         # Active sources still require scan() to restore their processing proofs.
@@ -1254,13 +1335,22 @@ class Reader:
         version = self.content_versions.get(cid, 0)
         epoch = self.prompt_epoch
         chat = await self.chat(cid)
-        if not channel(chat) or chat.get("has_protected_content"):
+        if self.chats[cid].get("protected"):
+            await self.confirm_visibility(cid)
+        if not can_analyze(self, cid):
             raise TelegramError(403)
+        proof = self.content_versions.get(cid, 0)
         m = await self.message(cid, mid)
         if not published(m, cid) or m["id"] != mid:
             raise TelegramError(403)
         parts = await self.parts(m)
-        if parts[-1]["id"] != mid or not all(eligible(x) for x in parts):
+        if proof != self.content_versions.get(cid, 0) and not impression:
+            raise TelegramError(409)
+        if any(x.get("can_be_saved") is False for x in parts):
+            await self.confirm_visibility(cid)
+        if parts[-1]["id"] != mid or not all(
+            x["chat_id"] == cid and can_process(self, x) for x in parts
+        ):
             raise TelegramError(403)
         if impression:
             from .feed_reads import verify
@@ -1318,10 +1408,18 @@ class Reader:
             return
         src = str(cid)
         boundary = chat.get("last_read_inbox_message_id")
-        if chat.get("has_protected_content"):
-            self.revoke(cid)
+        if not self.chats[cid].get("channel") or boundary is None or cid not in self.active:
             return
-        if not channel(chat) or boundary is None or cid not in self.active:
+        if self.chats[cid].get("visibility") is None:
+            with store.transaction(self.path) as db:
+                pending = db.execute(
+                    "SELECT 1 FROM private_posts WHERE source=? LIMIT 1", (src,)
+                ).fetchone()
+            if pending or self.chats[cid].get("protected"):
+                await self.confirm_visibility(cid)
+                if self.chats[cid].get("visibility") is None:
+                    return
+        if self.scan_tokens.get(cid) is not token:
             return
         with store.transaction(self.path) as db:
             db.execute("INSERT OR IGNORE INTO scans(source) VALUES(?)", (src,))
@@ -1333,6 +1431,10 @@ class Reader:
         msgs = await albums.complete_edges(
             msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
         )
+        if any(msg.get("can_be_saved") is False for msg in msgs):
+            await self.confirm_visibility(cid)
+            if self.chats[cid].get("visibility") is None:
+                return
         if (
             cid not in self.active
             or self.tg.state != "ready"
@@ -1361,9 +1463,10 @@ class Reader:
                 # Keep the old watermark and retry, even if TDLib returned [].
                 self.due[cid] = time.monotonic() + 15
                 return
+            self.blocked.discard(cid)
             store.read_to(db, src, boundary)
             for parts in albums.groups(msgs):
-                if not all(eligible(x) and x["chat_id"] == cid for x in parts):
+                if not all(can_process(self, x) and x["chat_id"] == cid for x in parts):
                     continue
                 if parts[-1]["id"] > stop:
                     original(db, parts)
@@ -1379,7 +1482,6 @@ class Reader:
             else:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
-        self.blocked.discard(cid)
         self.checked.add(cid)
         from .feed_reads import flush
 
@@ -1412,7 +1514,9 @@ class Reader:
             processed += 1
             key = pilot.token(r["source"], r["mid"], r["revision"])
             chat = self.chats.get(int(r["source"]))
-            if chat and (chat.get("protected") or not chat["channel"]):
+            if chat and not can_analyze(self, int(r["source"])):
+                continue
+            if r["private"] and (not chat or chat.get("visibility") != "private"):
                 continue
             if not semantic and (not chat or r["label"] in ("repeat", "style", "ad")):
                 continue
@@ -1422,16 +1526,15 @@ class Reader:
                 meta[key]["broadTopic" if r["broad"] else "topic"] = r["topic"]
             if ads and r["not_ad"]:
                 meta[key]["notAd"] = True
-            if (
-                key in known or len(fresh) >= 16 or not chat or not r["active"]
-                or int(r["source"]) in self.blocked
-            ):
+            if key in known or len(fresh) >= 16 or not chat or not r["active"]:
+                continue
+            if (r["private"] or chat.get("protected")) and int(r["source"]) not in self.checked:
                 continue
             try:
                 m = await self.message(int(r["source"]), r["mid"])
                 parts = await self.parts(m)
                 if max(p.get("edit_date") or p["date"] for p in parts) == r["revision"] and all(
-                    eligible(p) for p in parts
+                    p["chat_id"] == int(r["source"]) and can_process(self, p) for p in parts
                 ):
                     fresh[key] = combined(parts)
             except TelegramError as exc:

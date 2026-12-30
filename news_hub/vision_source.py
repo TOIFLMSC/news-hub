@@ -13,8 +13,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import albums, pilot, store
-from .interactions import message_stamp, paid_post
-from .reader import combined, eligible, media, original
+from .channel_access import can_analyze, can_process, paid_post
+from .interactions import message_stamp
+from .reader import combined, media, original
 from .telegram import TelegramError
 from .vision_meter import Paused
 
@@ -38,13 +39,10 @@ class Checks(BaseModel, extra="forbid"):
 
 def allowed(row, reader):
     cid = int(row["source"])
-    chat = reader.chats.get(cid)
     return (
         cid in reader.checked
         and cid in reader.active
-        and chat
-        and chat["channel"]
-        and not chat.get("protected")
+        and can_analyze(reader, cid)
     )
 
 
@@ -65,6 +63,8 @@ def candidates(db, scope, reader, address=None):
         LEFT JOIN broad_topics b USING(source,mid,revision)
         LEFT JOIN jobs j USING(source,mid)
         WHERE s.active AND NOT s.excluded AND {where}
+        AND NOT EXISTS(SELECT 1 FROM private_posts x
+                       WHERE x.source=p.source AND x.mid=p.mid AND x.suspended)
         ORDER BY p.published DESC,p.source,p.mid DESC""",
         address or (),
     )
@@ -93,7 +93,7 @@ def reading(path):
         yield db
 
 
-def check_parts(parts, row):
+def check_parts(reader, parts, row):
     require(0 < len(parts) <= 10 and parts[-1]["id"] == row["mid"])
     require(max(m.get("edit_date") or m["date"] for m in parts) == row["revision"])
     require([m["id"] for m in parts] == (row["album"] or [row["mid"]]))
@@ -102,7 +102,7 @@ def check_parts(parts, row):
         require(
             str(part["chat_id"]) == row["source"]
             and albums.key(part) == albums.key(parts[-1])
-            and eligible(part)
+            and can_process(reader, part)
         )
     # A valid original can still lack supported cloud input. Never grant
     # local-only status to stale, unavailable or partially fetched material.
@@ -177,11 +177,11 @@ def parent_record(path, row, mid, scope, existing=None):
 def check_original(path, reader, item, row, parts, version, *, local_proof, child=None):
     """Only a newer, fully eligible original with the same membership may advance."""
     if not local_proof or item.scope != "feed" or not parts:
-        return check_parts(parts, row)
+        return check_parts(reader, parts, row)
     revision = max(p.get("edit_date") or p["date"] for p in parts)
     if revision <= row["revision"]:
-        return check_parts(parts, row)
-    require(check_parts(parts, {**row, "revision": revision}))
+        return check_parts(reader, parts, row)
+    require(check_parts(reader, parts, {**row, "revision": revision}))
     cid = int(row["source"])
     with store.transaction(path) as db:
         require(
