@@ -20,6 +20,7 @@ function toast(msg,undo){
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,4200);
 }
 function error(e){
+  if(e.name==="AbortError")return;
   if(e.status===401){sessionStorage.removeItem("session");location.reload();return}
   toast(e.status===507?"Мало места. Сбор временно остановлен.":"Не удалось загрузить данные. Повтори попытку.");
 }
@@ -29,10 +30,14 @@ async function api(path,body,image=false){
   if(session)headers.Authorization="Bearer "+session;
   const options={headers,cache:"no-store"};
   if(path==="/api/decision"&&body?.label==="seen")options.keepalive=true;
-  if(portal.enabled)portal.authorize(options);
+  const recheck=portal.enabled&&portal.authorize(options,path);
   if(body!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body)}
   const resp=await fetch(path,options);
   if(!resp.ok){
+    if(resp.status===401&&recheck){
+      recheck();
+      throw new DOMException("Window verification required","AbortError");
+    }
     const detail=await resp.json().catch(()=>({}));
     throw Object.assign(new Error(typeof detail.detail==="string"&&resp.status===409?detail.detail:"Request failed"),
       {status:resp.status,detail:detail.detail});
@@ -3922,7 +3927,10 @@ function touchActivity(){if(news||chat?.active)lastInput=Date.now()}
 for(const event of ["wheel","touchmove","pointerdown","keydown"])sc.addEventListener(event,touchActivity,{passive:true});
 function flushActivity(){
   if(!activeSeconds)return;
-  api("/api/pilot/time",{mode:news?feedMode:"telegram",seconds:activeSeconds}).catch(()=>{});
+  const seconds=activeSeconds;
+  api("/api/pilot/time",{mode:news?feedMode:"telegram",seconds}).catch(e=>{
+    if(e.name==="AbortError"&&portal.enabled)activeSeconds+=seconds;
+  });
   activeSeconds=0;
 }
 setInterval(()=>{
@@ -3931,6 +3939,11 @@ setInterval(()=>{
   }
 },1000);
 document.addEventListener("visibilitychange",()=>{if(document.hidden)flushActivity()});
+window.addEventListener("hubresume",()=>{
+  flushActivity();
+  watchUnread();
+  schedule();
+});
 ui("modes").onclick=e=>{
   const b=e.target.closest("button");if(!b)return;
   flushActivity();feedMode=b.dataset.mode;

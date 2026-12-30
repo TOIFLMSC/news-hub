@@ -1,12 +1,17 @@
 "use strict";
 const portal=(()=>{
   const root=document.documentElement,enabled=root.classList.contains("public");
-  let token="",view="",hiddenAt=0,lastAction=0,guard=0,loggingOut=false;
-  const active=new AbortController();
-  function authorize(options){
+  const lockMs=300000;
+  let token="",view="",phase=0,loggingOut=false,resumeTimer=0;
+  let active=new AbortController(),recheck,refreshDevices;
+  const receipts=new AbortController();
+  function authorize(options,path){
     if(!token)throw Object.assign(new Error("Locked"),{status:401});
+    if(root.classList.contains("locked"))throw new DOMException("Window suspended","AbortError");
     Object.assign(options.headers,{"X-Hub":"1","X-Window":token});
-    options.signal=active.signal;
+    const id=phase;
+    options.signal=(path==="/api/decision"||path==="/api/pilot/time"?receipts:active).signal;
+    return ()=>recheck(id);
   }
   function media(path,topic){
     if(topic!=null)path+=(path.includes("?")?"&":"?")+"topic="+topic;
@@ -19,18 +24,22 @@ const portal=(()=>{
       opts.body=JSON.stringify(data);
     }
     opts.keepalive=action==="lock"||action==="sleep";
+    if(action==="visible"||action==="resume")opts.signal=AbortSignal.timeout(10000);
     const res=await fetch("/access/"+action,opts);
     if(!res.ok)throw Object.assign(new Error("Access"),{status:res.status});
     return res.json();
   }
   function cover(){
+    clearTimeout(resumeTimer);
     root.classList.add("locked");
+    active.abort();
     document.querySelectorAll("audio,video").forEach(el=>el.pause());
   }
   function exit(action="lock"){
     if(loggingOut)return;
-    loggingOut=true;cover();active.abort();
+    loggingOut=true;cover();receipts.abort();
     if(action==="logout"){
+      document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close());
       const gate=ui("gate"),box=create("section");
       gate.replaceChildren(box);
       async function attempt(){
@@ -48,39 +57,88 @@ const portal=(()=>{
     token=view="";
     Promise.race([done,new Promise(r=>setTimeout(r,1200))]).then(()=>location.replace("/"));
   }
-  async function check(action){
-    const seq=++guard;
-    try{
-      await call(action,{});
-      if(seq===guard&&!document.hidden&&!loggingOut){
-        hiddenAt=0;root.classList.remove("locked");
+  function watch(ready){
+    let hiddenAt=null,lastAction=0,verifiedAt=Date.now(),timer=0,probe=0;
+    const gate=ui("gate");
+    const current=id=>phase===id&&!document.hidden&&!loggingOut;
+    async function check(action,retryUntil=0){
+      const id=phase,started=Date.now(),seq=++probe;
+      if(!current(id))return;
+      if(retryUntil){
+        // A stalled request can outlive the remaining sleep lease. Supersede it once.
+        resumeTimer=setTimeout(()=>{
+          if(current(id)&&seq===probe&&Date.now()<retryUntil)check(action);
+        },Math.min(250,(retryUntil-started)/2));
       }
-    }catch{exit()}
-  }
-  function watch(){
+      try{
+        await call(action,{phase:id});
+        if(!current(id)||seq!==probe)return;
+        clearTimeout(resumeTimer);
+        verifiedAt=started;
+        if(root.classList.contains("locked")){
+          active=new AbortController();
+          gate.replaceChildren();
+          root.classList.remove("locked");
+          if(ready){ready();ready=null}
+          else{
+            refreshDevices?.();
+            window.dispatchEvent(new Event("hubresume"));
+          }
+        }
+        timer=setTimeout(()=>check("visible"),30000);
+      }catch(e){
+        if(!current(id)||seq!==probe)return;
+        clearTimeout(resumeTimer);
+        if(e.status===401||e.status===403)return exit();
+        // One immediate retry can still reach the server before the sleep deadline.
+        if(Date.now()<retryUntil&&(e.name==="TypeError"||e.name==="TimeoutError")){
+          return check(action);
+        }
+        if(Date.now()-verifiedAt>=lockMs)cover();
+        if(root.classList.contains("locked")){
+          const box=create("section");
+          box.append(create("p","Проверяем доступ. Ждём подключения…"));
+          gate.replaceChildren(box);
+        }
+        timer=setTimeout(()=>check(action),5000);
+      }
+    }
+    recheck=id=>{
+      if(!current(id)||root.classList.contains("locked"))return;
+      clearTimeout(timer);
+      cover();
+      check("visible");
+    };
     function hide(){
-      if(!token||hiddenAt)return;
-      guard++;hiddenAt=Date.now();cover();
-      call("sleep",{}).catch(()=>{});
+      if(!token||hiddenAt!==null||loggingOut)return;
+      clearTimeout(timer);
+      hiddenAt=Date.now();cover();
+      call("sleep",{phase:++phase}).catch(()=>{});
     }
     function show(){
-      if(!hiddenAt||document.hidden)return;
-      if(Date.now()-hiddenAt>=300000)return exit();
-      check("resume");
+      if(hiddenAt===null||document.hidden||loggingOut)return;
+      const elapsed=Date.now()-hiddenAt;
+      if(elapsed<0||elapsed>=lockMs)return exit();
+      const retryUntil=lockMs-elapsed<=5000?hiddenAt+lockMs:0;
+      hiddenAt=null;phase++;
+      check("resume",retryUntil);
     }
     document.addEventListener("visibilitychange",()=>document.hidden?hide():show());
     window.addEventListener("pagehide",hide);
     window.addEventListener("pageshow",show);
     for(const event of ["pointerdown","keydown","wheel","touchmove","scroll"]){
       document.addEventListener(event,e=>{
-        if(!e.isTrusted||hiddenAt||document.hidden||Date.now()-lastAction<12000)return;
-        lastAction=Date.now();check("active");
+        if(!e.isTrusted||root.classList.contains("locked")||document.hidden||
+            Date.now()-lastAction<12000)return;
+        const id=phase;
+        lastAction=Date.now();
+        call("active",{phase:id}).catch(e=>{
+          if(e.status===401||e.status===403)recheck(id);
+        });
       },{capture:true,passive:true});
     }
-    setInterval(()=>{
-      if(!hiddenAt&&!document.hidden&&!loggingOut)check("check");
-    },30000);
     if(document.hidden)hide();
+    else check("visible");
   }
   function field(form,name,label,type,autocomplete,min=1,max=512){
     const row=create("label",label),input=create("input");
@@ -92,6 +150,50 @@ const portal=(()=>{
   }
   function pin(form,name="pin",label="PIN-код · 6 цифр"){
     return field(form,name,label,"password","off",6,6);
+  }
+  function keypad(form){
+    form.classList.add("keypad");
+    form.tabIndex=-1;
+    form.setAttribute("aria-label","PIN-код · 6 цифр");
+    const input=create("input"),dots=create("div",null,"pinDots"),keys=create("fieldset");
+    input.name="pin";input.type="hidden";
+    dots.setAttribute("role","status");
+    for(let i=0;i<6;i++)dots.append(create("span"));
+    function draw(){
+      const n=input.value.length;
+      dots.setAttribute("aria-label",n+" из 6 цифр");
+      Array.from(dots.children).forEach((dot,i)=>dot.classList.toggle("filled",i<n));
+    }
+    function enter(key){
+      if(keys.disabled||!form.isConnected)return;
+      form.querySelector(".issue").textContent="";
+      input.value=key==="Backspace"?input.value.slice(0,-1):input.value+key;
+      draw();
+      if(input.value.length===6)form.requestSubmit();
+    }
+    for(const digit of "1234567890")keys.append(button(digit,()=>enter(digit)));
+    const remove=button("⌫",()=>enter("Backspace"),"pinDelete");
+    remove.setAttribute("aria-label","Удалить последнюю цифру");
+    keys.append(remove);
+    form.append(input,dots,keys);
+    form.onkeydown=e=>{
+      if(e.ctrlKey||e.metaKey||e.altKey||!/^([0-9]|Backspace)$/.test(e.key))return;
+      e.preventDefault();
+      if(!e.repeat)enter(e.key);
+    };
+    form.onpaste=e=>{
+      e.preventDefault();
+      const value=e.clipboardData.getData("text");
+      if(/^[0-9]{6}$/.test(value)&&!keys.disabled){
+        input.value=value;draw();form.requestSubmit();
+      }
+    };
+    draw();
+    return busy=>{
+      keys.disabled=busy;
+      input.value="";draw();
+      if(!busy)form.focus({preventScroll:true});
+    };
   }
   function submit(form,label,fn){
     const send=create("button",label,"enter"),issue=create("div",null,"issue");
@@ -122,12 +224,16 @@ const portal=(()=>{
     const progress=create("p",null,"signinStep");
     progress.setAttribute("aria-live","polite");
     wrap.append(progress);
+    let signinPhase=0;
+    document.addEventListener("visibilitychange",()=>{if(document.hidden)signinPhase++});
+    window.addEventListener("pagehide",()=>signinPhase++);
     function show(step,challenge="",notice=""){
       const pos=steps.indexOf(step);
       if(pos<0)return location.reload();
       progress.hidden=steps.length===1;
       progress.textContent="Шаг "+(pos+1)+" из "+steps.length;
       const form=create("form",null,"credentials");
+      let keypadBusy;
       if(step==="full"){
         field(form,"login","Логин","text","username",1,96);
         field(form,"password","Пароль","password","current-password");
@@ -147,6 +253,8 @@ const portal=(()=>{
           otp.focus();
         },"alternate");
         form.append(toggle);
+      }else if(matchMedia("(any-pointer: coarse)").matches){
+        keypadBusy=keypad(form);
       }else{
         const input=pin(form);
         // Keep an extra character so an oversized paste cannot become a valid PIN.
@@ -156,15 +264,20 @@ const portal=(()=>{
         };
         input.addEventListener("input",autoSubmit);
         input.addEventListener("change",autoSubmit);
+        input.onpaste=e=>{
+          if(!/^[0-9]{1,6}$/.test(e.clipboardData.getData("text")))e.preventDefault();
+        };
       }
       const label=step==="full"?"Войти":step==="code"?"Подтвердить":"Разблокировать";
       submit(form,label,async data=>{
         if(!form.isConnected)return;
+        const started=signinPhase;
         const pinInput=step==="pin"?form.elements.pin:null;
         if(pinInput){
           if(!/^[0-9]{6}$/.test(data.pin))return;
           pinInput.value="";
           pinInput.readOnly=true;
+          keypadBusy?.(true);
         }
         let response;
         try{
@@ -179,26 +292,32 @@ const portal=(()=>{
           if(e.status===401){
             const input=form.elements[step==="full"?"password":step];
             if(pinInput)pinInput.readOnly=false;
-            input.value="";input.focus();
+            input.value="";if(!keypadBusy)input.focus();
             form.querySelector(".issue").textContent=step==="full"?"Проверь логин и пароль.":
               step==="pin"?"Неверный PIN. Попробуй ещё раз.":"Проверь код и попробуй ещё раз.";
             return;
           }
           throw e;
         }finally{
-          if(pinInput)pinInput.readOnly=false;
+          if(pinInput){
+            pinInput.readOnly=false;
+            keypadBusy?.(false);
+            if(!keypadBusy&&form.isConnected)pinInput.focus({preventScroll:true});
+          }
         }
         form.reset();
         if(response.step)return show(response.step,response.challenge);
         if(!response.window||!response.view)return location.reload();
         token=response.window;view=response.view;
-        gate.replaceChildren();root.classList.remove("locked");
-        watch();await ready();
+        if(started!==signinPhase||document.hidden)return exit();
+        gate.replaceChildren();
+        watch(ready);
       });
       wrap.querySelector("form")?.remove();
       wrap.append(form);
       form.querySelector(".issue").textContent=notice;
-      form.querySelector("input").focus({preventScroll:true});
+      if(keypadBusy)form.querySelector(".enter").hidden=true;
+      (keypadBusy?form:form.querySelector("input")).focus({preventScroll:true});
     }
     show(mode);
   }
@@ -219,8 +338,23 @@ const portal=(()=>{
       if(rows.length>1)list.append(button("Завершить все остальные",()=>revoke("others"),"prefLink"));
       list.append(button("Выйти на этом устройстве",()=>exit("logout"),"prefLink"));
     };
-    async function revoke(target){draw((await call("revoke?target="+target,{})).devices)}
-    draw((await call("devices",{})).devices);
+    let seq=0;
+    async function load(target){
+      if(id!==dialogRun)return;
+      const started=phase,request=++seq;
+      try{
+        const rows=await call(target?"revoke?target="+target:"devices",{});
+        if(started===phase&&request===seq)draw(rows.devices);
+        else if(target&&!root.classList.contains("locked"))await load();
+      }catch(e){
+        if(started!==phase||request!==seq||id!==dialogRun)return;
+        if(e.status===401)return recheck(started);
+        error(e);
+      }
+    }
+    function revoke(target){return load(target)}
+    refreshDevices=()=>load();
+    await load();
   }
   async function setup(){
     const id=dialog("Защита веб-доступа");

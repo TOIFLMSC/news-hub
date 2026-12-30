@@ -315,6 +315,148 @@ class AccessTests(unittest.TestCase):
             clock.monotonic.return_value = w.until
             self.request("/access/resume", 401, {}, **a)
 
+    def test_visible_window_does_not_renew_device_trust(self):
+        self.start()
+        a, view = self.unlock(self.codes[1])
+        token = a["Cookie"].split("=", 1)[1]
+        row = self.owner.device(token)
+        with patch("news_hub.portal.time", wraps=time) as clock:
+            start = clock.monotonic.return_value = time.monotonic()
+            for elapsed in range(240, 13 * 3600, 240):
+                clock.monotonic.return_value = start + elapsed
+                res, _ = self.request("/access/visible", body={"phase": 0}, **a)
+                self.assertIsNone(res.getheader("set-cookie"))
+            self.request("/api/auth", **a)
+            self.request("/media/2/1?view=" + view, 409, **a)
+            self.assertEqual(self.owner.device(token)["used"], row["used"])
+            clock.time.return_value = row["used"] + 7 * DAY
+            self.request("/access/visible", 401, {"phase": 0}, **a)
+            self.request("/api/auth", 401, **a)
+
+    def test_window_background_order_and_isolation(self):
+        self.start()
+        a, view = self.unlock(self.codes[1])
+        _, body = self.request(
+            "/access/unlock",
+            body={"step": "pin", "client": secrets.token_hex(32), "pin": self.data["pin"]},
+            Cookie=a["Cookie"],
+        )
+        b = a | {"X-Window": json.loads(body)["window"]}
+        with patch("news_hub.portal.time", wraps=time) as clock:
+            start = clock.monotonic.return_value = time.monotonic()
+            self.request("/access/sleep", body={"phase": 1}, **a)
+            self.request("/api/auth", 401, **a)
+            self.request("/media/2/1?view=" + view, 401, **a)
+            self.request("/api/auth", **b)
+            clock.monotonic.return_value = start + 299
+            self.request("/access/sleep", body={"phase": 1}, **a)
+            self.request("/access/visible", 409, {"phase": 0}, **a)
+            self.request("/access/active", 409, {"phase": 0}, **a)
+            clock.monotonic.return_value = start + 299.1
+            self.request("/access/resume", body={"phase": 2}, **a)
+            clock.monotonic.return_value = start + 300
+            self.request("/access/resume", body={"phase": 2}, **a)
+            self.request("/api/auth", **a)
+            self.request("/access/sleep", 409, {"phase": 1}, **a)
+            self.request("/api/auth", **a)
+            self.request("/access/sleep", body={"phase": 3}, **a)
+            self.request("/access/resume", 409, {"phase": 2}, **a)
+            self.request("/access/visible", body={"phase": 0}, **b)
+            clock.monotonic.return_value = start + 600
+            self.request("/access/resume", 401, {"phase": 4}, **a)
+            clock.monotonic.return_value = start + 604
+            self.request("/access/resume", 401, {"phase": 4}, **a)
+            self.request("/api/auth", 401, **a)
+            self.request("/api/auth", 401, **b)
+            self.request("/access/visible", body={"phase": 0}, **b)
+
+    def test_reconnect_after_network_loss_and_missing_sleep(self):
+        self.start()
+        a, view = self.unlock(self.codes[1])
+        token = a["Cookie"].split("=", 1)[1]
+        row = self.owner.device(token)
+        with patch("news_hub.portal.time", wraps=time) as clock:
+            start = clock.monotonic.return_value = time.monotonic()
+            clock.time.return_value = row["used"]
+            self.request("/access/visible", body={"phase": 0}, **a)
+            for elapsed, action, phase in ((301, "visible", 0), (301 + 15 + 299, "resume", 2)):
+                clock.monotonic.return_value = start + elapsed
+                clock.time.return_value = row["used"] + elapsed
+                asyncio.run(self.portal.sweep_windows())
+                self.request("/api/auth", 401, **a)
+                self.request("/media/2/1?view=" + view, 401, **a)
+                self.request("/access/active", 401, {"phase": 0}, **a)
+                self.request("/access/devices", 401, {}, **a)
+                res, _ = self.request("/access/" + action, body={"phase": phase}, **a)
+                self.assertIsNone(res.getheader("set-cookie"))
+                self.request("/api/auth", **a)
+                self.assertEqual(self.owner.device(token)["used"], row["used"])
+            self.request("/access/sleep", 409, {"phase": 1}, **a)
+            clock.monotonic.return_value += 301
+            self.request("/access/sleep", body={"phase": 3}, **a)
+            self.request("/api/auth", 401, **a)
+            self.request("/access/visible", 401, {"phase": 3}, **a)
+            clock.monotonic.return_value += 300
+            self.request("/access/resume", 401, {"phase": 4}, **a)
+            self.request("/access/visible", 401, {"phase": 3}, **a)
+            asyncio.run(self.portal.sweep_windows())
+            self.assertEqual(self.portal.windows, {})
+
+    def test_lock_after_network_loss_invalidates_recovery(self):
+        self.start()
+        a, _ = self.unlock(self.codes[1])
+        with patch("news_hub.portal.time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + 301
+            self.request("/access/lock", body={}, **a)
+            self.request("/access/visible", 401, {"phase": 0}, **a)
+            self.request("/access/resume", 401, {"phase": 2}, **a)
+
+    def test_sleep_after_commit_preserves_receipts(self):
+        self.start()
+        a, _ = self.unlock(self.codes[1])
+        with store.transaction(self.path) as db:
+            for mid in (1, 2):
+                store.ingest(db, "42", mid, 1, "fixture", 1, kind="channel")
+        private = self.portal.private
+        ready, release = threading.Event(), threading.Event()
+        received = []
+
+        async def delayed(scope, receive, send):
+            async def wait_for_sleep(event):
+                if event["type"] == "http.response.start":
+                    received.append(scope["path"])
+                    if len(received) == 3:
+                        ready.set()
+                    await asyncio.to_thread(release.wait, 5)
+                await send(event)
+
+            await private(scope, receive, wait_for_sleep)
+
+        self.portal.private = delayed
+        with ThreadPoolExecutor(3) as pool:
+            writes = [
+                pool.submit(self.request, "/api/decision", body={
+                    "source": "42", "mid": mid, "label": label
+                }, **a)
+                for mid, label in ((1, "seen"), (2, "like"))
+            ]
+            writes.append(pool.submit(
+                self.request, "/api/pilot/time", body={"mode": "all", "seconds": 7}, **a
+            ))
+            try:
+                self.assertTrue(ready.wait(5))
+                self.request("/access/sleep", body={"phase": 1}, **a)
+                self.request("/api/pilot/time", 401, {"mode": "all", "seconds": 7}, **a)
+            finally:
+                release.set()
+            for write in writes:
+                write.result()
+        self.request("/access/resume", body={"phase": 2}, **a)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT sum(seen) FROM posts").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "like")
+            self.assertEqual(db.execute("SELECT seconds FROM activity").fetchone()[0], 7)
+
     def test_range_topic(self):
         tg = SimpleNamespace(path=self.path, call=AsyncMock(), state="ready")
         with patch.dict(os.environ, self.env):

@@ -105,6 +105,16 @@ class Owner:
         with closing(sqlite3.connect(self.path)) as db:
             return bool(db.execute("SELECT 1 FROM web_owner").fetchone())
 
+    def trusted_devices(self):
+        now = time.time()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            return {
+                row["id"]
+                for row in db.execute("SELECT id,used,verified FROM web_devices")
+                if required(row, now) == "pin"
+            }
+
     def factor(self, db, owner, code, now):
         if len(code) == 24:
             return bool(db.execute("DELETE FROM web_codes WHERE code=?", (digest(code),)).rowcount)
