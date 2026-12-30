@@ -370,7 +370,12 @@ article.bubble{max-width:89%}
 }
 @media(max-width:340px){.videoControls select{max-width:56px}}
 #canvas:has(.videoControls)~#mediaBar{padding-bottom:calc(10px + env(safe-area-inset-bottom))}
-#canvas:has(.videoControls)~#mediaBar #caption{display:none}
+@media(min-width:761px){
+  #canvas:has(.videoControls)~#mediaBar #caption:not(:empty){margin-bottom:100px}
+  #viewer:has(#caption:not(:empty)) #canvas:has(.videoControls):not(:fullscreen) video{
+    max-height:calc(85dvh - 140px);margin-bottom:calc(96px + 15dvh)
+  }
+}
 #viewer button,#viewer a{color:white;display:grid;place-items:center;min-width:44px;height:44px;cursor:pointer;padding:6px;border-radius:50%;background:#0003;text-shadow:0 1px 4px black}
 #viewer :is(button,a):hover{background:#0009}
 #viewer button:disabled{opacity:.2;cursor:default}
@@ -424,13 +429,13 @@ header strong small{display:block;letter-spacing:normal;font:500 12px/1.1 "Segoe
 #posts .tile.note .noteSound,.tile.note .noteSound{position:absolute;top:7px;left:calc(50% - 22px);width:44px;height:44px;padding:10px;background:#07142196;color:white;border-radius:50%}
 #listening{
   position:fixed;z-index:7;right:max(12px,env(safe-area-inset-right));
-  top:calc(var(--head) + 12px + env(safe-area-inset-top));display:flex;align-items:center;
+  top:var(--float-top);display:flex;align-items:center;
   max-width:calc(100vw - 24px);color:white;background:#09111b;border-radius:28px;
   box-shadow:0 5px 24px #0006
 }
 #listening audio{width:min(300px,calc(100vw - 68px));height:44px}
 #listening.round{
-  width:clamp(106px,var(--size,150px),min(70vw,60dvh,360px));aspect-ratio:1;
+  width:clamp(106px,var(--size,150px),min(70vw,var(--float-max),360px));aspect-ratio:1;
   border-radius:50%;touch-action:none;user-select:none
 }
 #listening.inline{left:var(--left);top:var(--top);width:var(--diameter);right:auto;box-shadow:none;pointer-events:none}

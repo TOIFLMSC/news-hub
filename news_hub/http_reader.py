@@ -372,7 +372,10 @@ def register(app, tg, access):
         if not playback and r.opened != cid and cid not in r.active:
             raise HTTPException(403)
 
+        epoch = r.playback_epoch.get(cid, 0)
+
         def check_scope():
+            gallery.check_access(r, cid, epoch)
             if playback:
                 gallery.check_playback(r, cid, mid, topic, playback)
             elif "hub_window" in request.scope or poster:

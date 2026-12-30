@@ -13,7 +13,8 @@ const post=(mid,source="11")=>({mid:String(mid),source,name:"Канал "+source
   category:"tech",body:"",kind:"messageText"});
 const note=(mid,source="11",audio=false)=>({...post(mid,source),kind:audio?"messageVoiceNote":"messageVideoNote",
   media:{mime:audio?"audio/ogg":"video/mp4",duration:audio?2:4},playback:source+"-"+mid});
-const clip=mid=>({...post(mid),kind:"messageVideo",media:{mime:"video/mp4",width:320,height:240,poster:true}});
+const clip=mid=>({...post(mid),kind:"messageVideo",saveable:true,media:{mime:"video/mp4",width:320,height:240,poster:true},
+  body:"Подпись",entities:[{offset:0,length:7,type:{"@type":"textEntityTypeTextUrl",url:"https://example.org/"}}]});
 const album={...clip(4),album:"100",parts:[1,2,3,4].map(clip)};
 const chats=["11","12"].map(id=>({id,name:"Канал "+id,channel:true,active:id==="11",unread:3}));
 const text=mid=>({...post(mid),body:"Синтетический текст. ".repeat(180)});
@@ -36,13 +37,14 @@ async function fixture(browser,options={}){
     }
     if(path.startsWith("/media/")){
       const isPoster=url.searchParams.has("poster"),mid=path.split("/").pop();
-      const audio=url.searchParams.get("playback")==="11-7";
+      const audio=!options.failedPreview&&url.searchParams.get("playback")==="11-7";
       const body=isPoster?poster:audio?voice:video;
       const request={path,mid,isPoster,bytes:body.length,at:Date.now()};
       requests.push(request);
       if(options.timing)await wait(50+body.length/500);
       request.received=Date.now();
       if(options.failPoster&&isPoster&&mid==="4")return send({status:404});
+      if(options.failedPreview&&mid==="7"&&!url.searchParams.has("playback"))return send({status:503});
       const headers={"Cache-Control":"no-store","Accept-Ranges":"bytes",
         "Content-Type":isPoster?"image/jpeg":audio?"audio/ogg":"video/mp4"};
       if(route.request().headers().range){
@@ -54,13 +56,13 @@ async function fixture(browser,options={}){
     if(path.startsWith("/api/playback/")){
       queue.push(path);
       if(options.delay)await wait(400);
-      return send({json:{next:{"5":note(7,"11",true),"7":note(9)}[path.split("/").pop()]||null}});
+      return send({json:{next:{"5":note(7,"11",!options.failedPreview),"7":note(9)}[path.split("/").pop()]||null}});
     }
     const json={
       "/session":{session:"mock"},
       "/api/auth":{state:"ready",connection:"Ready",sources:1},
       "/api/chats":{folders:{},counts:{},total:1,chats},
-      "/api/open/11":{messages:[note(5),text(6),text(8)],boundary:"0",unread:3},
+      "/api/open/11":{messages:options.failedPreview?[note(5),note(7)]:[note(5),text(6),text(8)],boundary:"0",unread:3},
       "/api/open/12":{messages:[note(5,"12")],boundary:"0",unread:1},
       "/api/history/11":{messages:[]},
       "/api/history/12":{messages:[]},
@@ -129,6 +131,18 @@ async function gallery(browser){
   const seek=page.locator(".videoControls input");
   await seek.press("Home");
   assert.ok(await player.evaluate(el=>el.currentTime)<.5);
+  await page.setViewportSize({width:1200,height:800});
+  const caption=page.locator("#caption a");
+  assert.equal(await caption.getAttribute("href"),"https://example.org/");
+  for(const action of [caption,page.locator("#saveMedia"),page.locator("#shareMedia")]){
+    await action.click({trial:true});
+  }
+  const fullscreen=page.locator(".videoControls .fullscreen");
+  await fullscreen.click();
+  await page.waitForFunction(()=>document.fullscreenElement?.id==="canvas");
+  await fullscreen.click();
+  await page.waitForFunction(()=>!document.fullscreenElement);
+  await caption.click({trial:true});
   await page.locator("#exitMedia").tap();
   assert.equal(await page.locator("#viewer").isVisible(),false);
   assert.deepEqual(errors,[]);
@@ -151,7 +165,8 @@ async function listening(browser,lock){
   await page.locator("#scroll").evaluate(el=>el.scrollTop=el.scrollHeight);
   await page.waitForSelector("#listening:not(.inline)");
   const rect=await box.boundingBox();
-  assert.ok(rect.x>150&&rect.y<110);
+  const header=await page.locator("#bar").boundingBox();
+  assert.ok(rect.x>150&&rect.y>=header.y+header.height&&rect.y<=header.y+header.height+16);
   const cdp=await page.context().newCDPSession(page);
   const touch=(type,dx)=>cdp.send("Input.dispatchTouchEvent",{type,
     touchPoints:dx?[1,-1].map(id=>({id:id+1,x:rect.x+rect.width/2+id*dx,y:rect.y+rect.height/2})):[]});
@@ -160,6 +175,12 @@ async function listening(browser,lock){
   await touch("touchEnd");
   assert.ok((await box.boundingBox()).width>rect.width);
   const first=await box.locator("video").elementHandle();
+  await page.setViewportSize({width:844,height:390});
+  const landscape=await box.boundingBox();
+  const landscapeHeader=await page.locator("#bar").boundingBox();
+  assert.ok(landscape.y>=landscapeHeader.y+landscapeHeader.height);
+  assert.ok(landscape.y+landscape.height<390&&landscape.height<220);
+  await page.setViewportSize({width:390,height:844});
   await page.locator("#back").tap();
   await open(12);
   assert.equal(await first.evaluate(el=>el.isConnected&&!el.muted&&!el.paused),true);
@@ -193,6 +214,22 @@ async function listening(browser,lock){
   await page.close();
 }
 
+async function retryPreview(browser){
+  const {page,errors}=await fixture(browser,{failedPreview:true});
+  await page.locator('[data-cid="11"]').tap();
+  await page.getByRole("button",{name:"Загрузить ещё раз"}).waitFor();
+  await page.locator(".note video").first().tap();
+  const box=page.locator("#listening");
+  await page.waitForFunction(()=>document.querySelector("#listening video")?.currentTime>0);
+  await box.locator("video").evaluate(el=>el.currentTime=el.duration-.1);
+  await page.waitForFunction(()=>document.querySelector('#listening video[src*="11-7"]')?.currentTime>0);
+  await box.locator(".stopListening").tap();
+  await box.waitFor({state:"detached"});
+  await page.getByRole("button",{name:"Загрузить ещё раз"}).waitFor();
+  assert.deepEqual(errors,[]);
+  await page.close();
+}
+
 (async()=>{
   const browser=await chromium.launch({channel:"chrome"});
   try{
@@ -201,6 +238,7 @@ async function listening(browser,lock){
     await gallery(browser);
     await listening(browser,false);
     await listening(browser,true);
+    await retryPreview(browser);
     console.log("OK");
   }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

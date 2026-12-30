@@ -536,6 +536,31 @@ class AccessTests(unittest.TestCase):
         self.request("/media/download" + path + "&view=" + view, 403, **a)
         self.request("/api/playback" + path, 401)
         self.assertEqual(json.loads(self.request("/api/playback" + path, **a)[1]), {"next": None})
+        r.views[view] = (10, 2)
+        poster = url + "&topic=2"
+        r.dialogs.banned[1] = 10
+        self.request(poster, 403, **a)
+        r.dialogs.banned.clear()
+
+        def revoke(*args):
+            r.unavailable(10)
+            return b"abc"
+
+        r.chunk.side_effect = revoke
+        self.assertNotEqual(self.request(poster, 403, **a)[1], b"abc")
+        r.chunk.reset_mock(side_effect=True)
+        self.request(poster, 403, **a)
+        r.chunk.assert_not_awaited()
+        r.blocked.clear()
+
+        def restore(*args):
+            r.unavailable(10)
+            r.blocked.clear()
+            return video
+
+        r.message.side_effect = restore
+        self.request(poster, 403, **a)
+        r.chunk.assert_not_awaited()
         self.request("/access/lock", body={}, **a)
         self.request("/media" + path + "&view=" + view, 401, **a)
 

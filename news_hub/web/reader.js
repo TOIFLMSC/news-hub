@@ -859,18 +859,24 @@ function placeListening(){
     listening.slot?.classList.remove("listening");
     listening.slot=slot;
     slot?.classList.add("listening");
-    if(slot)unload(slot.querySelector("video,audio"));
+    const preview=slot?.querySelector("video,audio");
+    if(preview)unload(preview);
   }
   const rect=slot?.getBoundingClientRect(),area=sc.getBoundingClientRect();
   const inline=box.classList.contains("round")&&rect?.width&&
     rect.top>=area.top&&rect.bottom<=area.bottom&&rect.left>=area.left&&rect.right<=area.right;
   box.classList.toggle("inline",!!inline);
+  const history=historyPanel.getBoundingClientRect();
+  const top=history.height?history.top:$("header").getBoundingClientRect().bottom;
+  box.style.setProperty("--float-top",top+12+"px");
+  box.style.setProperty("--float-max",Math.max(106,(history.height||innerHeight-top)*.6)+"px");
   if(inline){
     box.style.setProperty("--left",rect.left+"px");
     box.style.setProperty("--top",rect.top+"px");
     box.style.setProperty("--diameter",rect.width+"px");
   }
 }
+new ResizeObserver(placeListening).observe(historyPanel);
 function pinchListening(box){
   const points=new Map();
   let initialDistance,initialWidth;
@@ -1058,6 +1064,7 @@ function mountMedia(host,m,preview=false){
           player.held=true;
           return;
         }
+        delete slot.playable;
         slot.replaceChildren(button("Загрузить ещё раз",()=>{add();if(!preview)preload()}));
       };
       slot.replaceChildren(player);
@@ -2540,7 +2547,7 @@ function videoControls(el){
   if(document.fullscreenEnabled||el.webkitEnterFullscreen){
     const fullscreen=button("⛶",()=>{
       if(document.fullscreenElement)return document.exitFullscreen();
-      if(document.fullscreenEnabled)return viewer.requestFullscreen();
+      if(document.fullscreenEnabled)return canvas.requestFullscreen();
       el.webkitEnterFullscreen();
     },"fullscreen");
     fullscreen.setAttribute("aria-label","Полноэкранный режим");
@@ -2634,7 +2641,7 @@ ui("shareMedia").onclick=()=>{
 };
 viewer.onclose=()=>{
   if(viewer.open)return;
-  if(document.fullscreenElement===viewer)document.exitFullscreen().catch(()=>{});
+  if(document.fullscreenElement===canvas)document.exitFullscreen().catch(()=>{});
   gallery=null;for(const el of canvas.querySelectorAll("video"))unload(el);
   canvas.replaceChildren();schedule();
 };

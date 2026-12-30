@@ -11,8 +11,19 @@ from .reader import media, present, window_id
 from .telegram import TelegramError
 
 
+def check_access(r, cid, epoch=None):
+    if (
+        cid not in r.chats
+        or cid in r.blocked
+        or cid in r.dialogs.banned.values()
+        or (epoch is not None and epoch != r.playback_epoch.get(cid, 0))
+    ):
+        raise HTTPException(403)
+
+
 def scoped(r, cid, topic):
-    if cid not in r.chats or not (
+    check_access(r, cid)
+    if not (
         (r.opened == cid and r.topic == topic) or (cid in r.active and not topic)
     ):
         raise HTTPException(403)
@@ -51,12 +62,10 @@ def allow_playback(r, msg, item):
 
 
 def check_playback(r, cid, mid, topic, grant):
+    check_access(r, cid)
     file, _, signature = grant.partition(".")
     if (
-        cid not in r.chats
-        or cid in r.blocked
-        or cid in r.dialogs.banned.values()
-        or len(file) != 64 or not file.isascii()
+        len(file) != 64 or not file.isascii()
         or len(signature) != 64 or not signature.isascii()
         or not hmac.compare_digest(signature, _signature(r, cid, mid, topic, file))
     ):
