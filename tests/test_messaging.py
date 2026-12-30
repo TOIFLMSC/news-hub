@@ -199,6 +199,30 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["items"][0]["mid"], "1")
         self.assertEqual(self.sent, [])
 
+    async def test_unknown_channel_album_and_revocation_during_download(self):
+        self.channel = True
+        self.r.tg.state = "ready"
+        self.r.parts = AsyncMock(return_value=[photo(1), dict(photo(2), can_be_saved=False)])
+        self.r.chunk = AsyncMock()
+        draft = Draft(source=7, target=7, mids=[1], single=True)
+        with self.assertRaises(HTTPException):
+            await self.fw.preview(draft, b"me")
+        with self.assertRaises(HTTPException):
+            await gallery.download(self.r, 7, 1, 0, 4)
+        self.r.chunk.assert_not_called()
+        self.r.parts.return_value = [photo(1), photo(2)]
+        response = await gallery.download(self.r, 7, 1, 0, 4)
+
+        def revoke(*args):
+            self.r.update({"@type": "updateSupergroup", "supergroup": {
+                "id": 88, "is_channel": True, "status": {"@type": "chatMemberStatusLeft"},
+            }})
+            return b"data"
+
+        self.r.chunk.side_effect = revoke
+        with self.assertRaises((HTTPException, TelegramError)):
+            await anext(response.body_iterator)
+
     async def test_private_album_cannot_export_by_choosing_only_the_saveable_photo(self):
         self.channel = True
         self.r.tg.state = "ready"

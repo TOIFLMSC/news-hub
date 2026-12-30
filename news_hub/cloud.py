@@ -310,6 +310,15 @@ class Cloud:
                 if previous not in stamps:
                     try:
                         await read(previous)
+                        if status == "ok":
+                            with store.transaction(self.path) as db:
+                                if source.valid_rows(
+                                    self.path, db, self.tg, {key: previous}
+                                ).get(key) == address and store.retire_private(
+                                    db, *address, key, previous
+                                ):
+                                    log.warning("Cloud queue reconciled (private_context_removed)")
+                                    return True
                         return False
                     except HTTPException:
                         continue

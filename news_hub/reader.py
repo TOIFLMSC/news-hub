@@ -231,7 +231,7 @@ def remember_reply(db, parts):
         )
 
 
-def original(db, parts):
+def original(db, parts, *, protected=False):
     m = parts[-1]
     src = str(m["chat_id"])
     if albums.key(m):
@@ -249,7 +249,7 @@ def original(db, parts):
         max(p.get("edit_date") or p["date"] for p in parts),
         kind="channel",
     )
-    track_private(db, parts)
+    track_private(db, parts, protected=protected)
     db.execute(
         "INSERT OR REPLACE INTO tags VALUES(?,?,?)",
         (src, m["id"], int(m["content"]["@type"] != "messageText")),
@@ -591,6 +591,12 @@ class Reader:
                         store.suspend_private(db, str(cid))
                     else:
                         store.restore_private(db, str(cid))
+                        if chat.get("protected"):
+                            db.execute(
+                                """INSERT OR IGNORE INTO private_posts(source,mid)
+                                   SELECT source,mid FROM posts WHERE source=?""",
+                                (str(cid),),
+                            )
             if invalidate:
                 self.checked.discard(cid)
                 self.invalidate_scan(cid)
@@ -1361,7 +1367,7 @@ class Reader:
                 raise TelegramError(507)
             if chat.get("last_read_inbox_message_id") is not None:
                 store.read_to(db, str(cid), chat["last_read_inbox_message_id"])
-            original(db, parts)
+            original(db, parts, protected=self.chats[cid].get("protected", False))
             if impression and label == "like":
                 from .feed_reads import record
 
@@ -1469,7 +1475,7 @@ class Reader:
                 if not all(can_process(self, x) and x["chat_id"] == cid for x in parts):
                     continue
                 if parts[-1]["id"] > stop:
-                    original(db, parts)
+                    original(db, parts, protected=self.chats[cid].get("protected", False))
                 else:
                     # Learn edges of already queued posts on the next ordinary scan.
                     remember_reply(db, parts)
@@ -1507,19 +1513,22 @@ class Reader:
         keys = {}
         fresh = {}
         meta = {}
+        proofs = {}
         processed = 0
         for r in rows:
             if semantic and len(fresh) >= 16:
                 break
             processed += 1
             key = pilot.token(r["source"], r["mid"], r["revision"])
-            chat = self.chats.get(int(r["source"]))
-            if chat and not can_analyze(self, int(r["source"])):
+            cid = int(r["source"])
+            chat = self.chats.get(cid)
+            if chat and not can_analyze(self, cid):
                 continue
             if r["private"] and (not chat or chat.get("visibility") != "private"):
                 continue
             if not semantic and (not chat or r["label"] in ("repeat", "style", "ad")):
                 continue
+            proofs[key] = cid, self.content_versions.get(cid, 0), cid in self.checked
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
             if topics and r["topic"]:
@@ -1541,6 +1550,18 @@ class Reader:
                 if exc.code in (401, 429):
                     raise
                 continue
+        # An update while fetching a later example can invalidate every earlier
+        # label, metadata record and body from the same source.
+        for key, (cid, proof, checked) in proofs.items():
+            if (
+                self.content_versions.get(cid, 0) != proof
+                or (checked and cid not in self.checked)
+                or cid in self.blocked
+                or (cid in self.chats and not can_analyze(self, cid))
+            ):
+                keys.pop(key)
+                meta.pop(key)
+                fresh.pop(key, None)
         if semantic:
             return {
                 "version": version,

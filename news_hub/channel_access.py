@@ -41,15 +41,20 @@ def can_export(reader, parts):
     """Keep ordinary forwarding rights separate from the private analysis exception."""
     cid = parts[-1]["chat_id"]
     chat = reader.chats.get(cid, {})
-    return not chat.get("protected") and not (
-        chat.get("channel") and chat.get("visibility") == "private"
-        and any(m.get("can_be_saved") is False for m in parts)
+    return (
+        cid not in reader.blocked
+        and chat.get("visibility") != "denied"
+        and not chat.get("protected")
+        and not (
+            chat.get("channel") and chat.get("visibility") != "public"
+            and any(m.get("can_be_saved") is False for m in parts)
+        )
     )
 
 
-def track_private(db, parts):
+def track_private(db, parts, *, protected=False):
     """Call after ingest, in the same transaction, once all parts are authorized."""
-    if any(m.get("can_be_saved") is False for m in parts):
+    if protected or any(m.get("can_be_saved") is False for m in parts):
         m = parts[-1]
         db.execute(
             "INSERT OR IGNORE INTO private_posts(source,mid) VALUES(?,?)",

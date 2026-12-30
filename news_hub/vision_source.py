@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import albums, pilot, store
-from .channel_access import can_analyze, can_process, paid_post
+from .channel_access import can_analyze, can_export, can_process, paid_post
 from .interactions import message_stamp
 from .reader import combined, media, original
 from .telegram import TelegramError
@@ -57,14 +57,14 @@ def candidates(db, scope, reader, address=None):
     if address:
         where += " AND p.source=? AND p.mid=?"
     rows = db.execute(
-        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score
-        FROM posts p JOIN sources s ON p.source=s.id
+        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score,
+        x.mid IS NOT NULL AS private FROM posts p JOIN sources s ON p.source=s.id
+        LEFT JOIN private_posts x USING(source,mid)
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN broad_topics b USING(source,mid,revision)
         LEFT JOIN jobs j USING(source,mid)
         WHERE s.active AND NOT s.excluded AND {where}
-        AND NOT EXISTS(SELECT 1 FROM private_posts x
-                       WHERE x.source=p.source AND x.mid=p.mid AND x.suspended)
+        AND x.suspended IS NOT 1
         ORDER BY p.published DESC,p.source,p.mid DESC""",
         address or (),
     )
@@ -74,6 +74,8 @@ def candidates(db, scope, reader, address=None):
             continue
         key = pilot.token(r["source"], r["mid"], r["revision"])
         if scope == "bench":
+            if reader.chats[int(r["source"])].get("protected") or r["private"]:
+                continue
             key = pilot.token(key, r["category"], r["broad"] is not None)
         selected[key] = r
     return selected
@@ -176,7 +178,10 @@ def parent_record(path, row, mid, scope, existing=None):
 
 def check_original(path, reader, item, row, parts, version, *, local_proof, child=None):
     """Only a newer, fully eligible original with the same membership may advance."""
-    if not local_proof or item.scope != "feed" or not parts:
+    if not local_proof or item.scope != "feed":
+        require(parts and can_export(reader, parts))
+        return check_parts(reader, parts, row)
+    if not parts:
         return check_parts(reader, parts, row)
     revision = max(p.get("edit_date") or p["date"] for p in parts)
     if revision <= row["revision"]:
@@ -201,7 +206,7 @@ def check_original(path, reader, item, row, parts, version, *, local_proof, chil
         else:
             require(with_album(db, live) == row)
         require(store.room(db, path))
-        original(db, parts)
+        original(db, parts, protected=reader.chats[cid].get("protected", False))
     reader.vision_proofs.pop(old_key, None)
     reader.vision_proofs.pop(item.key, None)
     raise RevisionAdvanced

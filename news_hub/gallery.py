@@ -195,6 +195,7 @@ async def neighbors(r, cid, anchor, newer, topic, inclusive=False):
 
 async def download(r, cid, mid, topic, block):
     scoped(r, cid, topic)
+    epoch = r.playback_epoch.get(cid, 0)
     m = await r.message(cid, mid)
     if topic and forum_id(m) != topic:
         raise HTTPException(403)
@@ -207,9 +208,14 @@ async def download(r, cid, mid, topic, block):
     ):
         raise HTTPException(403)
     parts = [m]
-    if m.get("media_album_id") not in (None, 0, "0") and r.chats[cid].get("visibility") == "private":
+    chat = r.chats[cid]
+    if (
+        m.get("media_album_id") not in (None, 0, "0")
+        and chat.get("channel") and chat.get("visibility") != "public"
+    ):
         parts = await r.parts(m)
     properties = await r.read_call("getMessageProperties", chat_id=cid, message_id=mid)
+    check_access(r, cid, epoch)
     if not properties.get("can_be_saved") or not can_export(r, parts):
         raise HTTPException(403)
     f, mime, _, _ = target
@@ -237,7 +243,9 @@ async def download(r, cid, mid, topic, block):
 
     async def chunks():
         for offset in range(0, size, block):
+            check_access(r, cid, epoch)
             data = await r.chunk(f["id"], offset, min(block, size - offset))
+            check_access(r, cid, epoch)
             if not can_export(r, parts):
                 raise TelegramError(403)
             yield data
