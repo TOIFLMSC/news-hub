@@ -6,9 +6,9 @@ import time
 from fastapi import HTTPException
 
 from . import albums, store
+from .channel_access import can_analyze, can_process
 from .forum_reads import published
 from .interactions import message_stamp
-from .reader import eligible
 from .telegram import TelegramError
 
 MAX_UNREAD = 2048
@@ -17,10 +17,9 @@ RETRY_DELAY = 300
 
 
 def active(reader, cid):
-    chat = reader.chats.get(cid, {})
     return (
         cid in reader.active and cid in reader.checked and cid not in reader.excluded
-        and chat.get("channel") and not chat.get("protected")
+        and can_analyze(reader, cid)
         and reader.tg.state == "ready" and not reader.tg.stopping
     )
 
@@ -32,11 +31,11 @@ def members(db, source, mid):
     )] or [mid]
 
 
-def matches(parts, cid, mid, revision, stamp):
+def matches(reader, parts, cid, mid, revision, stamp):
     return (
         parts and parts[-1]["id"] == mid
         and all(
-            published(p, cid) and eligible(p) and p.get("date")
+            published(p, cid) and can_process(reader, p) and p.get("date")
             and (p.get("content") or {}).get("@type") not in (None, "messageUnsupported")
             for p in parts
         )
@@ -47,7 +46,7 @@ def matches(parts, cid, mid, revision, stamp):
 
 
 def verify(reader, cid, item, parts, version, epoch):
-    if not matches(parts, cid, item.mid, item.revision, item.stamp):
+    if not matches(reader, parts, cid, item.mid, item.revision, item.stamp):
         raise HTTPException(409, "Публикация изменилась. Обнови ленту.")
     if (
         not active(reader, cid) or epoch is not reader.prompt_epoch
@@ -79,7 +78,10 @@ def record(db, reader, item):
         return
     # The persisted source can be waiting for its first scan after a restart.
     # Dispatch still needs a verified channel and a fresh fingerprint in flush().
-    if cid not in reader.active or cid in reader.excluded:
+    if (
+        cid not in reader.active or cid in reader.excluded
+        or (cid in reader.chats and not can_analyze(reader, cid))
+    ):
         raise HTTPException(503, "Повтори после проверки канала.")
     parts = members(db, item.source, item.mid)
     if parts[-1] != item.mid:
@@ -94,13 +96,16 @@ def record(db, reader, item):
     reader.due[cid] = 0
 
 
-def snapshot(chat, cid):
+def snapshot(reader, chat, cid):
     head = chat.get("last_message")
     boundary, count = chat.get("last_read_inbox_message_id"), chat.get("unread_count")
     if (
         chat.get("id") != cid or chat.get("type", {}).get("@type") != "chatTypeSupergroup"
         or not chat["type"].get("is_channel")
-        or chat.get("has_protected_content") is not False
+        or not can_analyze(reader, cid)
+        or chat.get("has_protected_content") is not reader.chats[cid].get("protected", False)
+        or (chat.get("has_protected_content")
+            and chat["type"].get("supergroup_id") != reader.channel_groups.get(cid))
         or chat.get("is_marked_as_unread") is not False
         or not isinstance(boundary, int) or boundary < 0
         or not isinstance(count, int) or count <= 0
@@ -135,7 +140,7 @@ async def history(reader, cid, state):
                     return
                 return messages if len(messages) == count else None
             if (
-                not eligible(msg) or not msg.get("date") or len(messages) >= count
+                not can_process(reader, msg) or not msg.get("date") or len(messages) >= count
                 or (msg.get("content") or {}).get("@type") in (None, "messageUnsupported")
             ):
                 return
@@ -221,7 +226,7 @@ async def target(reader, cid, row, state):
     if not published(msg, cid) or msg["id"] != mid:
         return
     parts = await reader.parts(msg)
-    if matches(parts, cid, mid, row["revision"], row["stamp"]):
+    if matches(reader, parts, cid, mid, row["revision"], row["stamp"]):
         ids = [p["id"] for p in parts]
         if ids[0] > boundary and json.loads(row["parts"]) == ids:
             return ids
@@ -238,7 +243,7 @@ async def flush(reader, cid, *, complete=True):
     # before the second getChat returns.
     epoch = reader.prompt_epoch
     version = reader.content_versions.get(cid, 0)
-    state = snapshot(await reader.read_call("getChat", chat_id=cid), cid)
+    state = snapshot(reader, await reader.read_call("getChat", chat_id=cid), cid)
     if not state:
         return
     rejected = []
@@ -254,7 +259,7 @@ async def flush(reader, cid, *, complete=True):
             break
         else:
             break
-    current = snapshot(await reader.read_call("getChat", chat_id=cid), cid)
+    current = snapshot(reader, await reader.read_call("getChat", chat_id=cid), cid)
     if (
         current != state or epoch is not reader.prompt_epoch
         or version != reader.content_versions.get(cid, 0)

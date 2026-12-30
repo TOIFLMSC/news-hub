@@ -102,6 +102,40 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             "unread_count": sum(m["id"] > mid for m in self.history[cid]),
         })
 
+    async def test_private_album_vote_and_jump_survive_restart(self):
+        self.add_channel(18, [dict(post(20, 18, "6"), can_be_saved=False), post(40, 18, "6")])
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 18, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        def protected(method, **args):
+            reply = self.call(method, **args)
+            if method == "getChat" and args["chat_id"] == 18:
+                reply["has_protected_content"] = True
+            return reply
+
+        self.tg.call.side_effect = protected
+        self.r.remember(protected("getChat", chat_id=17))
+        self.r.update(group)
+        self.r.remember(protected("getChat", chat_id=18))
+        await self.r.scan(18)
+        data = await self.timeline()
+        card = next(m for m in data["items"] if m["source"] == "18")
+        self.assertTrue(card["rateable"])
+        self.assertFalse(card["exportable"])
+        self.assertTrue(all(not p["saveable"] for p in card["parts"]))
+        await self.decide(Decision(
+            source="18", mid=40, label="like", revision=40, stamp=card["menuStamp"]
+        ))
+        self.restart()
+        self.r.update(group)
+        self.r.remember(protected("getChat", chat_id=18))
+        await self.r.scan(18)
+        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40]])
+        await self.r.scan(18)
+        self.assertEqual(len(self.views), 1)
+        self.assertEqual(list((await self.r.examples(set()))["texts"].values()),
+                         ["demo 20\ndemo 40"])
+
     async def test_skip_to_target_and_no_duplicate_before_ack(self):
         await self.seen(40)
         await self.r.scan(17)

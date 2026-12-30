@@ -85,6 +85,216 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
+    async def test_paid_reply_to_private_parent_survives_visibility_changes(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=False)
+
+    async def test_paid_reply_to_already_paid_parent(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=True)
+
+    async def test_paid_reply_revoked_during_transport_then_public_scan(self):
+        await self.check_paid_reply_to_private_parent(parent_paid=False, inflight=True)
+
+    async def test_paid_reply_revoked_during_transport_then_immediate_restore(self):
+        await self.check_paid_reply_to_private_parent(
+            parent_paid=False, inflight=True, public_scan=False
+        )
+
+    async def check_paid_reply_to_private_parent(self, *, parent_paid, inflight=False, public_scan=True):
+        self.msg["can_be_saved"] = False
+        reply = dict(self.msg, id=2, date=101, can_be_saved=True, reply_to={
+            "@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1,
+        })
+        self.r.message = AsyncMock(side_effect=lambda cid, mid: self.msg if mid == 1 else reply)
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 77, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        chat = {
+            "id": 17, "title": "Private", "unread_count": 2, "last_read_inbox_message_id": 0,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 77},
+            "has_protected_content": False, "last_message": reply,
+        }
+        self.r.chat = AsyncMock(return_value=chat)
+        self.r.page = AsyncMock(return_value=[reply, self.msg])
+        self.r.update(group)
+        self.r.remember(chat)
+        await self.r.scan(17)
+        if not parent_paid:
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        public = dict(group, supergroup=dict(group["supergroup"],
+                      usernames={"active_usernames": ["public"]}))
+        if inflight:
+            loop = asyncio.get_running_loop()
+
+            async def revoke():
+                self.r.update(public)
+
+            def transport(key, body):
+                if not self.calls:
+                    asyncio.run_coroutine_threadsafe(revoke(), loop).result(timeout=5)
+                return self.send(key, body)
+
+            self.runner.transport = transport
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        if not inflight:
+            self.r.update(public)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache WHERE mid=2").fetchone())
+            self.assertEqual(
+                tuple(db.execute("SELECT parent,retired FROM private_context WHERE mid=2").fetchone()),
+                (1, 0),
+            )
+        if public_scan:
+            await self.r.scan(17)
+            self.runner.retry.clear()
+            await self.runner.wave()
+            self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        self.r.update(group)
+        await self.r.scan(17)
+        if not parent_paid:
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        if parent_paid:
+            await self.runner.process(self.key, ("17", 1))
+        self.runner.retry.clear()
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE mid=2 AND pending").fetchone())
+            store._enqueue(db, "17")
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE mid=2 AND pending").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if parent_paid else 1))
+        self.runner.retry.clear()
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            # The refresh may schedule the never-paid parent. Only the reply's
+            # own receipt identifies a duplicate charge for this original.
+            actual = db.execute(
+                """SELECT t.state,d.parent,d.retired FROM cloud_attempts a
+                   JOIN calls t ON t.id=a.request LEFT JOIN private_context d
+                     ON d.source='17' AND d.mid=2 AND d.stamp=a.stamp
+                   WHERE a.id=?""",
+                (pilot.token("17", 2, 101),),
+            ).fetchall()
+            self.assertEqual([tuple(row) for row in actual], [("ok", 1, 1)])
+
+    async def test_restored_paid_private_photo_is_retired_without_rebilling(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(data, "JPEG")
+        self.msg.update(can_be_saved=False, content={
+            "@type": "messagePhoto", "caption": {"text": "private"},
+            "photo": {"sizes": [{"type": "x", "width": 20, "height": 20,
+                                "photo": {"id": 10, "size": len(data.getvalue())}}]},
+        })
+        self.r.chunk = AsyncMock(return_value=data.getvalue())
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 77, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        chat = {
+            "id": 17, "title": "Private", "unread_count": 1, "last_read_inbox_message_id": 0,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 77},
+            "has_protected_content": False, "last_message": self.msg,
+        }
+        self.r.chat = AsyncMock(return_value=chat)
+        self.r.page = AsyncMock(return_value=[self.msg])
+        self.r.update(group)
+        self.r.remember(chat)
+        await self.r.scan(17)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        public = dict(group, supergroup=dict(group["supergroup"],
+                      usernames={"active_usernames": ["public"]}))
+        self.r.update(public)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+        self.r.update(group)
+        await self.r.scan(17)
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+            store._enqueue(db, "17")
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        self.r.chunk.assert_awaited_once()
+
+    async def test_private_vps_photo_restart_and_single_desktop_result(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(data, "JPEG")
+        self.msg.update(
+            can_be_saved=False, content={
+                "@type": "messagePhoto", "caption": {"text": "private caption"},
+                "photo": {"sizes": [{"type": "x", "width": 20, "height": 20,
+                                    "photo": {"id": 10, "size": len(data.getvalue())}}]},
+            },
+        )
+        self.r.chunk = AsyncMock(return_value=data.getvalue())
+        group = {"@type": "updateSupergroup", "supergroup": {
+            "id": 77, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }}
+        chat = {
+            "id": 17, "title": "Private", "unread_count": 1, "last_read_inbox_message_id": 0,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 77},
+            "has_protected_content": True, "last_message": self.msg,
+        }
+        def rpc(method, **args):
+            if method == "getChat":
+                return chat
+            if method == "getMessage":
+                return self.msg
+            if method == "getChatHistory":
+                return {"messages": [self.msg]}
+            raise AssertionError(method)
+
+        self.r.call = self.tg.call = AsyncMock(side_effect=rpc)
+        self.r.update(group)
+        self.r.remember(chat)
+        await self.r.scan(17)
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        self.r.chunk.assert_awaited_once_with(10, 0, len(data.getvalue()))
+
+        app = create_app(self.path, "release", self.tg)
+        self.r = self.tg.reader_state
+        self.tg.background = lambda job: job.close()
+        self.r.remember(chat)
+        self.r.start()
+        self.r.chunk = AsyncMock(return_value=data.getvalue())
+        resumed = app.state.cloud = cloud.Cloud(self.path, self.tg, self.config)
+        resumed.transport = self.send
+        await resumed.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        self.assertFalse(self.r.checked)
+        self.r.update(group)
+        await self.r.scan(17)
+        await resumed.wave()
+        api = {r.name: r.endpoint for r in app.routes if r.path.startswith("/worker/v2/")}
+        state = await api["pulse"](Pulse())
+        self.assertTrue(state["cloudReady"])
+        stamps = state["readyStamps"]
+        run = await api["begin"](
+            Begin(version=1, prepared=stamps, generation=state["generation"])
+        )
+        claim = Run(version=1, run=run["run"])
+        item, = (await api["claim"](claim))["items"]
+        self.assertEqual(item["context"]["summary"], "graph, флот")
+        self.assertNotIn("photos", item["context"])
+        score = Score(lease=item["lease"], score=0.8, category="science", model="local",
+                      event="1" * 64)
+        api["complete"](Scores(**claim.model_dump(), items=[score]))
+        await api["publish"](Report(**claim.model_dump(), contexts=stamps, model="local",
+                                   samples=1, elapsed=0, peak=0))
+        await resumed.wave()
+        self.assertEqual(self.calls, [cloud.PHOTO])
+        self.assertFalse((await api["pulse"](Pulse()))["cloudReady"])
+        receipts = (await api["receipts"](cloud.Ack(ids=[])))["receipts"]
+        self.assertEqual(len(receipts), 1)
+        self.assertNotIn("private caption", str(receipts))
+
     async def test_without_desktop_restart_claim_and_receipts(self):
         await self.runner.wave()
         with store.transaction(self.path) as db:
@@ -541,6 +751,7 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 2)
         # Simulate a successful scan and expiration of the per-job backoff.
+        self.r.blocked.discard(17)
         self.r.checked.add(17)
         self.runner.retry.clear()
         await self.runner.wave()

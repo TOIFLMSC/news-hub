@@ -132,10 +132,13 @@ def invalidate(db):
 def manifest(db):
     return [
         token(*r)
-        for r in db.execute("""SELECT source,mid,revision FROM jobs JOIN posts USING(source,mid)
+        for r in db.execute("""WITH retained AS (
+      SELECT source,mid,revision FROM jobs JOIN posts USING(source,mid)
       UNION SELECT source,mid,revision FROM ratings JOIN posts USING(source,mid,revision)
       UNION SELECT source,mid,revision FROM corrections JOIN posts USING(source,mid,revision)
-      UNION SELECT source,mid,revision FROM ad_exceptions JOIN posts USING(source,mid,revision)""")
+      UNION SELECT source,mid,revision FROM ad_exceptions JOIN posts USING(source,mid,revision))
+      SELECT source,mid,revision FROM retained LEFT JOIN private_posts USING(source,mid)
+      WHERE suspended IS NOT 1""")
     ]
 
 
@@ -258,12 +261,23 @@ def stats(db):
 def examples(db, topics, offset, ads=False):
     return db.execute(
         """SELECT p.*,r.label,t.media,s.active,c.category topic,
-      b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad FROM posts p
+      x.stamp AS context_stamp,x.data AS context_data,
+      b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad,priv.mid IS NOT NULL private FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
+      LEFT JOIN private_posts priv USING(source,mid)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_exceptions e USING(source,mid,revision)
-      WHERE (? OR r.label IS NOT 'ad')
+      LEFT JOIN origin_context x ON (p.source,p.mid,p.revision)=(x.source,x.mid,x.revision)
+        AND x.created>unixepoch()-172800
+      WHERE priv.suspended IS NOT 1 AND (? OR r.label IS NOT 'ad')
+        AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
+          ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)
+          JOIN sources z ON z.id=o.source WHERE z.active AND NOT z.excluded
+          AND NOT EXISTS(SELECT 1 FROM private_posts v
+            WHERE (v.source,v.mid)=(o.source,o.mid) AND v.suspended)
+          AND o.label='like' AND r.label='like'
+          AND (l.source,l.mid,l.revision)=(p.source,p.mid,p.revision))
         AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))
       ORDER BY p.source,p.mid LIMIT 256 OFFSET ?""",
         (ads, topics, ads, offset),
@@ -333,6 +347,8 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
         rows = db.execute(
             """SELECT b.*,0 revision,b.source||':'||b.mid story
           FROM bookmarks b JOIN sources s ON s.id=b.source WHERE s.active
+          AND NOT EXISTS(SELECT 1 FROM private_posts x
+                         WHERE x.source=b.source AND x.mid=b.mid AND x.suspended)
           AND (? IS NULL OR b.source IN (SELECT value FROM json_each(?)))
           AND (?='all' OR b.category IN (?,?)) AND (b.published,b.source,b.mid)>(?,?,?)
           ORDER BY b.published,b.source,b.mid LIMIT ?""",

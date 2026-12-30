@@ -127,7 +127,7 @@ class Platform(unittest.IsolatedAsyncioTestCase):
 
         chat = {
             "id": 17,
-            "type": {"@type": "chatTypeSupergroup", "is_channel": True},
+            "type": {"@type": "chatTypeSupergroup", "is_channel": True, "supergroup_id": 17},
             "last_read_inbox_message_id": 5,
             "title": "sample",
             "unread_count": 4,
@@ -163,6 +163,10 @@ class Platform(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(batch["examples"])
         self.assertEqual(list((await r.examples(set()))["texts"].values()), ["text5"])
+        r.update({"@type": "updateSupergroup", "supergroup": {
+            "id": 17, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+            "usernames": {"active_usernames": ["public"]},
+        }})
         chat["has_protected_content"] = True
         await r.scan(17)
         self.assertNotIn(17, r.active)

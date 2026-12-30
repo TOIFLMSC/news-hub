@@ -9,6 +9,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 
 from . import albums, store, topic_prompt, vision_input, vision_source
+from .channel_access import can_analyze
 from .interactions import message_stamp
 from .reader import combined
 from .reply_series import permitted
@@ -80,7 +81,7 @@ def snapshot(db, cloud, item, parts):
         return None
     try:
         if not vision_source.check_parts(
-            parts,
+            cloud.tg.reader_state, parts,
             {
                 "source": item.source,
                 "mid": item.mid,
@@ -331,7 +332,7 @@ async def refresh(cloud):
 
     def current():
         return reader.prompt_epoch is epoch and all(
-            cid not in getattr(reader, "blocked", ())
+            can_analyze(reader, cid)
             and reader.content_versions.get(cid, 0) == version
             for cid, version in versions.items()
         )
@@ -352,7 +353,7 @@ async def refresh(cloud):
                     if any(p["chat_id"] != cid for p in parts):
                         raise HTTPException(409)
                     if not vision_source.check_parts(
-                        parts,
+                        reader, parts,
                         {
                             "source": member["source"],
                             "mid": mid,

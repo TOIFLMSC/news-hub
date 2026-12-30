@@ -9,6 +9,7 @@ from typing import NamedTuple
 from fastapi import HTTPException
 
 from . import budget, pilot, prompt_controls, prompt_memory, store, topic_prompt, vision
+from .channel_access import can_analyze
 from .vision_meter import DOLLAR, Paused, improvement_cap
 
 DAY = 86400
@@ -48,9 +49,9 @@ def pending(db, cloud, only=None):
     ):
         cid = int(source)
         chat = reader.chats.get(cid)
-        if chat and (chat.get("protected") or not chat.get("channel")):
+        if chat and not chat.get("channel"):
             continue
-        if not chat or cid not in reader.checked or key not in reader.prompt_verified:
+        if not can_analyze(reader, cid) or cid not in reader.checked or key not in reader.prompt_verified:
             waiting.add(key)
     return waiting
 

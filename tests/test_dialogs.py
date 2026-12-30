@@ -467,7 +467,9 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         r = tg.reader_state
         r.checked.add(101)
         r.active.add(101)
-        r.remember(chat(101))
+        r.remember(dict(chat(101), type={
+            "@type": "chatTypeSupergroup", "supergroup_id": 101, "is_channel": True,
+        }))
         with store.transaction(self.path) as db:
             store.read_to(db, "101", 1)
             for n in range(2, 10):
@@ -485,7 +487,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
                 with store.transaction(self.path) as db:
                     store.mark(db, "101", 4)
             pending -= 1
-            return msg(mid)
+            return dict(msg(mid), is_channel_post=True, can_be_saved=True)
 
         r.message = message
         endpoint = next(route.endpoint for route in app.routes if route.name == "feed")
@@ -501,7 +503,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             if mid == 20:
                 with store.transaction(self.path) as db:
                     store.read_to(db, "101", 27)
-            return msg(mid)
+            return dict(msg(mid), is_channel_post=True, can_be_saved=True)
 
         r.message = during_read
         self.assertEqual([m["mid"] for m in await endpoint()], ["28", "29", "30", "31", "32"])

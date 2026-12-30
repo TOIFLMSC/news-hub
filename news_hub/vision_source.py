@@ -13,8 +13,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import albums, pilot, store
-from .interactions import message_stamp, paid_post
-from .reader import combined, eligible, media, original
+from .channel_access import can_analyze, can_export, can_process, paid_post
+from .interactions import message_stamp
+from .reader import combined, media, original
 from .telegram import TelegramError
 from .vision_meter import Paused
 
@@ -38,33 +39,36 @@ class Checks(BaseModel, extra="forbid"):
 
 def allowed(row, reader):
     cid = int(row["source"])
-    chat = reader.chats.get(cid)
     return (
         cid in reader.checked
         and cid in reader.active
-        and chat
-        and chat["channel"]
-        and not chat.get("protected")
+        and can_analyze(reader, cid)
     )
 
 
 def candidates(db, scope, reader, address=None):
-    # Both scopes follow the owner's active channel selection. Only the live
-    # feed requires an unread job. Offline comparisons still require a label.
+    # The cloud queue additionally accepts explicitly selected rated originals.
     where = (
         "c.mid IS NOT NULL"
         if scope == "bench"
-        else "j.mid IS NOT NULL AND NOT p.seen AND p.mid>s.read_until"
+        else "w.mid IS NOT NULL"
     )
     if address:
         where += " AND p.source=? AND p.mid=?"
     rows = db.execute(
-        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score
-        FROM posts p JOIN sources s ON p.source=s.id
+        f"""SELECT p.source,p.mid,p.revision,p.published,c.category,b.mid AS broad,j.pending,j.score,
+        w.stamp AS expected_stamp,
+        x.mid IS NOT NULL AS private FROM posts p JOIN sources s ON p.source=s.id
+        LEFT JOIN private_posts x USING(source,mid)
         LEFT JOIN corrections c USING(source,mid,revision)
         LEFT JOIN broad_topics b USING(source,mid,revision)
         LEFT JOIN jobs j USING(source,mid)
+        LEFT JOIN cloud_work w USING(source,mid,revision)
         WHERE s.active AND NOT s.excluded AND {where}
+        AND x.suspended IS NOT 1
+        AND NOT EXISTS(SELECT 1 FROM private_context d JOIN private_posts h
+                       ON h.source=d.source AND h.mid=d.parent
+                       WHERE d.source=p.source AND d.mid=p.mid AND h.suspended)
         ORDER BY p.published DESC,p.source,p.mid DESC""",
         address or (),
     )
@@ -74,6 +78,8 @@ def candidates(db, scope, reader, address=None):
             continue
         key = pilot.token(r["source"], r["mid"], r["revision"])
         if scope == "bench":
+            if reader.chats[int(r["source"])].get("protected") or r["private"]:
+                continue
             key = pilot.token(key, r["category"], r["broad"] is not None)
         selected[key] = r
     return selected
@@ -93,16 +99,18 @@ def reading(path):
         yield db
 
 
-def check_parts(parts, row):
+def check_parts(reader, parts, row):
     require(0 < len(parts) <= 10 and parts[-1]["id"] == row["mid"])
     require(max(m.get("edit_date") or m["date"] for m in parts) == row["revision"])
     require([m["id"] for m in parts] == (row["album"] or [row["mid"]]))
     require(bool(row["album"]) == bool(albums.key(parts[-1])))
+    if row.get("expected_stamp"):
+        require(message_stamp(parts) == row["expected_stamp"])
     for part in parts:
         require(
             str(part["chat_id"]) == row["source"]
             and albums.key(part) == albums.key(parts[-1])
-            and eligible(part)
+            and can_process(reader, part)
         )
     # A valid original can still lack supported cloud input. Never grant
     # local-only status to stale, unavailable or partially fetched material.
@@ -136,6 +144,8 @@ def with_album(db, r):
     # Queue progress is not part of the original or its sharing proof.
     result.pop("pending", None)
     result.pop("score", None)
+    if not result.get("expected_stamp"):
+        result.pop("expected_stamp", None)
     return result
 
 
@@ -158,7 +168,12 @@ def parent_record(path, row, mid, scope, existing=None):
             LEFT JOIN jobs j USING(source,mid)
             WHERE p.source=? AND p.mid=coalesce((SELECT mid FROM album_parts
             WHERE source=? AND part=?),?) AND p.mid<? AND s.active AND NOT s.excluded
-            AND ((?='bench' AND c.mid IS NOT NULL) OR (j.mid IS NOT NULL AND NOT p.seen AND p.mid>s.read_until))
+            AND ((?='bench' AND c.mid IS NOT NULL) OR (NOT p.seen AND p.mid>s.read_until
+                 AND (j.mid IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM private_context d JOIN private_posts x
+                    ON x.source=d.source AND x.mid=d.parent
+                    WHERE d.source=p.source AND d.parent=p.mid AND d.mid=?
+                    AND NOT d.retired AND x.retired AND NOT x.suspended))))
             AND p.published BETWEEN ? AND ?""",
             (
                 row["source"],
@@ -167,6 +182,7 @@ def parent_record(path, row, mid, scope, existing=None):
                 mid,
                 row["mid"],
                 scope,
+                row["mid"],
                 row["published"] - 48 * 3600,
                 row["published"],
             ),
@@ -176,12 +192,15 @@ def parent_record(path, row, mid, scope, existing=None):
 
 def check_original(path, reader, item, row, parts, version, *, local_proof, child=None):
     """Only a newer, fully eligible original with the same membership may advance."""
-    if not local_proof or item.scope != "feed" or not parts:
-        return check_parts(parts, row)
+    if not local_proof or item.scope != "feed":
+        require(parts and can_export(reader, parts))
+        return check_parts(reader, parts, row)
+    if not parts:
+        return check_parts(reader, parts, row)
     revision = max(p.get("edit_date") or p["date"] for p in parts)
     if revision <= row["revision"]:
-        return check_parts(parts, row)
-    require(check_parts(parts, {**row, "revision": revision}))
+        return check_parts(reader, parts, row)
+    require(check_parts(reader, parts, {**row, "revision": revision}))
     cid = int(row["source"])
     with store.transaction(path) as db:
         require(
@@ -201,7 +220,7 @@ def check_original(path, reader, item, row, parts, version, *, local_proof, chil
         else:
             require(with_album(db, live) == row)
         require(store.room(db, path))
-        original(db, parts)
+        original(db, parts, protected=reader.chats[cid].get("protected", False))
     reader.vision_proofs.pop(old_key, None)
     reader.vision_proofs.pop(item.key, None)
     raise RevisionAdvanced

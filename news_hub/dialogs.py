@@ -7,6 +7,34 @@ from collections import OrderedDict
 from .telegram import TelegramError
 
 
+def visibility(group):
+    """Only a complete channel identity and current membership can grant the exception."""
+    if group.get("is_channel") is not True:
+        return None
+    if group.get("restriction_info"):
+        return "denied"
+    status = group.get("status") or {}
+    role = status.get("@type")
+    if role == "chatMemberStatusBanned":
+        return "denied"
+    names = group.get("usernames")
+    if names is not None:
+        if not isinstance(names, dict) or not isinstance(names.get("active_usernames"), list):
+            return None
+        if names["active_usernames"]:
+            return "public"
+    if role in ("chatMemberStatusAdministrator", "chatMemberStatusMember") or (
+        role in ("chatMemberStatusCreator", "chatMemberStatusRestricted")
+        and status.get("is_member") is True
+    ):
+        return "private"
+    if role in (
+        "chatMemberStatusLeft", "chatMemberStatusCreator", "chatMemberStatusRestricted",
+    ):
+        return "denied"
+    return None
+
+
 def topic_summary(t):
     info = t["info"]
     return {
@@ -38,6 +66,7 @@ class Dialogs:
         self.users = {}
         self.groups = {}
         self.group_chats = {}
+        self.visibility = {}
         self.banned = {}
         self.photos = {}
         self.cache = OrderedDict()
@@ -82,6 +111,10 @@ class Dialogs:
                 self.groups[gid] = group["is_forum"]
                 if c:
                     c["forum"] = group["is_forum"]
+            previous = self.visibility.get(gid)
+            self.visibility[gid] = visibility(group)
+            if c and c["channel"] and previous != self.visibility[gid]:
+                self.r.change_visibility(cid, self.visibility[gid])
             self.update_membership(gid, group, channel=group.get("is_channel", bool(c and c["channel"])))
         if kind == "updateBasicGroup":
             group = e["basic_group"]
@@ -106,7 +139,7 @@ class Dialogs:
         departed = role == "chatMemberStatusLeft" or status.get("is_member") is False
         if role == "chatMemberStatusBanned" or (departed and not channel and not public):
             self.banned[key] = cid
-            if cid is not None:
+            if cid is not None and cid not in self.r.blocked:
                 self.r.unavailable(cid)
         elif key in self.banned:
             del self.banned[key]

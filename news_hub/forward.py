@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import albums
+from .channel_access import can_export
 from .dialogs import forum_id, user_name
 from .telegram import TelegramError
 
@@ -262,7 +263,16 @@ class Forwards:
                 expected = await self.r.parts(group[0])
                 if [x["id"] for x in expected] != [x["id"] for x in group]:
                     reject("Состав альбома изменился. Открой публикацию заново.")
+        checked = msgs
+        chat = self.r.chats[draft.source]
+        if (
+            draft.single and albums.key(msgs[0])
+            and chat.get("channel") and chat.get("visibility") != "public"
+        ):
+            checked = await self.r.parts(msgs[0])
         target = await self.destination(draft, msgs)
+        if not can_export(self.r, checked):
+            reject("Автор запретил пересылку.")
         stamp = fingerprint(
             [
                 draft.model_dump(),

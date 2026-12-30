@@ -12,8 +12,9 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from . import albums, cloud, handoff, pilot, prompt_memory, store
+from .channel_access import can_analyze, can_process, track_private
 from .interactions import message_stamp
-from .reader import combined, eligible, original
+from .reader import combined, original
 from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
 from .vision_source import valid_keys, valid_rows
@@ -169,7 +170,7 @@ def register(app, path, tg):
             [
                 str(c)
                 for c in r.active & r.checked
-                if c in r.chats and r.chats[c]["channel"] and not r.chats[c].get("protected")
+                if can_analyze(r, c)
             ]
         )
 
@@ -237,7 +238,7 @@ def register(app, path, tg):
                 if (
                     not parts
                     or parts[-1]["id"] != item.mid
-                    or not all(eligible(p) and str(p["chat_id"]) == item.source for p in parts)
+                    or not all(can_process(reader, p) and str(p["chat_id"]) == item.source for p in parts)
                     or item.source not in json.loads(checked())
                 ):
                     raise HTTPException(409, "Проверь доступ к публикации и состав альбома.")
@@ -335,6 +336,9 @@ def register(app, path, tg):
                                 "INSERT INTO posts(source,mid,revision,published,body) VALUES(?,?,?,?,'')",
                                 (*key, parts[0]["date"]),
                             )
+                            track_private(
+                                db, parts, protected=tg.reader_state.chats[int(item.source)].get("protected", False)
+                            )
                             db.execute(
                                 "INSERT INTO tags VALUES(?,?,?)",
                                 (*key[:2], int(parts[-1]["content"]["@type"] != "messageText")),
@@ -349,7 +353,10 @@ def register(app, path, tg):
                                             409, "Состав альбома изменился. Обнови ленту."
                                         )
                         else:
-                            original(db, verified[key[:2]])
+                            original(
+                                db, verified[key[:2]],
+                                protected=tg.reader_state.chats[int(item.source)].get("protected", False),
+                            )
                         if state[1] or item.mid <= (state[2] or 0):
                             store.mark(db, *key[:2])
                 row = db.execute(
@@ -551,7 +558,8 @@ def register(app, path, tg):
             valid = checked()
             db.execute(
                 """INSERT INTO workset SELECT source,mid FROM jobs
-                WHERE ? IS NULL OR source IN (SELECT value FROM json_each(?))""",
+                WHERE (? IS NULL OR source IN (SELECT value FROM json_each(?)))
+                AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""",
                 (valid, valid),
             )
             # Keep old scores visible. Jobs outside the verified snapshot must not
@@ -561,6 +569,7 @@ def register(app, path, tg):
                 # Only successful publication acknowledges this request.
                 db.execute("UPDATE pilot SET requested=1")
             db.execute("""INSERT INTO deferred_jobs SELECT source,mid FROM jobs
+                          WHERE (source,mid) NOT IN (SELECT source,mid FROM origin_work)
                           EXCEPT SELECT source,mid FROM workset""")
             prepared = item.prepared if "prepared" in item.model_fields_set else None
             if cloud.enabled(db):
@@ -799,9 +808,9 @@ def register(app, path, tg):
             chat = reader.chats.get(cid)
             if (
                 not chat
-                or chat.get("protected")
+                or not can_analyze(reader, cid)
                 or not parts
-                or not all(p.get("chat_id") == cid and eligible(p) for p in parts)
+                or not all(p.get("chat_id") == cid and can_process(reader, p) for p in parts)
             ):
                 return None
             if parts[-1]["id"] != mid:
