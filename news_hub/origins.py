@@ -12,6 +12,7 @@ from . import store
 from .channel_access import can_analyze, can_process
 from .dialogs import forum_id
 from .forward import fingerprint, owner
+from .gallery import check_access
 from .interactions import message_stamp
 from .reader import channel, original, window_id
 from .telegram import TelegramError
@@ -32,6 +33,15 @@ class Forward:
     target: int
     origin: int
     proof: str
+
+
+class ChangedPublication(HTTPException):
+    """An approved request can be retired only on a verified change of its input."""
+
+
+def unchanged(condition):
+    if not condition:
+        raise ChangedPublication(409, "Публикация изменилась. Открой её снова.")
 
 
 def require(condition, why="Публикация или доступ изменились. Открой её снова."):
@@ -94,18 +104,29 @@ class Origins:
         if link:
             return self.issue(self.refs, link, 3600)
 
+    def snapshot(self, cid):
+        r = self.r
+        check_access(r, cid)
+        return cid, r.content_versions.get(cid, 0), r.playback_epoch.get(cid, 0)
+
+    def validate(self, *snapshots):
+        for cid, version, epoch in snapshots:
+            check_access(self.r, cid, epoch)
+            require(version == self.r.content_versions.get(cid, 0))
+
     def check_media(self, ref, cid, mid):
-        source, stamps, version = self.get(self.media, ref)
-        require(
-            cid == source and mid in stamps and cid not in self.r.blocked
-            and self.r.content_versions.get(cid, 0) == version
-        )
+        source, stamps, snapshots = self.get(self.media, ref)
+        require(cid == source and mid in stamps)
+        self.validate(*snapshots)
         return stamps[mid]
 
-    async def parts(self, cid, mid):
+    async def parts(self, cid, mid, *snapshots):
+        self.validate(*snapshots)
         msg = await self.r.message(cid, mid)
+        self.validate(*snapshots)
         require(msg["chat_id"] == cid and msg["id"] == mid)
         parts = await self.r.parts(msg)
+        self.validate(*snapshots)
         require(
             0 < len(parts) <= 10 and all(
                 p["chat_id"] == cid and not p.get("restriction_info")
@@ -129,10 +150,12 @@ class Origins:
             require(chat["id"] == link.source and channel(chat))
         require(link.source not in r.blocked and link.source in r.chats)
         require(background or r.opened == link.source or link.source in r.active)
-        parts = await self.parts(link.source, link.mid)
-        require(forwarded(parts) == link)
-        if like:
+        if r.chats[link.source].get("channel"):
             await r.confirm_visibility(link.source)
+        source = self.snapshot(link.source)
+        parts = await self.parts(link.source, link.mid, source)
+        unchanged(forwarded(parts) == link)
+        if like:
             require(all(can_process(r, p) for p in parts))
             with store.transaction(r.path) as db:
                 rating = self.liked(db, link)
@@ -141,6 +164,7 @@ class Origins:
             require(all(forum_id(p) == r.topic for p in parts))
         elif link.source != r.opened:
             require(link.source in r.checked)
+        return source
 
     async def membership(self, cid, *, rejoining=False):
         r = self.r
@@ -169,8 +193,8 @@ class Origins:
         )
         return chat, role, public, hidden, visible
 
-    async def target(self, link):
-        parts = await self.parts(link.target, link.origin)
+    async def target(self, link, source, target):
+        parts = await self.parts(link.target, link.origin, source, target)
         require(all(p.get("is_channel_post") for p in parts))
         return parts
 
@@ -188,10 +212,11 @@ class Origins:
 
     async def open(self, ref):
         link = self.get(self.refs, ref)
-        await self.verify(link)
+        source = await self.verify(link)
         chat, role, public, _, visible = await self.membership(link.target)
         require(role != "Left" or public)
-        parts = await self.target(link)
+        target = self.snapshot(link.target)
+        parts = await self.target(link, source, target)
         r = self.r
         mid = parts[-1]["id"]
         with store.transaction(r.path) as db:
@@ -202,7 +227,7 @@ class Origins:
         item = r.bundle(parts)
         media = self.issue(self.media, (
             link.target, {p["id"]: message_stamp([p]) for p in parts},
-            r.content_versions.get(link.target, 0)
+            (source, target)
         ), 900)
         return {
             "name": chat["title"], "source": str(link.target), "message": item,
@@ -219,12 +244,15 @@ class Origins:
     async def preview(self, who, *, ref=None, source=None):
         link = self.get(self.refs, ref) if ref else None
         if link:
-            await self.verify(link, like=True)
+            source_proof = await self.verify(link, like=True)
             cid = link.target
         else:
             cid = source
             require(cid == self.r.opened and not self.r.topic)
         chat, role, public, hidden, visible = await self.membership(cid)
+        if link:
+            self.validate(source_proof)
+            target = self.snapshot(cid)
         name = chat["title"]
         pending = self.request(cid)
         if pending:
@@ -241,7 +269,7 @@ class Origins:
             require(cid not in self.r.excluded, "Канал исключён из разбора. Верни его в разбор.")
             require(role != "Left" or public, "Канал доступен только по приглашению.")
             require(can_analyze(self.r, cid), "Канал недоступен для разбора.")
-            parts = await self.target(link)
+            parts = await self.target(link, source_proof, target)
             stamp = message_stamp(parts)
             with store.transaction(self.r.path) as db:
                 require(all(can_process(self.r, p) for p in parts))
@@ -283,7 +311,7 @@ class Origins:
             )
             require(who == actor)
             if link:
-                await self.verify(link, like=True)
+                source = await self.verify(link, like=True)
                 require(cid not in self.r.excluded)
             else:
                 require(cid == self.r.opened and not self.r.topic)
@@ -303,7 +331,8 @@ class Origins:
                 return self.result("left")
             require(role != "Left" or (before == "Left" and public))
             if link:
-                parts = await self.target(link)
+                target = self.snapshot(cid)
+                parts = await self.target(link, source, target)
                 require(stamp == message_stamp(parts))
                 self.check_rating(link, parts)
             if role == "Left":
@@ -323,6 +352,8 @@ class Origins:
                 chat, role, public, hidden, visible = await self.membership(cid)
             require(role != "Left", "Telegram ещё не подтвердил подписку.")
             if hidden:
+                if link:
+                    self.validate(source, self.snapshot(cid))
                 pending = self.request(cid)
                 if pending and pending["state"] == "show_approved":
                     return self.result("checking")
@@ -334,10 +365,12 @@ class Origins:
                 chat, role, public, hidden, visible = await self.membership(cid)
             require(role != "Left" and visible, "Канал ещё не появился в чатах Telegram.")
             if link:
-                await self.verify(link, like=True)
-                parts = await self.target(link)
+                source = await self.verify(link, like=True)
+                target = self.snapshot(cid)
+                parts = await self.target(link, source, target)
                 require(stamp == message_stamp(parts))
                 chat, role, _, _, visible = await self.membership(cid)
+                self.validate(source, target)
                 require(role != "Left" and visible)
                 return self.apply(chat, link, parts)
             self.delete_request(cid)
@@ -415,7 +448,8 @@ class Origins:
         previous = db.execute(
             "SELECT label FROM ratings WHERE source=? AND mid=?", (str(link.target), parts[-1]["id"])
         ).fetchone()
-        require(not previous or previous[0] == "like", "Оригинал уже оценён иначе.")
+        if previous and previous[0] != "like":
+            raise ChangedPublication(409, "Оригинал уже оценён иначе.")
 
     def apply(self, chat, link, parts):
         cid, mid = link.target, parts[-1]["id"]
@@ -427,7 +461,7 @@ class Origins:
         with store.transaction(r.path) as db:
             self.check_rating(link, parts, db)
             require(store.room(db, r.path), "Недостаточно места для разбора.")
-            original(db, parts)
+            original(db, parts, protected=r.chats[cid].get("protected", False))
             revision = max(p.get("edit_date") or p["date"] for p in parts)
             require(db.execute(
                 "SELECT 1 FROM posts WHERE source=? AND mid=? AND revision=?",
@@ -502,9 +536,10 @@ class Origins:
                         link = Forward(
                             int(row["source"]), row["mid"], cid, row["origin"], row["proof"]
                         )
-                        await self.verify(link, like=True, background=True)
-                        parts = await self.target(link)
-                        require(message_stamp(parts) == row["original_stamp"])
+                        target = self.snapshot(cid)
+                        source = await self.verify(link, like=True, background=True)
+                        parts = await self.target(link, source, target)
+                        unchanged(message_stamp(parts) == row["original_stamp"])
                         self.check_rating(link, parts)
                     if hidden and row["state"] in ("pending", "approved", "checking"):
                         require(self.request(cid) == row)
@@ -515,18 +550,22 @@ class Origins:
                             continue
                         chat, role, _, _, visible = await self.membership(cid)
                         if link:
-                            await self.verify(link, like=True, background=True)
-                            parts = await self.target(link)
-                            require(message_stamp(parts) == row["original_stamp"])
+                            target = self.snapshot(cid)
+                            source = await self.verify(link, like=True, background=True)
+                            parts = await self.target(link, source, target)
+                            unchanged(message_stamp(parts) == row["original_stamp"])
                     if role != "Left" and visible:
                         if link:
                             require(self.request(cid) == row)
                             self.apply(chat, link, parts)
                         else:
                             self.delete_request(cid)
-                except HTTPException:
+                except ChangedPublication:
                     if self.request(cid) == row:
                         self.delete_request(cid)
+                except HTTPException:
+                    # A concurrent update, unavailable channel or storage pressure can clear.
+                    continue
                 except TelegramError as exc:
                     if exc.code in (401, 429):
                         raise

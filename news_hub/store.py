@@ -99,13 +99,6 @@ WHEN OLD.revision!=NEW.revision BEGIN
  DELETE FROM paid_photos WHERE (source,mid)=(OLD.source,OLD.mid);
  DELETE FROM origin_requests WHERE (source,mid)=(OLD.source,OLD.mid);
 END;
-CREATE TRIGGER IF NOT EXISTS origin_excluded AFTER UPDATE OF active,excluded ON sources
-WHEN NOT NEW.active OR NEW.excluded BEGIN
- DELETE FROM origin_links WHERE source=NEW.id OR target=NEW.id;
- DELETE FROM origin_context WHERE source=NEW.id;
- DELETE FROM paid_photos WHERE source=NEW.id;
- DELETE FROM origin_requests WHERE source=NEW.id OR target=NEW.id;
-END;
 CREATE VIEW IF NOT EXISTS cloud_work AS
  SELECT p.source,p.mid,p.revision,w.stamp FROM jobs j JOIN posts p USING(source,mid)
  JOIN sources s ON s.id=p.source LEFT JOIN origin_work w USING(source,mid)
@@ -406,9 +399,12 @@ def suspend_private(db, source):
     if not mids:
         return
     keys = [(source, mid) for mid in mids]
-    for mid in mids:
-        invalidate_origin(db, source, mid)
-    db.executemany("DELETE FROM jobs WHERE source=? AND mid=?", keys)
+    # A confirmed like is a durable decision. Keep its link and pending stamp
+    # while cloud_work hides it. Reopening requires fresh membership and parts.
+    db.executemany(
+        """DELETE FROM jobs WHERE source=? AND mid=?
+        AND (source,mid) NOT IN (SELECT source,mid FROM origin_work)""", keys
+    )
     db.executemany("DELETE FROM cloud_cache WHERE source=? AND (mid=? OR parent=?)",
                    ((source, mid, mid) for mid in mids))
     db.executemany("DELETE FROM feed_reads WHERE source=? AND mid=?", keys)
@@ -430,13 +426,17 @@ def restore_private(db, source):
         "UPDATE scans SET cursor=0,high=0,synced=min(synced,?) WHERE source=?",
         (first - 1, source),
     )
-    db.execute(
-        """UPDATE private_posts SET suspended=0 WHERE source=? AND EXISTS(
+    restored = db.execute(
+        """UPDATE private_posts SET suspended=0 WHERE source=? AND suspended AND EXISTS(
              SELECT 1 FROM posts p JOIN sources s ON p.source=s.id
              WHERE p.source=private_posts.source AND p.mid=private_posts.mid
              AND (p.seen OR p.mid<=s.read_until))""",
         (source,),
     )
+
+    if restored.rowcount:
+        _refresh(db)
+        db.execute("UPDATE pilot SET requested=1")
 
 
 def invalidate_prompt(db, source, mid):
@@ -635,9 +635,21 @@ def rate(db, source, mid, label, *, analyze=None):
     _enqueue(db, source)
 
 
-def exclude(db, source):
+def exclude(db, source, *, temporary=False):
+    # An owner's exclusion or confirmed exit cancels the subscription intent.
+    # A visibility change only pauses already confirmed private work.
+    if not temporary:
+        db.execute("DELETE FROM origin_links WHERE source=? OR target=?", (source, source))
+        db.execute("DELETE FROM origin_context WHERE source=?", (source,))
+        db.execute("DELETE FROM paid_photos WHERE source=?", (source,))
+    db.execute("DELETE FROM origin_requests WHERE source=? OR target=?", (source, source))
     db.execute("UPDATE sources SET active=0,excluded=1 WHERE id=?", (source,))
-    db.execute("DELETE FROM jobs WHERE source=?", (source,))
+    db.execute(
+        """DELETE FROM jobs WHERE source=? AND (NOT ? OR (source,mid) NOT IN (
+           SELECT w.source,w.mid FROM origin_work w JOIN private_posts x USING(source,mid)
+           WHERE x.suspended))""",
+        (source, temporary),
+    )
     db.execute("DELETE FROM scans WHERE source=?", (source,))
     db.execute(
         """DELETE FROM posts WHERE source=? AND EXISTS(SELECT 1 FROM owner) AND NOT EXISTS(

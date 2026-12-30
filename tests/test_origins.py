@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -153,6 +153,100 @@ class Origins(unittest.IsolatedAsyncioTestCase):
             await self.o.open(self.ref)
         with self.assertRaises(HTTPException):
             await self.o.open("x" * 32)
+
+    def leave_during_read(self, method, cid, *, departed=-10, occurrence=1):
+        async def call(op, **args):
+            nonlocal occurrence
+            result = await self.call(op, **args)
+            if op == method and args.get("chat_id") == cid:
+                occurrence -= 1
+                if not occurrence:
+                    self.r.update({"@type": "updateSupergroup", "supergroup": {
+                        "id": -departed, "is_channel": True, "usernames": None,
+                        "status": {"@type": "chatMemberStatusLeft"},
+                    }})
+            return result
+        self.r.call = call
+
+    async def test_private_origin_left_during_message_or_album_read(self):
+        self.role, self.public = "Member", False
+        self.r.remember(self.chat(-10))
+        await self.r.confirm_visibility(-10)
+        for method in ("getMessage", "getChatHistory"):
+            with self.subTest(method=method):
+                self.r.update({"@type": "updateSupergroup", "supergroup": {
+                    "id": 10, "is_channel": True, "usernames": None,
+                    "status": {"@type": "chatMemberStatusMember"},
+                }})
+                self.r.blocked.discard(-10)
+                if method == "getChatHistory":
+                    self.posts[-10, 1]["media_album_id"] = "11"
+                self.leave_during_read(method, -10)
+                with self.assertRaises(HTTPException):
+                    await self.o.open(self.ref)
+                self.assertIn(-10, self.r.blocked)
+                self.assertFalse(self.o.media)
+
+    async def test_private_repost_left_during_origin_read(self):
+        self.role, self.public = "Member", False
+        await self.r.confirm_visibility(-20)
+        self.leave_during_read("getMessage", -10, departed=-20)
+        with self.assertRaises(HTTPException):
+            await self.o.open(self.ref)
+        self.assertIn(-20, self.r.blocked)
+        self.assertFalse(self.o.media)
+
+    async def test_origin_media_grant_loses_access_with_the_repost(self):
+        self.role, self.public = "Member", False
+        view = await self.o.open(self.ref)
+        self.assertTrue(self.o.check_media(view["media"], -10, 1))
+        self.r.update({"@type": "updateSupergroup", "supergroup": {
+            "id": 20, "is_channel": True, "usernames": None,
+            "status": {"@type": "chatMemberStatusLeft"},
+        }})
+        with self.assertRaises(HTTPException):
+            self.o.check_media(view["media"], -10, 1)
+
+    async def test_origin_update_while_opening_rejects_stale_content(self):
+        async def changed(op, **args):
+            reply = await self.call(op, **args)
+            if op == "getMessage" and args["chat_id"] == -10:
+                self.r.update({"@type": "updateNewMessage", "message": self.posts[-10, 3]})
+            return reply
+        self.r.call = changed
+        with self.assertRaises(HTTPException):
+            await self.o.open(self.ref)
+        self.assertNotIn(-10, self.r.blocked)
+        self.assertFalse(self.o.media)
+
+    async def test_repost_access_lost_during_preview_rejects_ticket(self):
+        self.role, self.public = "Member", False
+        await self.r.decide(-20, 1, "like")
+        self.leave_during_read("getMessage", -10, departed=-20)
+        with self.assertRaises(HTTPException):
+            await self.o.preview("owner", ref=self.ref)
+        self.assertFalse(self.o.tickets)
+        self.assertFalse(self.ops)
+
+    async def test_private_repost_left_during_repost_read(self):
+        self.role, self.public = "Member", False
+        await self.r.confirm_visibility(-20)
+        self.leave_during_read("getMessage", -20, departed=-20)
+        with self.assertRaises(HTTPException):
+            await self.o.open(self.ref)
+        self.assertIn(-20, self.r.blocked)
+        self.assertFalse(self.o.media)
+
+    async def test_private_repost_left_before_confirmed_origin_read_finishes(self):
+        self.role, self.public = "Member", False
+        result = await self.preview()
+        self.leave_during_read("getMessage", -10, departed=-20)
+        with self.assertRaises(HTTPException):
+            await self.o.confirm("owner", result["ticket"])
+        self.assertNotIn(-10, self.r.active)
+        self.assertFalse(self.ops)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_links").fetchone())
 
     async def test_confirmation_and_unread_queue(self):
         result = await self.preview()
@@ -304,6 +398,37 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ops)
         self.r.update(dict(event, query_id="121"))
         self.assertEqual((await self.preview())["state"], "declined")
+
+    async def test_approved_request_survives_new_message_and_full_disk(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.role = "Member"
+        changed = False
+
+        async def update_during_membership(op, **args):
+            nonlocal changed
+            reply = await self.call(op, **args)
+            if not changed and op == "getSupergroup" and args["supergroup_id"] == 10:
+                changed = True
+                self.r.update({"@type": "updateNewMessage", "message": self.posts[-10, 3]})
+            return reply
+
+        self.r.call = update_during_membership
+        await self.o.check_pending()
+        self.assertTrue(changed)
+        self.assertIsNotNone(self.o.request(-10))
+        self.assertNotIn(-10, self.r.active)
+        self.o.next_check = 0
+        with patch("news_hub.store.room", return_value=False):
+            await self.o.check_pending()
+        self.assertIsNotNone(self.o.request(-10))
+        self.assertNotIn(-10, self.r.active)
+        self.o.next_check = 0
+        await self.o.check_pending()
+        self.assertIn(-10, self.r.active)
+        self.assertIsNone(self.o.request(-10))
+        self.assertEqual(self.ops, ["joinChat"])
 
     async def test_changed_while_waiting_does_not_rate_other_contents(self):
         self.join = "chatJoinResultRequestSent"
@@ -637,7 +762,54 @@ class Origins(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Схема".encode(), row[0])
             self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
             self.assertEqual(len(cloud.pending_receipts(db)), 1)
+            if self.r.chats[-10]["protected"]:
+                self.assertTrue(db.execute(
+                    "SELECT 1 FROM private_posts WHERE source='-10' AND mid=2"
+                ).fetchone())
         self.r.purge_deleted(-10, [1])
         with store.transaction(self.path) as db:
             self.assertFalse(db.execute("SELECT 1 FROM origin_context").fetchone())
             self.assertFalse(db.execute("SELECT 1 FROM paid_photos").fetchone())
+
+    async def test_protected_channel_original_survives_public_interval_and_restart(self):
+        await self.check_visibility_recovery(True)
+
+    async def test_pending_private_original_survives_public_interval_and_restart(self):
+        await self.check_visibility_recovery(False)
+
+    async def check_visibility_recovery(self, protected):
+        self.role, self.public = "Member", False
+        original_chat = self.chat
+        self.chat = lambda cid: dict(original_chat(cid), has_protected_content=protected and cid == -10)
+        self.posts[-10, 1]["can_be_saved"] = protected
+        result = await self.preview()
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "linked")
+        self.public = True
+        self.r.update({"@type": "updateSupergroup", "supergroup":
+                       await self.call("getSupergroup", supergroup_id=10)})
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_work WHERE mid=1").fetchone())
+            rows = pilot.examples(db, True, 0)
+            self.assertEqual([row["source"] for row in rows], ["-20"])
+        await self.runner.wave()
+        self.assertEqual(self.paid, [])
+        self.r.clear()
+        self.tg.background = lambda work: work.close()
+        self.r.start()
+        self.public = False
+        self.r.update({"@type": "updateSupergroup", "supergroup":
+                       await self.call("getSupergroup", supergroup_id=10)})
+        self.r.remember(self.chat(-10))
+        self.r.remember(self.chat(-20))
+        if protected:
+            resume = next(route.endpoint for route in self.app.routes if route.path == "/api/resume")
+            await resume("-10")
+        self.r.checked.update((-10, -20))
+        self.runner = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+        await self.runner.wave()
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.TEXT])
+        examples = await self.r.examples(set(), semantic=True)
+        self.assertEqual(list(examples["texts"].values()), ["Точный оригинал"])
+        self.assertEqual(list(examples["labels"].values()), ["like"])

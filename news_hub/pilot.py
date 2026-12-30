@@ -274,6 +274,8 @@ def examples(db, topics, offset, ads=False):
         AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
           ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)
           JOIN sources z ON z.id=o.source WHERE z.active AND NOT z.excluded
+          AND NOT EXISTS(SELECT 1 FROM private_posts v
+            WHERE (v.source,v.mid)=(o.source,o.mid) AND v.suspended)
           AND o.label='like' AND r.label='like'
           AND (l.source,l.mid,l.revision)=(p.source,p.mid,p.revision))
         AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))

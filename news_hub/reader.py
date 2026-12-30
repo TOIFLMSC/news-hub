@@ -879,7 +879,7 @@ class Reader:
         with store.transaction(self.path) as db:
             src = str(cid)
             store.suspend_private(db, src)
-            store.exclude(db, src)
+            store.exclude(db, src, temporary=True)
             db.execute(
                 """DELETE FROM posts WHERE source=? AND NOT EXISTS(
                    SELECT 1 FROM private_posts x WHERE x.source=posts.source AND x.mid=posts.mid)""",

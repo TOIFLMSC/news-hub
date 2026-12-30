@@ -176,9 +176,13 @@ async function listening(browser,lock){
   assert.ok((await box.boundingBox()).width>rect.width);
   const first=await box.locator("video").elementHandle();
   await page.setViewportSize({width:844,height:390});
-  const landscape=await box.boundingBox();
-  const landscapeHeader=await page.locator("#bar").boundingBox();
-  assert.ok(landscape.y>=landscapeHeader.y+landscapeHeader.height);
+  // setViewportSize can return before the resize event. Measure both elements
+  // together on the first animation frame, before Chrome paints the new layout.
+  const landscape=await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>{
+    const {y,height}=document.querySelector("#listening").getBoundingClientRect();
+    resolve({y,height,header:document.querySelector("#bar").getBoundingClientRect().bottom});
+  })));
+  assert.ok(landscape.y>=landscape.header&&landscape.y<=landscape.header+16);
   assert.ok(landscape.y+landscape.height<390&&landscape.height<220);
   await page.setViewportSize({width:390,height:844});
   await page.locator("#back").tap();
