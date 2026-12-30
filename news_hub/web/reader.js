@@ -1115,8 +1115,8 @@ async function offerSubscription(m){
   try{
     const data=await api(path,input);
     if(!current())return;
-    ui("dialogTitle").textContent=data.name;
     if(!data.ticket){
+      ui("dialogTitle").textContent=data.name;
       pickerBody.replaceChildren(create("p",originStates[data.state],"actionSummary"));
       return;
     }
@@ -1151,7 +1151,8 @@ async function offerSubscription(m){
         }
       }
     },leave?"dangerOption":"primary");
-    pickerBody.replaceChildren(create("p",details,"actionSummary"),accept,
+    pickerBody.replaceChildren(create("strong",data.name,"actionSummary subscriptionName"),
+      create("p",details,"actionSummary"),accept,
       button("Отмена",()=>picker.close(),"cancelOption"));
   }catch(e){
     if(current()){pickerBody.replaceChildren();warn(e)}

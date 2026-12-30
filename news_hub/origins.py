@@ -65,6 +65,12 @@ class Origins:
         self.lock = asyncio.Lock()
         self.next_check = 0
         self.cursor = ""
+        self.rejoins = set()
+
+    def recheck(self, cid):
+        if cid in self.r.left:
+            self.rejoins.add(cid)
+            self.next_check = 0
 
     @staticmethod
     def issue(cache, value, timeout):
@@ -133,7 +139,7 @@ class Origins:
         elif link.source != r.opened:
             require(link.source in r.checked)
 
-    async def membership(self, cid):
+    async def membership(self, cid, *, rejoining=False):
         r = self.r
         chat = await r.chat(cid)
         kind = chat["type"]
@@ -147,7 +153,7 @@ class Origins:
         require(status.get("is_member", True))
         public = bool((group.get("usernames") or {}).get("active_usernames"))
         hidden = group.get("is_hidden_from_chat_lists", False)
-        if role != "Left" or public:
+        if role != "Left" or (public and not rejoining):
             r.restore_channel(cid)
             if cid not in r.chats:
                 r.remember(chat)
@@ -219,11 +225,11 @@ class Origins:
             if pending["state"] == "declined":
                 self.delete_request(cid)
                 return {"name": name, "state": "declined"}
-            if pending["state"] == "approved" and role == "Left":
-                return {"name": name, "state": "checking"}
-            if pending["state"] in ("guard", "pending", "show_pending") and (
-                role == "Left" or hidden and pending["state"] != "pending"
+            if pending["state"] == "show_approved" or (
+                pending["state"] == "approved" and role == "Left"
             ):
+                return {"name": name, "state": "checking"}
+            if pending["state"] in ("guard", "pending", "show_guard", "show_pending"):
                 return {"name": name, "state": pending["state"].removeprefix("show_")}
         if link:
             require(cid not in self.r.excluded, "Канал исключён из разбора. Верни его в разбор.")
@@ -297,7 +303,7 @@ class Origins:
             if role == "Left":
                 pending = self.request(cid)
                 if pending and (pending != previous or pending["state"] != "checking"):
-                    return self.result(pending["state"])
+                    return self.result(pending["state"].removeprefix("show_"))
                 self.save_request(cid, link, "checking", stamp)
                 try:
                     reply = await self.r.call("joinChat", chat_id=cid)
@@ -312,13 +318,11 @@ class Origins:
             require(role != "Left", "Telegram ещё не подтвердил подписку.")
             if hidden:
                 pending = self.request(cid)
-                if pending and pending["state"] in ("guard", "show_pending"):
+                if pending and pending["state"] == "show_approved":
+                    return self.result("checking")
+                if pending and pending["state"] in ("guard", "show_guard", "show_pending"):
                     return self.result(pending["state"].removeprefix("show_"))
-                reply = await self.r.call(
-                    "toggleChatIsHiddenFromChatLists", chat_id=cid,
-                    is_hidden_from_chat_lists=False,
-                )
-                state = self.join_state(cid, link, reply, stamp, showing=True)
+                state = await self.show(cid, link, stamp)
                 if state:
                     return self.result(state)
                 chat, role, public, hidden, visible = await self.membership(cid)
@@ -349,6 +353,14 @@ class Origins:
         with store.transaction(self.r.path) as db:
             db.execute("DELETE FROM origin_requests WHERE target=?", (str(cid),))
 
+    async def show(self, cid, link, stamp):
+        # Record the dispatch before awaiting TDLib: a restart must never repeat it.
+        self.save_request(cid, link, "show_checking", stamp)
+        reply = await self.r.call(
+            "toggleChatIsHiddenFromChatLists", chat_id=cid, is_hidden_from_chat_lists=False,
+        )
+        return self.join_state(cid, link, reply, stamp, showing=True)
+
     def join_state(self, cid, link, reply, stamp, *, showing=False):
         kind = reply.get("@type")
         if kind == "chatJoinResultSuccess":
@@ -363,8 +375,7 @@ class Origins:
         }.get(kind)
         require(state, "Telegram не подтвердил подписку.")
         query = str(reply["query_id"]) if state == "guard" else None
-        self.save_request(cid, link, "show_pending" if showing and state == "pending" else state,
-                          stamp, query)
+        self.save_request(cid, link, "show_" + state if showing else state, stamp, query)
         return state
 
     def join_update(self, event):
@@ -374,11 +385,17 @@ class Origins:
             "chatJoinRequestResultQueued": "pending",
         }.get(event["result"]["@type"])
         if state:
+            target = event["chat_id"]
+            if (state == "approved") != bool(target):
+                return
             with store.transaction(self.r.path) as db:
                 changed = db.execute(
-                    """UPDATE origin_requests SET state=? WHERE target=? AND query_id=?
-                    AND state IN ('guard','pending')""",
-                    (state, str(event["chat_id"]), str(event["query_id"])),
+                    """UPDATE origin_requests SET state=CASE
+                       WHEN state IN ('show_guard','show_pending') AND ?!='declined'
+                       THEN 'show_' || ? ELSE ? END
+                    WHERE query_id=? AND (?=0 OR target=?)
+                    AND state IN ('guard','pending','show_guard','show_pending')""",
+                    (state, state, state, str(event["query_id"]), target, str(target)),
                 )
                 if changed.rowcount:
                     self.next_check = 0
@@ -437,6 +454,18 @@ class Origins:
         if self.lock.locked() or self.next_check > time.monotonic():
             return
         self.next_check = time.monotonic() + 60
+        for cid in sorted(self.rejoins)[:8]:
+            self.rejoins.discard(cid)
+            if cid not in self.r.left:
+                continue
+            try:
+                await self.membership(cid, rejoining=True)
+            except HTTPException:
+                continue
+            except TelegramError as exc:
+                if exc.code in (401, 429, 502, 503, 504):
+                    self.rejoins.add(cid)
+                    raise
         with store.transaction(self.r.path) as db:
             waiting = db.execute(
                 """SELECT * FROM origin_requests WHERE state!='declined'
@@ -450,7 +479,7 @@ class Origins:
                 if self.request(cid) != row:
                     continue
                 try:
-                    chat, role, _, _, visible = await self.membership(cid)
+                    chat, role, _, hidden, visible = await self.membership(cid)
                     if role == "Left":
                         continue
                     link = None
@@ -462,7 +491,19 @@ class Origins:
                         parts = await self.target(link)
                         require(message_stamp(parts) == row["original_stamp"])
                         self.check_rating(link, parts)
-                    if visible:
+                    if hidden and row["state"] in ("pending", "approved", "checking"):
+                        require(self.request(cid) == row)
+                        if await self.show(cid, link, row["original_stamp"]):
+                            continue
+                        row = self.request(cid)
+                        if not row or row["state"] != "show_checking":
+                            continue
+                        chat, role, _, _, visible = await self.membership(cid)
+                        if link:
+                            await self.verify(link, like=True, background=True)
+                            parts = await self.target(link)
+                            require(message_stamp(parts) == row["original_stamp"])
+                    if role != "Left" and visible:
                         if link:
                             require(self.request(cid) == row)
                             self.apply(chat, link, parts)

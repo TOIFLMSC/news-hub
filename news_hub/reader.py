@@ -349,6 +349,10 @@ class Reader:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
             self.left = {int(r[0]) for r in db.execute("SELECT id FROM left_channels")}
+        for cid in self.left:
+            self.chats.pop(cid, None)
+            self.memberships.pop(cid, None)
+            self.origins.recheck(cid)
         self.due = dict.fromkeys(self.active, 0)
         for cid in self.active | self.excluded:
             if self.chats.get(cid, {}).get("protected"):
@@ -508,6 +512,8 @@ class Reader:
     def remember(self, c):
         cid = c["id"]
         if cid in self.left:
+            if channel(c) and c["type"].get("supergroup_id"):
+                self.dialogs.group_chats[c["type"]["supergroup_id"]] = cid
             return
         if c["type"]["@type"] == "chatTypeSecret":
             return
@@ -574,7 +580,22 @@ class Reader:
             self.warm_folders()
         if typ == "updateNewChat":
             self.remember(e["chat"])
+            self.origins.recheck(e["chat"]["id"])
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
+        if typ == "updateSupergroup":
+            group = e["supergroup"]
+            if group.get("is_channel"):
+                known = self.dialogs.group_chats.get(group["id"])
+                if known is None and (group.get("status") or {}).get("@type") in (
+                    "chatMemberStatusMember", "chatMemberStatusAdministrator", "chatMemberStatusCreator"
+                ):
+                    # After restart a private channel can be known only by its chat ID.
+                    for left in self.left:
+                        self.origins.recheck(left)
+                else:
+                    self.origins.recheck(known)
+        elif typ == "updateChatAddedToList":
+            self.origins.recheck(cid)
         c = self.chats.get(cid)
         if c:
             if (

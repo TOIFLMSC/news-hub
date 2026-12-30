@@ -214,13 +214,8 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.r.active.add(-20)
         self.role, self.hidden = "Member", True
         await self.r.origins.check_pending()
-        self.assertEqual(self.ops, ["joinChat"])
-        self.assertNotIn(-10, self.r.active)
-        self.r.opened = -20
-        result = await self.r.origins.preview("owner", ref=self.r.bundle(
-            [self.posts[-20, 1]]
-        )["forwarded"]["ref"])
-        await self.r.origins.confirm("owner", result["ticket"])
+        self.r.origins.next_check = 0
+        await self.r.origins.check_pending()
         self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
         self.assertIn(-10, self.r.active)
         self.assertIsNone(self.r.origins.request(-10))
@@ -242,6 +237,50 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         await self.o.confirm("owner", retry["ticket"])
         self.assertEqual(self.ops, ["joinChat"])
 
+    async def test_approved_join_shows_once_even_if_show_times_out(self):
+        self.join = "chatJoinResultRequestSent"
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        self.role, self.hidden = "Member", True
+        async def timeout(op, **args):
+            if op == "toggleChatIsHiddenFromChatLists":
+                self.ops.append(op)
+                raise TelegramError(504)
+            return await self.call(op, **args)
+        self.r.call = timeout
+        await self.o.check_pending()
+        self.assertEqual(self.o.request(-10)["state"], "show_checking")
+        self.r.clear()
+        self.r.active.add(-20)
+        await self.r.origins.check_pending()
+        self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
+        self.assertNotIn(-10, self.r.active)
+        self.hidden = False
+        self.r.origins.next_check = 0
+        await self.r.origins.check_pending()
+        self.assertIn(-10, self.r.active)
+        self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
+
+    async def test_guard_approval_for_join_does_not_approve_wrong_chat(self):
+        result = await self.preview()
+        async def guard(op, **args):
+            if op == "joinChat":
+                self.ops.append(op)
+                return {"@type": "chatJoinResultGuardBotApprovalRequired", "query_id": "121"}
+            return await self.call(op, **args)
+        self.r.call = guard
+        await self.o.confirm("owner", result["ticket"])
+        self.role, self.hidden = "Member", True
+        event = {"@type": "updateChatJoinResult", "chat_id": -99, "query_id": "121",
+                 "result": {"@type": "chatJoinRequestResultApproved"}}
+        self.r.update(event)
+        await self.o.check_pending()
+        self.assertEqual(self.ops, ["joinChat"])
+        self.r.update(dict(event, chat_id=-10))
+        await self.o.check_pending()
+        self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
+        self.assertIn(-10, self.r.active)
+
     async def test_guard_result_is_bound_to_query(self):
         self.role, self.hidden = "Member", True
         result = await self.preview()
@@ -254,10 +293,15 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.r.call = self.call
         await self.o.check_pending()
         self.assertFalse(self.ops)
-        event = {"@type": "updateChatJoinResult", "chat_id": -10, "query_id": "122",
+        event = {"@type": "updateChatJoinResult", "chat_id": 0, "query_id": "122",
                  "result": {"@type": "chatJoinRequestResultDeclined"}}
         self.r.update(event)
-        self.assertEqual(self.o.request(-10)["state"], "guard")
+        self.assertEqual(self.o.request(-10)["state"], "show_guard")
+        self.r.update(dict(event, query_id="121", result={"@type": "chatJoinRequestResultQueued"}))
+        self.assertEqual(self.o.request(-10)["state"], "show_pending")
+        self.o.next_check = 0
+        await self.o.check_pending()
+        self.assertFalse(self.ops)
         self.r.update(dict(event, query_id="121"))
         self.assertEqual((await self.preview())["state"], "declined")
 
@@ -349,6 +393,49 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.public = True
         result = await self.preview()
         self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "linked")
+        with store.transaction(self.path) as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT active,excluded FROM sources WHERE id='-10'"
+            ).fetchone()), (1, 0))
+        self.r.clear()
+        self.tg.background = lambda work: work.close()
+        self.r.start()
+        self.assertIn(-10, self.r.active)
+        await self.r.scan(-10)
+        self.assertIn(-10, self.r.checked)
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                {row["mid"] for row in vision_source.candidates(db, "feed", self.r).values()
+                 if row["source"] == "-10"}, {1, 3}
+            )
+
+    async def test_native_rejoin_checks_membership_before_restoring_chat(self):
+        self.role, self.public = "Member", False
+        self.r.remember(self.chat(-10))
+        self.r.left_channel(-10)
+        self.role = "Left"
+        self.r.update({"@type": "updateNewChat", "chat": self.chat(-10)})
+        await self.r.origins.check_pending()
+        self.assertIn(-10, self.r.left)
+        self.assertFalse(self.r.origins.rejoins)
+        self.assertNotIn(-10, self.r.chats)
+        self.role = "Member"
+        self.r.dialogs.group_chats.clear()
+        self.r.update({"@type": "updateSupergroup", "supergroup": {
+            "id": 10, "is_channel": True, "status": {"@type": "chatMemberStatusMember"},
+        }})
+        await self.r.origins.check_pending()
+        self.assertNotIn(-10, self.r.left)
+        self.assertIn("main", self.r.chat_lists(-10))
+        self.assertNotIn(-10, self.r.active)
+        self.assertFalse(self.ops)
+        self.r.left_channel(-10)
+        self.r.update({"@type": "updateChatAddedToList", "chat_id": -10,
+                       "chat_list": {"@type": "chatListMain"}})
+        await self.r.origins.check_pending()
+        self.assertIn("main", self.r.chat_lists(-10))
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM left_channels").fetchone())
 
     async def test_no_cleanup_before_leave_confirmed(self):
         self.r.opened = -10

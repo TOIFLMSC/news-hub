@@ -527,7 +527,7 @@ def rate(db, source, mid, label, *, analyze=None):
         db.execute("DELETE FROM feed_reads WHERE source=? AND mid=?", (source, mid))
         invalidate_prompt(db, source, mid)
         db.execute("DELETE FROM ad_exceptions WHERE source=? AND mid=?", (source, mid))
-    state = db.execute("SELECT excluded FROM sources WHERE id=?", (source,)).fetchone()
+    state = db.execute("SELECT active,excluded FROM sources WHERE id=?", (source,)).fetchone()
     if state and state["excluded"]:
         raise ValueError("explicitly excluded channel")
     if not db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid)).rowcount:
@@ -545,7 +545,7 @@ def rate(db, source, mid, label, *, analyze=None):
         "SELECT 1 FROM origin_work WHERE source=? AND mid=?", (source, mid)
     ).fetchone():
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
-    if db.execute(
+    if state and state["active"] and db.execute(
         """SELECT 1 FROM ratings JOIN posts USING(source,mid,revision)
                    WHERE source=? AND mid=? AND label=?""",
         (source, mid, label),

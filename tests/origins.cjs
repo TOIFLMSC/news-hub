@@ -11,6 +11,7 @@ async function check(browser,width){
   const post=mid=>({source:"-20",mid:String(mid),kind:"messageText",published:1700000000+mid,
     body:"Текст публикации ".repeat(22)});
   const forwarded={name:"Канал А",chat:"-10",mid:"1",ref:"forward"};
+  const longName="Канал "+("ДлинноеНазвание".repeat(14))+" · Конец";
   const messages=Array.from({length:18},(_,n)=>post(n+1));
   messages[8].forwarded=forwarded;
   messages[8].menuStamp="a".repeat(64);
@@ -53,11 +54,11 @@ async function check(browser,width){
     if(path==="/api/origin/preview"){
       calls.push("preview");
       assert.deepEqual(req.postDataJSON(),{ref:"forward"});
-      json={ticket:"approval",action:"link",subscribed:false,name:"Канал А"};
+      json={ticket:"approval",action:"link",subscribed:false,name:longName};
     }
     if(path==="/api/subscription/preview"){
       calls.push("subscription");
-      json={ticket:"leave",action:"leave",private:true,name:"Канал Б"};
+      json={ticket:"leave",action:"leave",private:true,name:longName};
     }
     if(path==="/api/subscription/confirm"){
       const {ref}=req.postDataJSON();
@@ -82,8 +83,18 @@ async function check(browser,width){
   assert.equal(await position(),before);
   assert.deepEqual(calls,[]);
   const up=card.getByRole("button",{name:"Интересно",exact:true});
+  async function checkName(){
+    const title=page.getByText(longName,{exact:true});
+    assert.ok(await title.evaluate(el=>{
+      const style=getComputedStyle(el);
+      return style.whiteSpace!=="nowrap"&&el.scrollWidth<=el.clientWidth&&
+        el.scrollHeight<=el.clientHeight&&el.getBoundingClientRect().height>40&&
+        getComputedStyle(el.parentNode).overflowY==="auto";
+    }));
+  }
   await up.click();
   await page.getByRole("button",{name:"Подписаться и добавить в разбор"}).waitFor();
+  await checkName();
   await page.getByRole("button",{name:"Отмена"}).click();
   assert.equal(await up.getAttribute("aria-pressed"),"true");
   assert.deepEqual(calls,["like","preview"]);
@@ -96,6 +107,7 @@ async function check(browser,width){
   assert.deepEqual(calls,["like","preview","remove","like","preview","approval"]);
   await page.locator(".subscription").click();
   await page.getByText(/новое приглашение/).waitFor();
+  await checkName();
   await page.getByRole("button",{name:"Отмена"}).click();
   assert.deepEqual(calls.slice(-1),["subscription"]);
   await page.locator(".subscription").click();
