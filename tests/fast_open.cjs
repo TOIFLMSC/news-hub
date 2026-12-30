@@ -6,7 +6,8 @@ async function test(browser,width){
  p.setDefaultTimeout(4000);
  const calls=[],errors=[],times=[];
  let read=false,revision=1;
- const row=(id,kind)=>({id:String(id),name:"Источник "+id,[kind]:true,date:1000,unread:read&&id===11?0:5});
+ const row=(id,kind)=>({id:String(id),name:"Источник "+id,[kind]:true,date:1000,
+   lastMid:id===11?"58":"0",unread:read&&id===11?0:5});
  const item=n=>({source:"11",mid:String(n),kind:"messageText",body:"Сообщение "+n+" пример текста ".repeat(16),published:1700000000+n});
  const graph={kind:"media",mediaKind:"messagePhoto",media:{mime:"image/jpeg",width:1280,height:1080}};
  const rich={...item(51),kind:"messageRichMessage",body:"Призы\nУсловия",blocks:[
@@ -42,7 +43,10 @@ async function test(browser,width){
      const dir=q.get("direction"),a=Number(q.get("anchor"));times.push(dir);
      await sleep(120);json={messages:Array.from({length:12},(_,i)=>item(a+(dir==="before"?-12:1)+i))};
    }
-   if(s==="/api/read-all/11"){read=true;revision++;json={ok:true,boundary:"58"}}
+   if(s==="/api/read-all/11"){
+     assert(Number(q.get("through"))>=58);
+     read=true;revision++;json={ok:true,boundary:q.get("through")};
+   }
    if(s==="/api/read-all/10"||s==="/api/read-all/12"){
      assert.equal(q.get("scope"),s.endsWith("/10")?"forum":"chat");
      json={ok:true,boundary:"0"};

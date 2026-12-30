@@ -41,7 +41,7 @@ aside{display:flex;width:clamp(368px,33%,480px);border-right:1px solid var(--lin
 #chats button:nth-child(3n+1) .avatar{background:#6a5387}
 #chats b,#chats small,#bar b{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block}
 #chats small{grid-row:2;grid-column:2}
-#chats button{touch-action:manipulation}
+#chats button{touch-action:manipulation;contain:layout paint}
 #chats b{grid-row:1;grid-column:2}
 #chats button:not(:has(time)) b,#chats button:not(:has(em)) small{grid-column:2/4}
 #chats time{grid-row:1;grid-column:3;justify-self:end;font-size:12px;font-variant-numeric:tabular-nums;color:var(--sub)}
@@ -65,6 +65,14 @@ aside{display:flex;width:clamp(368px,33%,480px);border-right:1px solid var(--lin
    coordinates relative to the viewport used by record() and pagination. */
 #scroll{transform:translateY(calc(-1 * var(--rise)));transition:transform .25s ease}
 #history.channel #scroll{padding-bottom:env(safe-area-inset-bottom)}
+#jumpEnd{
+  position:absolute;right:14px;bottom:max(14px,env(safe-area-inset-bottom));width:46px;height:46px;
+  border-radius:50%;padding:10px;display:grid;place-items:center;background:var(--panel);
+  box-shadow:0 3px 14px #0004;border:1px solid var(--line)
+}
+#jumpEnd:hover{background:var(--hover)}
+#jumpEnd svg{width:24px;fill:none;stroke:var(--blue);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#history:has(#jumpEnd:not([hidden])) #nextChannel{visibility:hidden}
 #nextChannel{
   display:flex;align-items:center;gap:9px;width:max-content;max-width:min(90%,330px);
   height:44px;margin:-44px auto 0;color:var(--text);font-size:14px;
@@ -293,7 +301,8 @@ article.bubble{max-width:89%}
 #list.drilled #chats button{padding-inline:10px;position:relative}
 #list.drilled #chats :is(b,small,time){display:none}
 #list.drilled #chats em{position:absolute;grid-area:auto;right:4px;bottom:4px;max-width:calc(100% - 5px);overflow:hidden;padding:0 5px;border:1px solid var(--panel)}
-#threadPanel{display:flex;flex-direction:column;position:absolute;inset:0 0 0 68px;background:var(--panel);border-left:1px solid var(--line);animation:drill .18s ease-out}
+#threadPanel{display:flex;flex-direction:column;position:absolute;inset:0 0 0 68px;background:var(--panel);border-left:1px solid var(--line);animation:drill .18s ease-out;touch-action:pan-y pinch-zoom}
+#threads{touch-action:pan-y pinch-zoom}
 @keyframes drill{from{transform:translateX(100%)}}
 @media(prefers-reduced-motion:reduce){#threadPanel{animation:none}}
 .threadTitle{display:flex;align-items:center;gap:5px;min-height:54px;padding-right:10px}

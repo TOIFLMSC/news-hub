@@ -849,21 +849,27 @@ class Reader:
             )
         return dict(msg, content=dict(msg["content"], message=full))
 
-    async def read_all(self, cid, scope="channel"):
+    async def read_all(self, cid, scope="channel", through=None):
         current = await self.chat(cid)
         if current["id"] != cid or current["type"]["@type"] not in (
             "chatTypeSupergroup", "chatTypeBasicGroup", "chatTypePrivate"
         ):
             raise TelegramError(403)
         expected = "channel" if channel(current) else "forum" if self.chats[cid]["forum"] else "chat"
-        if scope != expected:
+        if scope != expected or (through is not None and (scope != "channel" or through <= 0)):
             raise TelegramError(403)
         boundary = current.get("last_read_inbox_message_id") or 0
         if scope == "forum":
             await self.forums.read_all(cid)
-        elif current["unread_count"]:
+        elif current["unread_count"] and (not through or through > boundary):
             last = current.get("last_message")
-            if not published(last, cid):
+            if through:
+                # A newer post can arrive between the tap and getChat.
+                if not last or last["id"] != through:
+                    last = await self.message(cid, through)
+                if not published(last, cid) or last["id"] != through:
+                    raise TelegramError(409)
+            elif not published(last, cid):
                 last = next((m for m in await self.page(cid, limit=20) if published(m, cid)), None)
             if not last:
                 raise TelegramError(409)
@@ -1032,20 +1038,24 @@ class Reader:
             except TimeoutError:
                 raise TelegramError(504) from None
 
-    async def history(self, cid, anchor, direction, topic=0, topic_info=None, *, preview=False):
+    async def history(
+        self, cid, anchor, direction, topic=0, topic_info=None, *, preview=False, tail=False
+    ):
         revision = self.interactions.revision
         if not preview and direction != "inspect" and (cid != self.opened or self.topic != topic):
             raise TelegramError(409)
         if cid not in self.chats:
             raise TelegramError(404)
         c = dict(self.chats[cid])
+        if tail and (preview or direction != "first" or topic or not c["channel"] or anchor <= 0):
+            raise TelegramError(403)
         if topic:
             info = topic_summary(topic_info or await self.dialogs.topic(cid, topic))
             c.update(boundary=int(info["boundary"]), unread=info["unread"])
         if not anchor and direction == "first" and c["unread"]:
             anchor = c["boundary"] or 0
         newer = direction == "after"
-        initial = direction == "first" and not topic and c.get("channel")
+        initial = direction == "first" and not topic and c.get("channel") and not tail
         version = (
             self.content_versions.get(cid, 0),
             c["boundary"],
@@ -1076,7 +1086,7 @@ class Reader:
             return [m for m in result["messages"] if forum_id(m) == topic]
 
         offset = -39 if newer else 0
-        if anchor and direction == "first":
+        if anchor and direction == "first" and not tail:
             offset = -6 if preview else -20
         msgs = cached[2] if cached else await page(anchor, offset)
         if not newer and not cached:
@@ -1102,6 +1112,12 @@ class Reader:
                 msgs.extend(extra)
         if not cached:
             msgs = await albums.complete_edges(msgs, page)
+        if tail:
+            if cid != self.opened or self.topic:
+                raise TelegramError(409)
+            msgs = [m for m in msgs if m["id"] <= anchor]
+            if not any(m["id"] == anchor and published(m, cid) for m in msgs):
+                raise TelegramError(409)
         if preview and not cached:
             if (
                 version[0] != self.content_versions.get(cid, 0)
@@ -1148,7 +1164,7 @@ class Reader:
         return {
             "revision": revision,
             "replyMarkup": c.get("replyMarkup"),
-            "gap": direction == "first"
+            "gap": direction == "first" and not tail
             and c["unread"] > 0
             and not c["boundary"]
             and len(msgs) < c["unread"],
