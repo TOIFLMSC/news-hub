@@ -7,7 +7,7 @@ from fastapi import HTTPException
 
 from news_hub import gallery
 from news_hub.forward import Draft, Story, Target, TextMessage
-from news_hub.reader import Reader
+from news_hub.reader import Reader, window_id
 from news_hub.telegram import TelegramError
 
 
@@ -244,6 +244,67 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code, code)
             self.assertEqual((await self.fw.confirm(ticket, b"me"))["states"], ["sent", state, "skipped"])
             self.assertEqual(attempts, [8, 9])
+
+    async def test_playback_is_bound_to_window_chat_topic_and_file(self):
+        def msg(mid, *, cid=7, topic=4, voice=False):
+            file = {"id": mid + 100, "size": 9}
+            content = (
+                {"@type": "messageVoiceNote", "voice_note": {"voice": file}}
+                if voice else
+                {"@type": "messageVideoNote", "video_note": {"video": file, "length": 180}}
+            )
+            return dict(photo(mid, topic), chat_id=cid, content=content)
+
+        r = self.r
+        r.topic = 4
+        first, second, third = msg(4), msg(9, voice=True), msg(10)
+        grant = r.bundle([first])["playback"]
+        r.opened, r.topic = 8, 0
+        self.assertNotIn("playback", r.bundle([first]))
+        for cid, mid, topic in ((8, 4, 4), (7, 4, 0), (7, 9, 4)):
+            with self.assertRaises(HTTPException):
+                gallery.check_playback(r, cid, mid, topic, grant)
+        handle = window_id.set("other")
+        try:
+            with self.assertRaises(HTTPException):
+                gallery.check_playback(r, 7, 4, 4, grant)
+        finally:
+            window_id.reset(handle)
+        r.message = AsyncMock(side_effect=lambda cid, mid: {4: first, 9: second, 10: third}[mid])
+        r.dialogs.topic = AsyncMock()
+        r.call = AsyncMock(side_effect=[
+            {"messages": [msg(5, cid=8), msg(6, topic=5), dict(msg(7), restriction_info=True)]},
+            {"messages": [third, second]},
+            {"messages": [third, second]},
+            {"messages": [third]},
+        ])
+        for mid, expected in ((4, second), (9, third), (10, None)):
+            data = await gallery.next_playback(r, 7, mid, 4, grant)
+            if expected:
+                item = data["next"]
+                self.assertEqual(item["mid"], str(expected["id"]))
+                self.assertEqual(item["kind"], expected["content"]["@type"])
+                self.assertNotIn("body", item)
+                grant = item["playback"]
+            else:
+                self.assertIsNone(data["next"])
+        self.assertEqual([c.kwargs["from_message_id"] for c in r.call.await_args_list], [4, 7, 9, 10])
+        for search in r.call.await_args_list:
+            self.assertEqual(search.args[0], "searchChatMessages")
+            self.assertEqual(search.kwargs["chat_id"], 7)
+            self.assertEqual(search.kwargs["topic_id"]["forum_topic_id"], 4)
+            self.assertEqual(search.kwargs["filter"]["@type"], "searchMessagesFilterVoiceAndVideoNote")
+        self.assertEqual((r.opened, r.topic), (8, 0))
+        third["content"]["video_note"]["video"]["id"] = 123
+        with self.assertRaises(HTTPException):
+            await gallery.next_playback(r, 7, 10, 4, grant)
+        r.blocked.add(7)
+        with self.assertRaises(HTTPException):
+            gallery.check_playback(r, 7, 10, 4, grant)
+        r.unavailable(7)
+        r.blocked.remove(7)
+        with self.assertRaises(HTTPException):
+            gallery.check_playback(r, 7, 10, 4, grant)
 
     async def test_gallery_topic_boundaries_and_fallback(self):
         self.r.topic = 4

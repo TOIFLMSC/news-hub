@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 
 from . import gallery, interactions, rich
 from .dialogs import forum_id
-from .reader import link_media, media, present
+from .reader import link_media, media, present, video_poster
 from .telegram import TelegramError
 
 WEB = Path(__file__).parent / "web"
@@ -255,6 +255,14 @@ def register(app, tg, access):
     async def download(cid: int, mid: int, topic: int = 0):
         return await gallery.download(reader(), cid, mid, topic, BLOCK)
 
+    @app.get("/api/playback/{cid}/{mid}")
+    async def next_playback(cid: int, mid: int, playback: str, topic: int = 0):
+        try:
+            async with asyncio.timeout(20):
+                return await gallery.next_playback(reader(), cid, mid, topic, playback)
+        except TimeoutError:
+            raise TelegramError(504) from None
+
     @app.get("/api/history/{cid}")
     async def history(
         cid: int, anchor: int = 0, direction: str = "first", topic: int = 0, tail: bool = False
@@ -355,14 +363,21 @@ def register(app, tg, access):
 
     @app.get("/media/{cid}/{mid}")
     async def attachment(
-        request: Request, cid: int, mid: int, preview: bool = False, block: int = -1, topic: int = 0
+        request: Request, cid: int, mid: int, preview: bool = False, block: int = -1,
+        topic: int = 0, poster: bool = False, playback: str = "",
     ):
         r = reader()
-        if r.opened != cid and cid not in r.active:
+        if playback and (preview or poster or block >= 0):
             raise HTTPException(403)
+        if not playback and r.opened != cid and cid not in r.active:
+            raise HTTPException(403)
+
         def check_scope():
-            if "hub_window" in request.scope:
+            if playback:
+                gallery.check_playback(r, cid, mid, topic, playback)
+            elif "hub_window" in request.scope or poster:
                 gallery.scoped(r, cid, topic)
+
         check_scope()
         if block >= 0:
             m = await full_message(r, cid, mid, topic)
@@ -375,7 +390,15 @@ def register(app, tg, access):
             if topic and forum_id(m) != topic:
                 raise HTTPException(403)
         check_scope()
-        target = link_media(m) if preview else media(m)
+        if playback:
+            gallery.verify_playback(m, cid, mid, topic, playback)
+        if poster:
+            if preview or m["chat_id"] != cid or m["id"] != mid:
+                raise HTTPException(403)
+            thumb = video_poster(m)
+            target = (thumb, "image/jpeg", 0, 0) if thumb else None
+        else:
+            target = link_media(m) if preview else media(m)
         if not target:
             raise HTTPException(404)
         f, mime, _, _ = target

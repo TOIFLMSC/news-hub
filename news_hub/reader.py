@@ -94,6 +94,24 @@ def media(msg):
     return None
 
 
+def video_poster(msg):
+    """Use only a small still image attached to the same accessible video."""
+    content = msg["content"]
+    if content["@type"] != "messageVideo" or not media(msg):
+        return None
+    thumb = content["video"].get("thumbnail") or {}
+    file = thumb.get("file") or {}
+    size = file.get("size") or file.get("expected_size") or 0
+    if (
+        (thumb.get("format") or {}).get("@type") == "thumbnailFormatJpeg"
+        and 0 < size <= 1024 * 1024
+        and file.get("id")
+        and file["id"] != content["video"]["video"]["id"]
+    ):
+        return file
+    return None
+
+
 def link_media(msg):
     """Use only files included in Telegram's link preview, never a remote player URL."""
     content = msg["content"]
@@ -185,10 +203,13 @@ def present(msg):
                 "width": w,
                 "height": h,
                 "duration": (
-                    data.get("video_note") or data.get("video") or data.get("animation") or {}
+                    data.get("video_note") or data.get("voice_note") or data.get("video")
+                    or data.get("animation") or {}
                 ).get("duration", 0),
                 "spoiler": data.get("has_spoiler", False),
             }
+            if video_poster(msg):
+                result["media"]["poster"] = True
     return result
 
 
@@ -287,6 +308,8 @@ class Reader:
         self.forums = ForumReads(self)
         self.interactions = interactions.Interactions(self)
         self.views = {}
+        self.playback_key = secrets.token_bytes(32)
+        self.playback_epoch = {}
         self.folders = {}
         self.main_position = 0
         self.read_revision = 0
@@ -638,6 +661,7 @@ class Reader:
 
     def unavailable(self, cid):
         # Loss of access is reversible. Keep the subscription, queue and watermark.
+        self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.blocked.add(cid)
         self.checked.discard(cid)
         self.invalidate_scan(cid)
@@ -758,6 +782,7 @@ class Reader:
         store._refresh(db)
 
     def revoke(self, cid):
+        self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.forwards.revoke(cid)
         self.active.discard(cid)
         self.excluded.discard(cid)
@@ -1031,6 +1056,10 @@ class Reader:
             signature=m.get("author_signature"),
             first=str(parts[0]["id"]),
         )
+        if result.get("media") and result["kind"] in ("messageVoiceNote", "messageVideoNote"):
+            from . import gallery
+
+            gallery.allow_playback(self, m, result)
         if len(parts) > 1:
             target = next(
                 (

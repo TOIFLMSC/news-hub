@@ -15,6 +15,20 @@ def message(kind="messageVideoNote", **content):
 
 
 class Attachments(unittest.TestCase):
+    def test_video_poster_is_only_an_accessible_bounded_still(self):
+        thumb = {"format": {"@type": "thumbnailFormatJpeg"}, "file": {"id": 2, "size": 55}}
+        m = message("messageVideo", video={"video": {"id": 9, "size": 120}, "thumbnail": thumb})
+        self.assertTrue(present(m)["media"]["poster"])
+        self.assertNotIn("media", present(dict(m, restriction_info={"text": "restricted"})))
+        for fmt, size, fid in (
+            ("thumbnailFormatMpeg4", 55, 2),
+            ("thumbnailFormatJpeg", 0, 2),
+            ("thumbnailFormatJpeg", 2**20 + 1, 2),
+            ("thumbnailFormatJpeg", 55, 9),
+        ):
+            thumb.update(format={"@type": fmt}, file={"id": fid, "size": size})
+            self.assertNotIn("poster", present(m)["media"])
+
     def test_video_note_and_voice(self):
         f = {"id": 9, "size": 120}
         note = message(video_note={"video": f, "length": 384, "duration": 6})
