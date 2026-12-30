@@ -87,12 +87,31 @@ class PinStep(Step):
     challenge: str = Field(default="", pattern="^[a-zA-Z0-9_-]{43}$", max_length=43)
 
 
+class WindowEvent(BaseModel):
+    phase: int | None = Field(default=None, ge=0, strict=True)
+
+
 @dataclass
 class Window:
     device: str
     key: str
     until: float
     tasks: set = field(default_factory=set)
+    phase: int = 0
+    sleeping: bool = False
+
+    def transition(self, action, phase):
+        # A late keepalive must never undo a later visibility change.
+        if phase is None:
+            phase = self.phase + 1
+        sleeping = action == "sleep"
+        if phase < self.phase or (phase == self.phase and sleeping != self.sleeping):
+            raise HTTPException(409)
+        if phase > self.phase:
+            self.phase = phase
+            if not self.sleeping or not sleeping:
+                self.until = time.monotonic() + LOCK
+            self.sleeping = sleeping
 
 
 class Listener(uvicorn.Server):
@@ -147,10 +166,18 @@ class Portal:
     async def sweep(self):
         while True:
             await asyncio.sleep(5)
-            for key, w in list(self.windows.items()):
-                if time.monotonic() >= w.until:
-                    await self.drop(key)
+            await self.sweep_windows()
             self.pending = {k: v for k, v in self.pending.items() if v[0] > time.monotonic()}
+
+    async def sweep_windows(self):
+        now = time.monotonic()
+        expired = [(key, w) for key, w in self.windows.items() if now >= w.until]
+        if not expired:
+            return
+        trusted = self.owner.trusted_devices()
+        for key, w in expired:
+            if w.sleeping or w.device not in trusted:
+                await self.drop(key)
 
     async def drop(self, key):
         w = self.windows.pop(key, None)
@@ -203,7 +230,7 @@ class Portal:
                 return await Response(status_code=413)(scope, receive, secure)
         await self.api(scope, receive, secure)
 
-    def window(self, req, media=False):
+    def window(self, req, media=False, action=""):
         row = self.owner.device(req.cookies.get(COOKIE))
         key = digest(req.headers.get("x-window", ""))
         if media:
@@ -218,10 +245,15 @@ class Portal:
         w = self.windows.get(key)
         if (
             not w
-            or time.monotonic() >= w.until
+            or (w.sleeping and not action)
             or required(row, time.time()) != "pin"
             or row["id"] != w.device
         ):
+            raise HTTPException(401)
+        # No data, media or activity is authorized by the recovery credential.
+        # Only an awake window can reopen its lease after an outage.
+        recoverable = not w.sleeping and action in ("visible", "resume", "sleep")
+        if time.monotonic() >= w.until and not recoverable and action not in ("lock", "logout"):
             raise HTTPException(401)
         return key, w
 
@@ -247,8 +279,10 @@ class Portal:
         task = asyncio.current_task()
         w.tasks.add(task)
 
+        receipt = req.method == "POST" and path in ("/api/decision", "/api/pilot/time")
+
         async def checked(event):
-            if key not in self.windows or time.monotonic() >= w.until:
+            if key not in self.windows or (w.sleeping and not receipt) or time.monotonic() >= w.until:
                 raise asyncio.CancelledError
             await send(event)
 
@@ -352,14 +386,24 @@ class Portal:
                 return trust(JSONResponse({"window": value, "view": w.key}), token)
 
         @api.post("/access/{action}")
-        async def control(request: Request, action: str, target: str = ""):
-            key, w = self.window(request)
+        async def control(request: Request, action: str, event: WindowEvent, target: str = ""):
+            key, w = self.window(request, action=action)
             if action == "lock":
                 await self.drop(key)
-            elif action == "sleep":
-                w.until = time.monotonic() + LOCK
-            elif action in ("active", "resume", "check"):
-                if action == "resume":
+            elif action in ("sleep", "resume"):
+                if time.monotonic() >= w.until and (
+                    event.phase is None or event.phase <= w.phase
+                ):
+                    raise HTTPException(401)
+                w.transition(action, event.phase)
+            elif action in ("visible", "active", "check"):
+                if (action == "visible" or event.phase is not None) and event.phase != w.phase:
+                    raise HTTPException(409)
+                if w.sleeping:
+                    raise HTTPException(401)
+                if action == "visible":
+                    # A visible window needs a short lease even during passive reading.
+                    # Only deliberate activity below extends the device trust period.
                     w.until = time.monotonic() + LOCK
                 if action == "active":
                     with owner.tx() as db:
@@ -369,6 +413,8 @@ class Portal:
                     w.until = time.monotonic() + LOCK
                     return trust(JSONResponse({}), request.cookies[COOKIE])
             elif action in ("devices", "revoke", "logout"):
+                if w.sleeping and action != "logout":
+                    raise HTTPException(401)
                 if action == "logout":
                     target = w.device
                 rows = owner.devices(w.device, target if action != "devices" else "")

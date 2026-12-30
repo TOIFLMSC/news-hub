@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import logging
+import secrets
 import shutil
 import time
 from contextlib import suppress
@@ -292,6 +293,8 @@ class Reader:
         self.read_changes = {}
         self.previews = {}
         self.content_versions = {}
+        self.feed_epoch = secrets.token_hex(8)
+        self.feed_removed = set()
         self.prompt_epoch = object()
         self.prompt_verified = set()
         self.prompt_retry = {}
@@ -480,6 +483,15 @@ class Reader:
             return
         meta = self.dialogs.metadata(c)
         previous = self.chats.get(cid)
+        if (
+            previous and previous.get("channel") and previous.get("boundary") is not None
+            and c.get("last_read_inbox_message_id") is not None
+            and c["last_read_inbox_message_id"] < previous["boundary"]
+        ):
+            # A stale getChat response can arrive after a newer inbox update.
+            c = dict(
+                c, last_read_inbox_message_id=previous["boundary"], unread_count=previous["unread"]
+            )
         old_lists = self.memberships.get(cid)
         if "chat_lists" in c:
             self.memberships[cid] = {folder_key(cl) for cl in c["chat_lists"]}
@@ -532,6 +544,11 @@ class Reader:
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         c = self.chats.get(cid)
         if c:
+            if (
+                typ == "updateChatReadInbox" and c.get("channel")
+                and e["last_read_inbox_message_id"] < (c.get("boundary") or 0)
+            ):
+                return
             if typ in ("updateChatAddedToList", "updateChatRemovedFromList"):
                 keys = self.memberships.setdefault(
                     cid, {k for k, order in c["positions"].items() if order}
@@ -726,6 +743,12 @@ class Reader:
             db.executemany("DELETE FROM bookmarks WHERE source=? AND mid=?", keys)
             if graded or corrected:
                 self.reset_predictions(db)
+        # A skipped post may have been compacted already. Keep only identifiers,
+        # including album parts, for tabs still displaying the previous feed.
+        self.feed_removed.update((src, str(mid)) for mid in affected)
+        if len(self.feed_removed) > 512:
+            self.feed_epoch = secrets.token_hex(8)
+            self.feed_removed.clear()
 
     @staticmethod
     def reset_predictions(db):
@@ -1174,20 +1197,32 @@ class Reader:
             "unread": c["unread"],
         }
 
-    async def decide(self, cid, mid, label):
+    async def decide(self, cid, mid, label, *, impression=None):
+        version = self.content_versions.get(cid, 0)
+        epoch = self.prompt_epoch
         chat = await self.chat(cid)
         if not channel(chat) or chat.get("has_protected_content"):
             raise TelegramError(403)
         m = await self.message(cid, mid)
+        if not published(m, cid) or m["id"] != mid:
+            raise TelegramError(403)
         parts = await self.parts(m)
         if parts[-1]["id"] != mid or not all(eligible(x) for x in parts):
             raise TelegramError(403)
+        if impression:
+            from .feed_reads import verify
+
+            verify(self, cid, impression, parts, version, epoch)
         with store.transaction(self.path) as db:
             if not store.room(db, self.path):
                 raise TelegramError(507)
             if chat.get("last_read_inbox_message_id") is not None:
                 store.read_to(db, str(cid), chat["last_read_inbox_message_id"])
             original(db, parts)
+            if impression and label == "like":
+                from .feed_reads import record
+
+                record(db, self, impression)
             store.rate(db, str(cid), mid, label)
         self.active.add(cid)
         self.due[cid] = 0
@@ -1293,20 +1328,20 @@ class Reader:
                 self.due[cid] = time.monotonic()
         self.blocked.discard(cid)
         self.checked.add(cid)
-        if low <= stop:
+        from .feed_reads import flush
+
+        # A new impression need only verify its target, even during a long initial scan.
+        await flush(self, cid, complete=low <= stop)
+        if low <= stop and (
+            self.scan_tokens.get(cid) is token
+            and cid in self.checked
+            and cid in self.active
+            and self.tg.state == "ready"
+        ):
             if latest > max(high, stop):
                 self.due[cid] = 0
             else:
-                from .feed_reads import flush
-
-                await flush(self, cid)
-                if (
-                    self.scan_tokens.get(cid) is token
-                    and cid in self.checked
-                    and cid in self.active
-                    and self.tg.state == "ready"
-                ):
-                    self.completed_scans.add(cid)
+                self.completed_scans.add(cid)
         if self.scan_tokens.get(cid) is token:
             self.scan_tokens.pop(cid, None)
 
