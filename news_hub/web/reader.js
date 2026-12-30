@@ -1100,6 +1100,7 @@ const originStates={
   declined:"Telegram отклонил заявку.",
   checking:"Проверяем статус подписки в Telegram.",
   linked:"Оригинал отмечен как интересный · канал в разборе",
+  linkedMissing:"Канал в разборе. Описание фото недоступно. Hub учтёт текст, если он есть.",
   subscribed:"Канал в чатах Telegram",
   managed:"Ты управляешь этим каналом.",
   left:"Подписка отменена · канал исключён из разбора"
@@ -1170,6 +1171,7 @@ async function showOrigin(origin){
     if(m.blocks)card.append(create("p",m.body));
     else captions(card,m);
     if(data.label==="like")card.append(create("small","Интересно","actionSummary"));
+    if(data.photoMissing)card.append(create("small","Описание фото недоступно","actionSummary"));
     const history=button("Открыть канал",()=>{
       picker.close();
       if(news)switchView(false).then(()=>openChat({id:data.source,name:data.name,channel:true,active:data.active})).catch(error);
@@ -1456,6 +1458,14 @@ function actions(el,m){
     draw();
   };
   async function vote(label,undo=true,prev=m.label??null){
+    const view=epoch,dialogAtVote=dialogRun;
+    const offer=()=>{
+      if(!undo||!m.forwarded?.ref||view!==epoch||dialogAtVote!==dialogRun||
+          !card.isConnected||card.message!==m||card.closest("[hidden]")||!canRead()||
+          !document.hasFocus())return;
+      const rect=card.getBoundingClientRect(),area=sc.getBoundingClientRect();
+      if(rect.bottom>area.top&&rect.top<area.bottom)return offerSubscription(m);
+    };
     foot.inert=true;
     if(label==="ad")m.pendingAd=true;
     const body={source:m.source,mid:m.mid,label:label||"remove"};
@@ -1475,6 +1485,7 @@ function actions(el,m){
         m.label=label;draw();
         m.confirmedVote=true;
         if(card.isConnected&&news&&groupTopics())confirmRead(m);
+        offer();
       });
       throw e;
     }
@@ -1497,7 +1508,7 @@ function actions(el,m){
       chat.active=true;channelControl(false);refresh().catch(error);
     }
     if(label==="like"&&m.forwarded?.ref&&undo){
-      await offerSubscription(m);
+      await offer();
     }else if(label==="ad"&&news&&groupTopics()){
       const restore=hidePromotion(card);
       toast("Реклама скрыта",async()=>{await vote(prev,false);restore()});

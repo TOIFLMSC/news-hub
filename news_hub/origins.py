@@ -147,8 +147,12 @@ class Origins:
         require(status.get("is_member", True))
         public = bool((group.get("usernames") or {}).get("active_usernames"))
         hidden = group.get("is_hidden_from_chat_lists", False)
+        if role != "Left" or public:
+            r.restore_channel(cid)
+            if cid not in r.chats:
+                r.remember(chat)
         visible = not hidden and any(
-            key in r.chat_lists(cid) and r.chats[cid]["positions"].get(key)
+            cid in r.chats and key in r.chat_lists(cid) and r.chats[cid]["positions"].get(key)
             for key in ("main", "archive")
         )
         return chat, role, public, hidden, visible
@@ -157,6 +161,18 @@ class Origins:
         parts = await self.parts(link.target, link.origin)
         require(all(p.get("is_channel_post") for p in parts))
         return parts
+
+    @staticmethod
+    def photo_missing(db, parts):
+        if not any(p["content"]["@type"] == "messagePhoto" for p in parts):
+            return False
+        return bool(db.execute(
+            """SELECT 1 FROM origin_links WHERE target=? AND original=?
+            AND NOT EXISTS(SELECT 1 FROM origin_work WHERE source=target AND mid=original)
+            AND NOT EXISTS(SELECT 1 FROM origin_context
+                WHERE source=target AND mid=original AND created>?)""",
+            (str(parts[-1]["chat_id"]), parts[-1]["id"], time.time() - store.PHOTO_TTL),
+        ).fetchone())
 
     async def open(self, ref):
         link = self.get(self.refs, ref)
@@ -170,6 +186,7 @@ class Origins:
             label = db.execute(
                 "SELECT label FROM ratings WHERE source=? AND mid=?", (str(link.target), mid)
             ).fetchone()
+            photo_missing = self.photo_missing(db, parts)
         item = r.bundle(parts)
         media = self.issue(self.media, (
             link.target, {p["id"]: message_stamp([p]) for p in parts},
@@ -180,6 +197,7 @@ class Origins:
             "label": label[0] if label else None, "media": media,
             "subscribed": role != "Left", "visible": visible,
             "active": link.target in r.active,
+            "photoMissing": photo_missing,
         }
 
     def request(self, cid):
@@ -197,8 +215,16 @@ class Origins:
         chat, role, public, hidden, visible = await self.membership(cid)
         name = chat["title"]
         pending = self.request(cid)
-        if pending and role == "Left":
-            return {"name": name, "state": pending["state"]}
+        if pending:
+            if pending["state"] == "declined":
+                self.delete_request(cid)
+                return {"name": name, "state": "declined"}
+            if pending["state"] == "approved" and role == "Left":
+                return {"name": name, "state": "checking"}
+            if pending["state"] in ("guard", "pending", "show_pending") and (
+                role == "Left" or hidden and pending["state"] != "pending"
+            ):
+                return {"name": name, "state": pending["state"].removeprefix("show_")}
         if link:
             require(cid not in self.r.excluded, "Канал исключён из разбора. Верни его в разбор.")
             require(role != "Left" or public, "Канал доступен только по приглашению.")
@@ -217,7 +243,9 @@ class Origins:
                     """SELECT 1 FROM origin_links WHERE (source,mid,target,original)=(?,?,?,?)""",
                     (str(link.source), link.mid, str(cid), parts[-1]["id"]),
                 ).fetchone():
-                    return {"name": name, "state": "linked"}
+                    return {"name": name, "state": (
+                        "linkedMissing" if self.photo_missing(db, parts) else "linked"
+                    )}
             action = "link"
         else:
             stamp = None
@@ -230,7 +258,7 @@ class Origins:
                 action = "leave"
             else:
                 return {"name": name, "state": "managed"}
-        ticket = self.issue(self.tickets, (who, cid, link, action, role, stamp, name), 180)
+        ticket = self.issue(self.tickets, (who, cid, link, action, role, stamp, name, pending), 180)
         return {
             "ticket": ticket, "action": action, "name": name, "private": not public,
             "subscribed": role != "Left", "visible": visible,
@@ -238,7 +266,7 @@ class Origins:
 
     async def confirm(self, who, ref):
         async with self.lock:
-            actor, cid, link, action, before, stamp, name = self.get(
+            actor, cid, link, action, before, stamp, name, previous = self.get(
                 self.tickets, ref, consume=True
             )
             require(who == actor)
@@ -253,9 +281,13 @@ class Origins:
                 require(role == before == "Member")
                 result = await self.r.call("leaveChat", chat_id=cid)
                 require(result["@type"] == "ok")
-                self.r.revoke(cid)
-                _, role, _, _, _ = await self.membership(cid)
-                require(role == "Left", "Telegram ещё не подтвердил выход из канала.")
+                try:
+                    _, role, _, _, _ = await self.membership(cid)
+                    require(role == "Left", "Telegram ещё не подтвердил выход из канала.")
+                except TelegramError as exc:
+                    if public or not exc.channel_private:
+                        raise
+                self.r.left_channel(cid)
                 return self.result("left")
             require(role != "Left" or (before == "Left" and public))
             if link:
@@ -264,7 +296,7 @@ class Origins:
                 self.check_rating(link, parts)
             if role == "Left":
                 pending = self.request(cid)
-                if pending:
+                if pending and (pending != previous or pending["state"] != "checking"):
                     return self.result(pending["state"])
                 self.save_request(cid, link, "checking", stamp)
                 try:
@@ -279,11 +311,14 @@ class Origins:
                 chat, role, public, hidden, visible = await self.membership(cid)
             require(role != "Left", "Telegram ещё не подтвердил подписку.")
             if hidden:
+                pending = self.request(cid)
+                if pending and pending["state"] in ("guard", "show_pending"):
+                    return self.result(pending["state"].removeprefix("show_"))
                 reply = await self.r.call(
                     "toggleChatIsHiddenFromChatLists", chat_id=cid,
                     is_hidden_from_chat_lists=False,
                 )
-                state = self.join_state(cid, link, reply, stamp)
+                state = self.join_state(cid, link, reply, stamp, showing=True)
                 if state:
                     return self.result(state)
                 chat, role, public, hidden, visible = await self.membership(cid)
@@ -301,19 +336,20 @@ class Origins:
     def result(self, state):
         return {"state": state, "sources": len(self.r.active)}
 
-    def save_request(self, cid, link, state, stamp):
+    def save_request(self, cid, link, state, stamp, query_id=None):
         with store.transaction(self.r.path) as db:
             db.execute(
-                "INSERT OR REPLACE INTO origin_requests VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO origin_requests VALUES(?,?,?,?,?,?,?,?,?)",
                 (str(cid), state, str(link.source) if link else None, link.mid if link else None,
-                 link.origin if link else None, link.proof if link else None, stamp, int(time.time())),
+                 link.origin if link else None, link.proof if link else None, stamp,
+                 int(time.time()), query_id),
             )
 
     def delete_request(self, cid):
         with store.transaction(self.r.path) as db:
             db.execute("DELETE FROM origin_requests WHERE target=?", (str(cid),))
 
-    def join_state(self, cid, link, reply, stamp):
+    def join_state(self, cid, link, reply, stamp, *, showing=False):
         kind = reply.get("@type")
         if kind == "chatJoinResultSuccess":
             require(reply.get("chat_id") == cid)
@@ -326,8 +362,26 @@ class Origins:
             "chatJoinResultGuardBotApprovalRequired": "guard",
         }.get(kind)
         require(state, "Telegram не подтвердил подписку.")
-        self.save_request(cid, link, state, stamp)
+        query = str(reply["query_id"]) if state == "guard" else None
+        self.save_request(cid, link, "show_pending" if showing and state == "pending" else state,
+                          stamp, query)
         return state
+
+    def join_update(self, event):
+        state = {
+            "chatJoinRequestResultApproved": "approved",
+            "chatJoinRequestResultDeclined": "declined",
+            "chatJoinRequestResultQueued": "pending",
+        }.get(event["result"]["@type"])
+        if state:
+            with store.transaction(self.r.path) as db:
+                changed = db.execute(
+                    """UPDATE origin_requests SET state=? WHERE target=? AND query_id=?
+                    AND state IN ('guard','pending')""",
+                    (state, str(event["chat_id"]), str(event["query_id"])),
+                )
+                if changed.rowcount:
+                    self.next_check = 0
 
     def check_rating(self, link, parts, db=None):
         if db is None:
@@ -356,7 +410,10 @@ class Origins:
                 "SELECT 1 FROM posts WHERE source=? AND mid=? AND revision=?",
                 (src, mid, revision),
             ).fetchone())
-            ready = db.execute(
+            paid = store.paid_original(db, src, mid, revision, stamp)
+            if paid:
+                db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (src, mid))
+            ready = paid or db.execute(
                 """SELECT 1 FROM origin_context WHERE source=? AND mid=? AND revision=? AND stamp=?
                 UNION SELECT 1 FROM origin_work WHERE source=? AND mid=? AND stamp=?""",
                 (src, mid, revision, stamp, src, mid, stamp),
@@ -371,9 +428,10 @@ class Origins:
                 store.read_to(db, src, chat["last_read_inbox_message_id"])
             store._refresh(db)
             db.execute("UPDATE pilot SET requested=1")
+            missing = self.photo_missing(db, parts)
         r.active.add(cid)
         r.due[cid] = 0
-        return self.result("linked")
+        return self.result("linkedMissing" if missing else "linked")
 
     async def check_pending(self):
         if self.lock.locked() or self.next_check > time.monotonic():
@@ -381,7 +439,8 @@ class Origins:
         self.next_check = time.monotonic() + 60
         with store.transaction(self.r.path) as db:
             waiting = db.execute(
-                "SELECT * FROM origin_requests ORDER BY target<=?, target LIMIT 8",
+                """SELECT * FROM origin_requests WHERE state!='declined'
+                ORDER BY target<=?, target LIMIT 8""",
                 (self.cursor,),
             ).fetchall()
         for row in waiting:
@@ -391,7 +450,7 @@ class Origins:
                 if self.request(cid) != row:
                     continue
                 try:
-                    chat, role, _, hidden, visible = await self.membership(cid)
+                    chat, role, _, _, visible = await self.membership(cid)
                     if role == "Left":
                         continue
                     link = None
@@ -403,16 +462,7 @@ class Origins:
                         parts = await self.target(link)
                         require(message_stamp(parts) == row["original_stamp"])
                         self.check_rating(link, parts)
-                    if hidden:
-                        require(self.request(cid) == row)
-                        reply = await self.r.call(
-                            "toggleChatIsHiddenFromChatLists", chat_id=cid,
-                            is_hidden_from_chat_lists=False,
-                        )
-                        if self.join_state(cid, link, reply, row["original_stamp"]):
-                            continue
-                        chat, role, _, _, visible = await self.membership(cid)
-                    if role != "Left" and visible:
+                    if visible:
                         if link:
                             require(self.request(cid) == row)
                             self.apply(chat, link, parts)

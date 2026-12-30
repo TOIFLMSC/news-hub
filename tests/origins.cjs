@@ -13,7 +13,9 @@ async function check(browser,width){
   const forwarded={name:"Канал А",chat:"-10",mid:"1",ref:"forward"};
   const messages=Array.from({length:18},(_,n)=>post(n+1));
   messages[8].forwarded=forwarded;
+  messages[8].menuStamp="a".repeat(64);
   let joined=false;
+  let fail=false;
   await page.route("**/*",async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname;
     if(url.origin!==pageUrl)return route.abort();
@@ -36,6 +38,10 @@ async function check(browser,width){
       threshold:.5,sources:1,topicCounts:{tech:18}};
     if(path==="/api/decision"){
       calls.push(req.postDataJSON().label);
+      if(fail&&req.postDataJSON().label==="like"){
+        fail=false;
+        return send({status:503,json:{}});
+      }
       json={sources:1};
     }
     if(path==="/api/origin/open"){
@@ -96,6 +102,29 @@ async function check(browser,width){
   await page.getByRole("button",{name:"Отписаться"}).click();
   await page.locator("#picker").waitFor({state:"hidden"});
   assert.deepEqual(calls.slice(-2),["subscription","leave"]);
+  await page.locator("#news").click();
+  await card.locator(".origin button").waitFor();
+  await card.evaluate(el=>el.scrollIntoView({block:"center"}));
+  fail=true;
+  await up.click();
+  await page.getByRole("button",{name:"Подписаться и добавить в разбор"}).waitFor({timeout:8000});
+  await page.getByRole("button",{name:"Отмена"}).click();
+  assert.equal(await up.getAttribute("aria-pressed"),"true");
+  assert.deepEqual(calls.filter(c=>c!=="seen").slice(-3),["like","like","preview"]);
+  await up.click();
+  await page.waitForFunction(()=>document.querySelector('#posts article[data-mid="9"] .votes button')
+    .getAttribute("aria-pressed")==="false");
+  fail=true;
+  await up.click();
+  await page.waitForFunction(()=>document.getElementById("toast").hidden===false);
+  await card.locator(".origin button").click();
+  await page.getByText("Точный оригинал").waitFor();
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.waitForFunction(()=>document.querySelector('#posts article[data-mid="9"] .votes button')
+    .getAttribute("aria-pressed")==="true");
+  assert.equal(await page.locator("#dialogTitle").innerText(),"Канал А");
+  assert.equal(await page.getByText("Точный оригинал").count(),1);
+  assert.deepEqual(calls.filter(c=>c!=="seen").slice(-3),["remove","like","like"]);
   assert.deepEqual(errors,[]);
   console.log("Origins OK",width);
   await page.close();

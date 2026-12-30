@@ -333,6 +333,7 @@ class Reader:
         self.excluded = set()
         self.checked = set()
         self.blocked = set()
+        self.left = set()
         self.completed_scans = set()
         self.scan_tokens = {}
         self.due = {}
@@ -347,6 +348,7 @@ class Reader:
         with store.transaction(self.path) as db:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
+            self.left = {int(r[0]) for r in db.execute("SELECT id FROM left_channels")}
         self.due = dict.fromkeys(self.active, 0)
         for cid in self.active | self.excluded:
             if self.chats.get(cid, {}).get("protected"):
@@ -505,6 +507,8 @@ class Reader:
 
     def remember(self, c):
         cid = c["id"]
+        if cid in self.left:
+            return
         if c["type"]["@type"] == "chatTypeSecret":
             return
         meta = self.dialogs.metadata(c)
@@ -555,6 +559,9 @@ class Reader:
             self.read_changed(cid)
 
     def update(self, e):
+        if e["@type"] == "updateChatJoinResult":
+            self.origins.join_update(e)
+            return
         self.interactions.update(e)
         self.forwards.update(e)
         self.dialogs.update(e)
@@ -682,6 +689,8 @@ class Reader:
                     self.prompt_retry.pop(key, None)
 
     async def read_call(self, method, *, chat_id, **kwargs):
+        if chat_id in self.left and method != "getChat":
+            raise TelegramError(403)
         if chat_id in self.dialogs.banned.values():
             raise TelegramError(403, channel_private=True)
         try:
@@ -801,6 +810,35 @@ class Reader:
             db.execute("DELETE FROM audit WHERE source=?", (str(cid),))
             db.execute("DELETE FROM bookmarks WHERE source=?", (str(cid),))
             self.reset_predictions(db)
+
+    def left_channel(self, cid):
+        """Keep owner decisions, but remove content and stale access after a confirmed exit."""
+        src = str(cid)
+        with store.transaction(self.path) as db:
+            store.exclude(db, src)
+            db.execute("UPDATE sources SET excluded=0 WHERE id=?", (src,))
+            db.execute("INSERT OR IGNORE INTO left_channels VALUES(?)", (src,))
+            db.execute("UPDATE posts SET body='' WHERE source=?", (src,))
+            db.execute("DELETE FROM audit WHERE source=?", (src,))
+            self.reset_predictions(db)
+        self.left.add(cid)
+        self.active.discard(cid)
+        self.excluded.discard(cid)
+        self.due.pop(cid, None)
+        self.unavailable(cid)
+        self.chats.pop(cid, None)
+        self.memberships.pop(cid, None)
+        for window, (opened, _) in list(self.views.items()):
+            if opened == cid:
+                del self.views[window]
+        self.read_changed(cid)
+
+    def restore_channel(self, cid):
+        if cid in self.left:
+            with store.transaction(self.path) as db:
+                db.execute("DELETE FROM left_channels WHERE id=?", (str(cid),))
+            self.left.discard(cid)
+            self.blocked.discard(cid)
 
     async def load(self, key):
         if key in self.loads or key in self.full:

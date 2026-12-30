@@ -16,6 +16,7 @@ from PIL import Image
 from news_hub import cloud, pilot, store, vision_source
 from news_hub.api import create_app
 from news_hub.reader import window_id
+from news_hub.telegram import TelegramError
 
 
 def post(cid, mid, text):
@@ -213,9 +214,52 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.r.active.add(-20)
         self.role, self.hidden = "Member", True
         await self.r.origins.check_pending()
+        self.assertEqual(self.ops, ["joinChat"])
+        self.assertNotIn(-10, self.r.active)
+        self.r.opened = -20
+        result = await self.r.origins.preview("owner", ref=self.r.bundle(
+            [self.posts[-20, 1]]
+        )["forwarded"]["ref"])
+        await self.r.origins.confirm("owner", result["ticket"])
         self.assertEqual(self.ops, ["joinChat", "toggleChatIsHiddenFromChatLists"])
         self.assertIn(-10, self.r.active)
         self.assertIsNone(self.r.origins.request(-10))
+
+    async def test_timeout_requires_fresh_confirmation(self):
+        result = await self.preview()
+        async def timeout(op, **args):
+            if op == "joinChat":
+                raise TelegramError(504)
+            return await self.call(op, **args)
+        self.r.call = timeout
+        with self.assertRaises(TelegramError):
+            await self.o.confirm("owner", result["ticket"])
+        self.r.call = self.call
+        await self.o.check_pending()
+        self.assertEqual(self.ops, [])
+        retry = await self.preview()
+        self.assertEqual(self.ops, [])
+        await self.o.confirm("owner", retry["ticket"])
+        self.assertEqual(self.ops, ["joinChat"])
+
+    async def test_guard_result_is_bound_to_query(self):
+        self.role, self.hidden = "Member", True
+        result = await self.preview()
+        async def guard(op, **args):
+            if op == "toggleChatIsHiddenFromChatLists":
+                return {"@type": "chatJoinResultGuardBotApprovalRequired", "query_id": "121"}
+            return await self.call(op, **args)
+        self.r.call = guard
+        await self.o.confirm("owner", result["ticket"])
+        self.r.call = self.call
+        await self.o.check_pending()
+        self.assertFalse(self.ops)
+        event = {"@type": "updateChatJoinResult", "chat_id": -10, "query_id": "122",
+                 "result": {"@type": "chatJoinRequestResultDeclined"}}
+        self.r.update(event)
+        self.assertEqual(self.o.request(-10)["state"], "guard")
+        self.r.update(dict(event, query_id="121"))
+        self.assertEqual((await self.preview())["state"], "declined")
 
     async def test_changed_while_waiting_does_not_rate_other_contents(self):
         self.join = "chatJoinResultRequestSent"
@@ -284,6 +328,8 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.o.preview("owner", source=-10))["state"], "managed")
         self.role, self.public = "Member", False
         await self.r.decide(-10, 1, "like")
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO bookmarks VALUES('-10',1,201,'science')")
         result = await self.o.preview("owner", source=-10)
         self.assertTrue(result["private"])
         self.assertEqual(result["action"], "leave")
@@ -295,7 +341,116 @@ class Origins(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ops, ["leaveChat"])
         self.assertNotIn(-10, self.r.active)
         with store.transaction(self.path) as db:
-            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='-10'").fetchone())
+            self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "like")
+            self.assertTrue(db.execute("SELECT 1 FROM bookmarks").fetchone())
+            self.assertEqual(db.execute("SELECT body FROM posts WHERE source='-10'").fetchone()[0], "")
+            self.assertFalse(db.execute("SELECT 1 FROM sources WHERE excluded").fetchone())
+        self.r.opened = -20
+        self.public = True
+        result = await self.preview()
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "linked")
+
+    async def test_no_cleanup_before_leave_confirmed(self):
+        self.r.opened = -10
+        self.role = "Member"
+        await self.r.decide(-10, 1, "like")
+        result = await self.o.preview("owner", source=-10)
+        async def delayed(op, **args):
+            if op == "leaveChat":
+                return {"@type": "ok"}
+            return await self.call(op, **args)
+        self.r.call = delayed
+        with self.assertRaises(HTTPException):
+            await self.o.confirm("owner", result["ticket"])
+        self.assertIn(-10, self.r.active)
+        with store.transaction(self.path) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM ratings").fetchone())
+
+    async def test_paid_read_without_cache_does_not_stall(self):
+        self.role = "Member"
+        self.r.remember(self.chat(-10))
+        self.r.active.add(-10)
+        self.r.checked.add(-10)
+        with store.transaction(self.path) as db:
+            store.read_to(db, "-10", 0)
+            db.execute("UPDATE sources SET active=1")
+            store.ingest(db, "-10", 1, 201, "Точный оригинал", 201, kind="channel")
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            store.read_to(db, "-10", 2)
+        result = await self.preview()
+        await self.o.confirm("owner", result["ticket"])
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_work").fetchone())
+
+    async def test_paid_photo_after_parent_read_until_expiry(self):
+        self.role = "Member"
+        self.r.remember(self.chat(-10))
+        self.r.active.add(-10)
+        self.r.checked.add(-10)
+        photo = io.BytesIO()
+        Image.new("RGB", (20, 20)).save(photo, "JPEG")
+        self.r.chunk = AsyncMock(return_value=photo.getvalue())
+        self.posts[-20, 1]["forward_info"]["origin"]["message_id"] = 2
+        self.ref = self.r.bundle([self.posts[-20, 1]])["forwarded"]["ref"]
+        self.posts[-10, 2].update(
+            reply_to={"@type": "messageReplyToMessage", "chat_id": -10, "message_id": 1},
+            content={"@type": "messagePhoto", "photo": {"sizes": [
+                {"type": "x", "width": 20, "height": 20,
+                 "photo": {"id": 2, "size": len(photo.getvalue())}}
+            ]}},
+        )
+        with store.transaction(self.path) as db:
+            store.read_to(db, "-10", 0)
+            db.execute("UPDATE sources SET active=1")
+            for mid in (1, 2):
+                store.ingest(db, "-10", mid, 200+mid, "", 200+mid, kind="channel")
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.PHOTO])
+        with store.transaction(self.path) as db:
+            created = db.execute("SELECT created FROM paid_photos").fetchone()[0]
+            store.read_to(db, "-10", 1)
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+            store.read_to(db, "-10", 2)
+        result = await self.preview()
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "linked")
+        await self.runner.wave()
+        self.assertEqual(self.paid, [cloud.PHOTO])
+        self.assertEqual(self.r.chunk.await_count, 1)
+        examples = await self.r.examples(set(), semantic=True)
+        self.assertEqual(list(examples["texts"].values()), ["Схема орбиты"])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT created FROM origin_context").fetchone()[0], created)
+            db.execute("UPDATE paid_photos SET created=1")
+            db.execute("UPDATE origin_context SET created=1")
+        await self.runner.wave()
+        self.assertEqual((await self.preview())["state"], "linkedMissing")
+        self.assertTrue((await self.o.open(self.ref))["photoMissing"])
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_context").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM paid_photos").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM origin_work").fetchone())
+        self.assertEqual(self.paid, [cloud.PHOTO])
+
+    async def test_private_exit_confirmed_by_access_loss(self):
+        self.r.opened = -10
+        self.role, self.public = "Member", False
+        await self.r.decide(-10, 1, "like")
+        result = await self.o.preview("owner", source=-10)
+        async def private(op, **args):
+            if op == "getChat" and self.role == "Left":
+                raise TelegramError(400, channel_private=True)
+            return await self.call(op, **args)
+        self.r.call = private
+        self.assertEqual((await self.o.confirm("owner", result["ticket"]))["state"], "left")
+        self.assertNotIn(-10, self.r.active)
+        with self.assertRaises(TelegramError):
+            await self.r.message(-10, 1)
+        with store.transaction(self.path) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM ratings WHERE source='-10'").fetchone())
 
     async def test_photo_album_cached_or_unread_once(self):
         photo = io.BytesIO()
@@ -327,3 +482,7 @@ class Origins(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Схема".encode(), row[0])
             self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
             self.assertEqual(len(cloud.pending_receipts(db)), 1)
+        self.r.purge_deleted(-10, [1])
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM origin_context").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM paid_photos").fetchone())

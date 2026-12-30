@@ -10,6 +10,8 @@ from pathlib import Path
 
 from . import pilot, promotions, vision_meter
 
+PHOTO_TTL = 48 * 3600
+
 SCHEMA = vision_meter.SCHEMA + """
 CREATE TABLE IF NOT EXISTS feed_budget(
  id INTEGER PRIMARY KEY CHECK(id=1), cents INTEGER NOT NULL CHECK(cents BETWEEN 0 AND 999999),
@@ -65,8 +67,16 @@ CREATE TABLE IF NOT EXISTS origin_work(
  FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS origin_context(
  source TEXT, mid INTEGER, revision INTEGER NOT NULL, stamp TEXT NOT NULL,
- data BLOB NOT NULL, PRIMARY KEY(source,mid),
+ data BLOB NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
+-- Only the paid encrypted description can outlive a compacted post.
+CREATE TABLE IF NOT EXISTS paid_photos(
+ source TEXT, mid INTEGER, revision INTEGER NOT NULL, stamp TEXT NOT NULL,
+ data BLOB NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(source,mid),
+ FOREIGN KEY(source) REFERENCES sources(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS paid_photo_parts(
+ source TEXT, part INTEGER, mid INTEGER, PRIMARY KEY(source,part),
+ FOREIGN KEY(source,mid) REFERENCES paid_photos ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS origin_links(
  source TEXT, mid INTEGER, revision INTEGER NOT NULL,
  target TEXT, original INTEGER, target_revision INTEGER NOT NULL, PRIMARY KEY(source,mid),
@@ -75,18 +85,21 @@ CREATE TABLE IF NOT EXISTS origin_links(
 CREATE INDEX IF NOT EXISTS origin_targets ON origin_links(target,original);
 CREATE TABLE IF NOT EXISTS origin_requests(
  target TEXT PRIMARY KEY, state TEXT NOT NULL, source TEXT, mid INTEGER, origin INTEGER,
- proof TEXT, original_stamp TEXT, created INTEGER NOT NULL);
+ proof TEXT, original_stamp TEXT, created INTEGER NOT NULL, query_id TEXT);
+CREATE TABLE IF NOT EXISTS left_channels(id TEXT PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS origin_changed AFTER UPDATE OF revision ON posts
 WHEN OLD.revision!=NEW.revision BEGIN
  DELETE FROM origin_links WHERE (source,mid)=(OLD.source,OLD.mid)
     OR (target,original)=(OLD.source,OLD.mid);
  DELETE FROM origin_context WHERE (source,mid)=(OLD.source,OLD.mid);
+ DELETE FROM paid_photos WHERE (source,mid)=(OLD.source,OLD.mid);
  DELETE FROM origin_requests WHERE (source,mid)=(OLD.source,OLD.mid);
 END;
 CREATE TRIGGER IF NOT EXISTS origin_excluded AFTER UPDATE OF active,excluded ON sources
 WHEN NOT NEW.active OR NEW.excluded BEGIN
  DELETE FROM origin_links WHERE source=NEW.id OR target=NEW.id;
  DELETE FROM origin_context WHERE source=NEW.id;
+ DELETE FROM paid_photos WHERE source=NEW.id;
  DELETE FROM origin_requests WHERE source=NEW.id OR target=NEW.id;
 END;
 CREATE VIEW IF NOT EXISTS cloud_work AS
@@ -242,6 +255,7 @@ def migrate(path):
         # Older writers can replace a correction without firing a DELETE trigger.
         # Legacy snapshots lack a verifiable target or the complete album membership.
         for table, field in (
+            ("origin_requests", "query_id"),
             ("prompt_decisions", "category"),
             ("prompt_origins", "parts"),
             ("prompt_members", "parts"),
@@ -249,6 +263,9 @@ def migrate(path):
             if field not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
         db.execute("DELETE FROM prompt_origins WHERE parts IS NULL")
+        if "created" not in {r[1] for r in db.execute("PRAGMA table_info(origin_context)")}:
+            db.execute("ALTER TABLE origin_context ADD COLUMN created INTEGER NOT NULL DEFAULT 0")
+            db.execute("DELETE FROM origin_context")
         db.execute(
             """DELETE FROM prompt_decisions WHERE category IS NULL OR id IN (
                SELECT m.decision FROM prompt_members m
@@ -364,7 +381,7 @@ def invalidate_prompt(db, source, mid):
     )
 
 
-def invalidate_origin(db, source, mid):
+def invalidate_origin(db, source, mid, *, keep_paid=False):
     address = (source, mid)
     removed = db.execute(
         "DELETE FROM origin_links WHERE (source,mid)=(?,?) OR (target,original)=(?,?)",
@@ -374,6 +391,12 @@ def invalidate_origin(db, source, mid):
         "DELETE FROM origin_context WHERE source=? AND mid=?", address
     ).rowcount
     db.execute("DELETE FROM origin_requests WHERE source=? AND mid=?", address)
+    if not keep_paid:
+        db.execute(
+            """DELETE FROM paid_photos WHERE source=? AND (mid=? OR mid IN
+            (SELECT mid FROM paid_photo_parts WHERE source=? AND part=?))""",
+            (*address, *address),
+        )
     db.execute(
         """DELETE FROM jobs WHERE (source,mid)=(?,?)
         AND (source,mid) IN (SELECT source,mid FROM origin_work)""", address
@@ -408,6 +431,31 @@ def read_to(db, source, boundary):
     compact(db, source)
     if not previous or previous[0] is None:
         _enqueue(db, source)
+
+
+def paid_original(db, source, mid, revision, stamp):
+    """Reuse a verified description or retire an already charged original."""
+    key = pilot.token(source, mid, revision)
+    known = db.execute(
+        """SELECT 1 FROM cloud_attempts a JOIN calls c ON a.request=c.id
+        WHERE a.id=? AND c.state IN ('ok','refusal') AND c.cost IS NOT NULL""", (key,)
+    ).fetchone()
+    if not known and not vision_meter.Meter.confirmed_request(db, key, allow_refusal=True):
+        return False
+    db.execute(
+        """INSERT OR IGNORE INTO origin_context
+        SELECT * FROM paid_photos WHERE (source,mid,revision,stamp)=(?,?,?,?) AND created>?""",
+        (source, mid, revision, stamp, time.time() - PHOTO_TTL),
+    )
+    return True
+
+
+def expire_photos(db):
+    cutoff = time.time() - PHOTO_TTL
+    db.execute("DELETE FROM paid_photos WHERE created<=?", (cutoff,))
+    if db.execute("DELETE FROM origin_context WHERE created<=?", (cutoff,)).rowcount:
+        _refresh(db)
+        db.execute("UPDATE pilot SET requested=1")
 
 
 def mark(db, source, mid):
@@ -468,7 +516,7 @@ def _refresh(db):
 
 def rate(db, source, mid, label, *, analyze=None):
     if label != "like":
-        invalidate_origin(db, source, mid)
+        invalidate_origin(db, source, mid, keep_paid=True)
     if label is None:
         if db.execute("DELETE FROM ratings WHERE source=? AND mid=?", (source, mid)).rowcount:
             _refresh(db)

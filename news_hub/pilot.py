@@ -264,7 +264,8 @@ def examples(db, topics, offset, ads=False):
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_exceptions e USING(source,mid,revision)
-      LEFT JOIN origin_context x USING(source,mid,revision)
+      LEFT JOIN origin_context x ON (p.source,p.mid,p.revision)=(x.source,x.mid,x.revision)
+        AND x.created>unixepoch()-172800
       WHERE (? OR r.label IS NOT 'ad')
         AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
           ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)

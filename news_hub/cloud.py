@@ -28,7 +28,7 @@ from .telegram import TelegramError
 from .vision_meter import DOLLAR, PHOTO, TEXT, Meter, Paused
 from .vision_meter import FEED_VERSION as VERSION
 
-TTL = 48 * 3600
+TTL = store.PHOTO_TTL
 log = logging.getLogger(__name__)
 
 
@@ -160,10 +160,22 @@ class Cloud:
                 "parent": post.parent[:1200] if post else "",
             }
             blob = self.cipher.encrypt(json.dumps(data, ensure_ascii=False).encode())
+            created = int(time.time())
             db.execute(
                 "INSERT OR IGNORE INTO cloud_cache VALUES(?,?,?,?,?,?,?)",
-                (key, stamp, int(time.time()), blob, *address, parent["mid"] if parent else None),
+                (key, stamp, created, blob, *address, parent["mid"] if parent else None),
             )
+            if result and post.photos and data["summary"]:
+                added = db.execute(
+                    "INSERT OR IGNORE INTO paid_photos VALUES(?,?,?,?,?,?)",
+                    (*address, row["revision"], raw["original_stamp"],
+                     self.cipher.encrypt(data["summary"].encode()), created),
+                )
+                if added.rowcount:
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paid_photo_parts VALUES(?,?,?)",
+                        [(row["source"], part, row["mid"]) for part in row["album"]],
+                    )
             if result:
                 origin = {
                     "stamp": raw["original_stamp"],
@@ -273,6 +285,23 @@ class Cloud:
                     metadata_only=metadata_only,
                 )
 
+        with source.reading(self.path) as db:
+            selected = db.execute(
+                "SELECT stamp,revision FROM origin_work JOIN posts USING(source,mid) "
+                "WHERE source=? AND mid=?", address
+            ).fetchone()
+        if selected:
+            with store.transaction(self.path) as db:
+                if db.execute(
+                    "SELECT 1 FROM cloud_work WHERE (source,mid,revision,stamp)=(?,?,?,?)",
+                    (*address, selected["revision"], selected["stamp"]),
+                ).fetchone() and store.paid_original(
+                    db, *address, selected["revision"], selected["stamp"]
+                ):
+                    db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
+                    store._refresh(db)
+                    db.execute("UPDATE pilot SET requested=1")
+                    return True
         if metadata_only:
             await read(can_bill=False)
             log.warning("Cloud job deferred (paid_without_context)")
@@ -339,18 +368,13 @@ class Cloud:
                 return False
             data = self.unpack(key, stamp, row[0])
             selected = db.execute(
-                "SELECT stamp FROM origin_work WHERE source=? AND mid=?", address
+                "SELECT stamp,revision FROM cloud_work WHERE source=? AND mid=?", address
             ).fetchone()
-            if selected:
+            if selected and selected["stamp"]:
                 # A liked original is evidence for the profile, never a feed card.
                 # Keep only the encrypted description after retiring the paid job.
                 if data["summary"]:
-                    summary = self.cipher.encrypt(data["summary"].encode())
-                    db.execute(
-                        """INSERT OR REPLACE INTO origin_context
-                        SELECT source,mid,revision,?,? FROM posts WHERE source=? AND mid=?""",
-                        (selected[0], summary, *address),
-                    )
+                    store.paid_original(db, *address, selected["revision"], selected["stamp"])
                     store._refresh(db)
                     db.execute("UPDATE pilot SET requested=1")
                 db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
@@ -379,6 +403,7 @@ class Cloud:
         self.finish_refresh()
         with store.transaction(self.path) as db:
             db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
+            store.expire_photos(db)
             prompt_memory.expire(db)
             retired = store.retire_imported(db)
         if retired:
