@@ -23,7 +23,7 @@ async def neighbors(r, cid, anchor, newer, topic, inclusive=False):
     total = None
     try:
         for attempt in range(3):
-            result = await r.call(
+            result = await r.read_call(
                 "searchChatMessages",
                 **args,
                 topic_id={"@type": "messageTopicForum", "forum_topic_id": topic} if topic else None,
@@ -45,7 +45,7 @@ async def neighbors(r, cid, anchor, newer, topic, inclusive=False):
                 return {"items": [], "total": total, "cursor": str(continuation), "inclusive": True}
             args["from_message_id"] = continuation
     except TelegramError as exc:
-        if exc.code not in (400, 404):
+        if exc.channel_private or exc.code not in (400, 404):
             raise
         if topic:
             rows = (await r.call("getForumTopicHistory", **args, forum_topic_id=topic))["messages"]
@@ -85,7 +85,7 @@ async def download(r, cid, mid, topic, block):
         or (await r.chat(cid)).get("has_protected_content")
     ):
         raise HTTPException(403)
-    properties = await r.call("getMessageProperties", chat_id=cid, message_id=mid)
+    properties = await r.read_call("getMessageProperties", chat_id=cid, message_id=mid)
     if not properties.get("can_be_saved"):
         raise HTTPException(403)
     f, mime, _, _ = target

@@ -43,6 +43,7 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         store.migrate(self.path)
         tg = SimpleNamespace(me=5, path=self.path, state="ready", call=AsyncMock())
         app = create_app(self.path, "test", tg)
+        self.feed = next(r.endpoint for r in app.routes if r.path == "/api/feed")
         self.timeline = next(r.endpoint for r in app.routes if r.path == "/api/timeline")
         self.topic = next(r.endpoint for r in app.routes if r.path == "/api/pilot/topic")
         self.r = r = tg.reader_state
@@ -268,6 +269,133 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(albums.parent([dict(self.rows[4], forward_info={"origin": {}})]))
         self.r.checked.clear()
         self.assertEqual(await self.sequence(ref), [])
+
+    async def test_feed_and_timeline_preserve_jobs_when_original_is_forbidden(self):
+        r = self.r
+        r.active.add(202)
+        r.checked.add(202)
+        r.chats[101]["protected"] = False
+        r.chats[202] = dict(r.chats[101], name="Other")
+        other = dict(message(1), chat_id=202)
+        del r.message
+
+        async def lookup(method, chat_id, message_id):
+            if chat_id == 101:
+                await asyncio.sleep(0)
+                if message_id == 2:
+                    # An earlier in-flight request can report a missing post after
+                    # access to the whole channel has already been lost.
+                    await asyncio.sleep(0)
+                    self.assertNotIn(101, r.checked)
+                    raise TelegramError(404)
+                raise denied
+            if message_id == 2 and not args.get("prefetch"):
+                raise TelegramError(404)
+            return other if message_id == 1 else dict(message(2), chat_id=202)
+
+        r.call.side_effect = lookup
+        for endpoint, args in (
+            (self.feed, {}),
+            (self.timeline, {}),
+            (self.timeline, {"batch": 4}),
+            (self.timeline, {"prefetch": True}),
+            (self.timeline, {"batch": 4, "prefetch": True}),
+        ):
+            for denied in (TelegramError(403), TelegramError(400, channel_private=True)):
+                with self.subTest(route=endpoint.__name__, args=args, code=denied.code):
+                    r.checked.add(101)
+                    r.blocked.discard(101)
+                    with store.transaction(self.path) as db:
+                        store.read_to(db, "202", 0)
+                        db.execute("UPDATE sources SET active=1")
+                        db.execute("DELETE FROM posts WHERE source='101' AND mid>2")
+                        for item in (other, dict(message(2), chat_id=202)):
+                            original(db, [item])
+                        db.execute("UPDATE jobs SET score=0.9")
+                        before = [tuple(row) for row in db.execute("SELECT * FROM jobs ORDER BY source,mid")]
+                    result = await endpoint(**args)
+                    items = result if endpoint is self.feed else result["items"]
+                    expected = [("202", "1")]
+                    if args.get("prefetch"):
+                        expected.append(("202", "2"))
+                    self.assertEqual([(m["source"], m["mid"]) for m in items], expected)
+                    self.assertEqual(r.checked, {202})
+                    if endpoint is self.timeline:
+                        self.assertTrue(result["warming"])
+                        self.assertTrue(result["retry"])
+                    with store.transaction(self.path) as db:
+                        jobs = [tuple(row) for row in db.execute("SELECT * FROM jobs ORDER BY source,mid")]
+                        self.assertEqual(jobs, before if args.get("prefetch") else before[:-1])
+                        self.assertEqual(db.execute("SELECT count(*) FROM posts").fetchone()[0], len(jobs))
+
+    async def test_blocked_channel_does_not_fill_feed_window(self):
+        r = self.r
+        r.unavailable(101)
+        r.active.add(202)
+        r.checked.add(202)
+        r.chats[202] = dict(r.chats[101], name="Other", protected=False)
+        other = dict(message(1), chat_id=202)
+        del r.message
+
+        async def lookup(method, chat_id, message_id):
+            if chat_id == 101:
+                raise TelegramError(403)
+            return other
+
+        r.call.side_effect = lookup
+        with store.transaction(self.path) as db:
+            store.read_to(db, "202", 0)
+            db.execute("UPDATE sources SET active=1")
+            for mid in range(9, 101):
+                original(db, [message(mid)])
+            original(db, [other])
+            db.execute("UPDATE jobs SET score=0.9")
+            db.execute("UPDATE posts SET published=1 WHERE source='101'")
+        self.assertEqual([m["source"] for m in await self.feed()], ["202"])
+        r.call.assert_awaited_once_with("getMessage", chat_id=202, message_id=1)
+        r.call.reset_mock()
+        r.checked.add(101)
+        r.blocked.discard(101)
+        self.assertEqual([m["source"] for m in await self.feed()], ["202"])
+        self.assertEqual(r.call.await_count, 2)
+        r.call.assert_awaited_with("getMessage", chat_id=202, message_id=1)
+        self.assertEqual(r.checked, {202})
+
+    async def test_topic_rejects_inaccessible_original(self):
+        change = Change(
+            items=[{"source": "101", "mid": 1, "revision": self.rows[1]["date"], "category": "ai"}]
+        )
+        for code in (401, 429):
+            self.r.message.side_effect = TelegramError(code)
+            with self.assertRaises(TelegramError) as caught:
+                await self.topic(change)
+            self.assertEqual(caught.exception.code, code)
+        self.r.message.side_effect = TelegramError(400, channel_private=True)
+        with self.assertRaises(HTTPException) as caught:
+            await self.topic(change)
+        self.assertEqual(caught.exception.status_code, 409)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM corrections").fetchone())
+
+    async def test_auth_and_rate_limit_errors_propagate(self):
+        ref = await self.ref()
+        self.r.chats[101]["protected"] = False
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE jobs SET score=0.9")
+        for endpoint, args in (
+            (self.feed, {}),
+            (self.timeline, {}),
+            (self.timeline, {"batch": 4}),
+            (self.timeline, {"batch": 4, "prefetch": True}),
+            (self.timeline, {"series": ref}),
+        ):
+            for error in (TelegramError(401), TelegramError(429), asyncio.CancelledError()):
+                with self.subTest(route=endpoint.__name__, args=args, error=error):
+                    self.r.message.side_effect = error
+                    with self.assertRaises(type(error)) as caught:
+                        await endpoint(**args)
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(self.r.checked, {101})
 
     async def test_fast_page_and_seen(self):
         self.r.checked.clear()

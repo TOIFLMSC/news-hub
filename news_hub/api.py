@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import json
 import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
@@ -130,8 +131,12 @@ def create_app(path, revision, telegram=None):
 
     @app.get("/api/feed")
     async def feed():
-        with store.transaction(path) as db:
-            rows = store.feed(db)
+        def candidates():
+            verified = json.dumps([str(cid) for cid in tg.reader_state.checked]) if tg else None
+            with store.transaction(path) as db:
+                return store.feed(db, verified)
+
+        rows = candidates()
         if not tg:
             return rows
 
@@ -143,8 +148,12 @@ def create_app(path, revision, telegram=None):
                 msg = await tg.reader_state.message(cid, int(row["mid"]))
                 parts = await tg.reader_state.parts(msg)
             except TelegramError as exc:
-                if exc.code not in (403, 404):
+                if exc.channel_private or exc.code == 403:
+                    return None
+                if exc.code != 404:
                     raise
+                if cid in tg.reader_state.blocked:
+                    return None
                 with store.transaction(path) as db:
                     db.execute(
                         "DELETE FROM posts WHERE source=? AND mid=? AND seen=0",
@@ -161,13 +170,23 @@ def create_app(path, revision, telegram=None):
 
         # Resolve a bounded window concurrently. gather retains publication order.
         out = []
-        for start in range(0, len(rows), 4):
-            batch = await asyncio.gather(*(resolve(row) for row in rows[start : start + 4]))
+        attempted = set()
+        budget = len(rows)
+        while rows and budget:
+            size = min(budget, 4)
+            current, rows = rows[:size], rows[size:]
+            budget -= len(current)
+            attempted.update((row["source"], row["mid"]) for row in current)
+            batch = await asyncio.gather(*(resolve(row) for row in current))
             out.extend(m for m in batch if m)
-            if len(out) < 24 and start + 4 < len(rows):
+            # A blocked source may have occupied the entire first window.
+            lost = any(int(row["source"]) not in tg.reader_state.checked for row in current)
+            if len(out) < 24 and rows and budget and not lost:
                 continue
-            with store.transaction(path) as db:
-                eligible = {(row["source"], row["mid"]) for row in store.feed(db)}
+            fresh = candidates()
+            if lost:
+                rows = [row for row in fresh if (row["source"], row["mid"]) not in attempted]
+            eligible = {(row["source"], row["mid"]) for row in fresh}
             out = [
                 m
                 for m in out

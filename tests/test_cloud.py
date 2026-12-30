@@ -1,5 +1,6 @@
 """Public transport fixtures. No credentials, live channels or worker required."""
 
+import asyncio
 import io
 import json
 import sqlite3
@@ -448,6 +449,126 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             (job,) = prompt_memory.decisions(db, self.runner)
             self.assertEqual(job["after"], "politics")
             self.assertEqual(len(self.r.prompt_retry), 1)
+
+    def add_second_source(self):
+        other = {**self.msg, "chat_id": 18}
+        self.r.checked.add(18)
+        self.r.active.add(18)
+        self.r.chats[18] = {"channel": True, "protected": False}
+        with store.transaction(self.path) as db:
+            store.read_to(db, "18", 0)
+            db.execute("UPDATE sources SET active=1 WHERE id='18'")
+            original(db, [other])
+        return other
+
+    async def test_inaccessible_source_keeps_decision_and_revalidates_another(self):
+        other = self.add_second_source()
+        self.r.message.side_effect = lambda cid, mid: other if cid == 18 else self.msg
+        await self.topic(self.change())
+        await self.topic(
+            Change(
+                topicSchema=2,
+                items=[{"source": "18", "mid": 1, "revision": 100, "category": "science"}],
+            )
+        )
+        self.r.reset_prompt_proofs()
+        self.r.message.side_effect = [TelegramError(403), self.msg]
+        await prompt_memory.refresh(self.runner)
+        await prompt_memory.refresh(self.runner)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prompt_decisions").fetchone()[0], 2)
+            (job,) = prompt_memory.decisions(db, self.runner)
+            self.assertEqual(job["after"], "politics")
+        self.assertEqual(len(self.r.prompt_retry), 1)
+        self.r.prompt_retry.clear()
+        self.r.message.side_effect = [other]
+        await prompt_memory.refresh(self.runner)
+        self.assertEqual(len(self.r.prompt_verified), 2)
+
+    async def test_late_missing_message_keeps_decision_until_fresh_check(self):
+        await self.topic(self.change())
+        self.r.reset_prompt_proofs()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def missing(cid, mid):
+            started.set()
+            await release.wait()
+            raise TelegramError(404)
+
+        self.r.message.side_effect = missing
+        pending = asyncio.create_task(prompt_memory.refresh(self.runner))
+        await asyncio.wait_for(started.wait(), 2)
+        self.r.unavailable(17)
+        release.set()
+        await pending
+        with store.transaction(self.path) as db:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM prompt_decisions").fetchone())
+        self.assertFalse(self.r.prompt_verified)
+
+        # A new scan restores access. A fresh 404 confirms the actual deletion.
+        self.r.blocked.remove(17)
+        self.r.checked.add(17)
+        self.r.prompt_retry.clear()
+        self.r.message.side_effect = TelegramError(404)
+        await prompt_memory.refresh(self.runner)
+        with store.transaction(self.path) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM prompt_decisions").fetchone())
+
+    async def test_private_channel_after_payment_recovers_without_rebilling(self):
+        other = self.add_second_source()
+        del self.r.message
+        reads = 0
+
+        def rpc(method, *, chat_id, message_id):
+            nonlocal reads
+            self.assertEqual((method, message_id), ("getMessage", 1))
+            if chat_id == 18:
+                return other
+            reads += 1
+            if reads == 3:
+                raise TelegramError(400, channel_private=True)
+            return self.msg
+
+        self.r.call = AsyncMock(side_effect=rpc)
+        await self.runner.wave()
+        self.assertEqual(self.r.checked, {18})
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        self.assertEqual(set(self.runner.retry), {self.key})
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                set(cloud.prepared(db, self.path, self.tg)), {pilot.token("18", 1, 100)}
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 2)
+        # Simulate a successful scan and expiration of the per-job backoff.
+        self.r.checked.add(17)
+        self.runner.retry.clear()
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(len(cloud.prepared(db, self.path, self.tg)), 2)
+
+    async def test_cloud_propagates_systemic_errors_and_cancellation(self):
+        for error in (TelegramError(401), TelegramError(429), asyncio.CancelledError()):
+            with self.subTest(error=error):
+                self.r.message.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    await self.runner.wave()
+                if isinstance(error, TelegramError):
+                    self.assertEqual(caught.exception.code, error.code)
+                self.assertFalse(self.runner.retry)
+                self.assertFalse(self.calls)
+
+    async def test_prompt_refresh_reports_auth_failure_before_next_wave(self):
+        await self.topic(self.change())
+        self.r.reset_prompt_proofs()
+        self.r.message.side_effect = TelegramError(401)
+        self.runner.refresh_task = asyncio.create_task(prompt_memory.refresh(self.runner))
+        await asyncio.wait({self.runner.refresh_task})
+        with self.assertRaises(TelegramError) as caught:
+            await self.runner.wave()
+        self.assertEqual(caught.exception.code, 401)
+        self.assertFalse(self.r.prompt_retry)
 
     async def test_undo_preserves_precise_correction_beside_broad(self):
         await self.topic(self.change())

@@ -175,10 +175,10 @@ async def flush(reader, cid):
     # before the second getChat returns.
     epoch = reader.prompt_epoch
     version = reader.content_versions.get(cid, 0)
-    state = snapshot(await reader.call("getChat", chat_id=cid), cid)
+    state = snapshot(await reader.read_call("getChat", chat_id=cid), cid)
     if not state or not (messages := await history(reader, cid, state)):
         return
-    current = snapshot(await reader.call("getChat", chat_id=cid), cid)
+    current = snapshot(await reader.read_call("getChat", chat_id=cid), cid)
     if (
         current != state or epoch is not reader.prompt_epoch
         or version != reader.content_versions.get(cid, 0)
@@ -203,6 +203,8 @@ async def flush(reader, cid):
             source={"@type": "messageSourceOther"}, force_read=True,
         )
     except TelegramError as exc:
+        if exc.channel_private:
+            reader.unavailable(cid)
         if exc.code in (400, 403, 404, 429):
             with store.transaction(reader.path) as db:
                 db.executemany(

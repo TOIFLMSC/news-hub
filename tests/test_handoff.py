@@ -165,7 +165,8 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(pilot.token("17", 11, 11), manifest["keys"])
 
             async def page(*args, **kwargs):
-                self.assertIn(17, reader.checked)
+                # A first scan is only verified after a successful history page.
+                self.assertEqual(17 in reader.checked, already_verified)
                 await check(True)
                 return [msg]
 
@@ -190,8 +191,10 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn(pilot.token("17", 11, 11), pilot.manifest(db))
                         await check(True)
 
+                    already_verified = 17 in reader.checked
                     reader.page = page
                     await reader.scan(17)
+                    self.assertIn(17, reader.checked)
                     await check(True)
                     reader.page = AsyncMock(return_value=[])
                     await reader.scan(17)

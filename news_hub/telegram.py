@@ -15,8 +15,9 @@ from . import store
 
 
 class TelegramError(Exception):
-    def __init__(self, code=503):
+    def __init__(self, code=503, *, channel_private=False):
         self.code = code
+        self.channel_private = channel_private
 
 
 def native():
@@ -90,7 +91,14 @@ class Telegram:
         try:
             item = await asyncio.wait_for(fut, timeout)
             if item["@type"] == "error":
-                raise TelegramError(item["code"])
+                code = item["code"]
+                channel_private = code in (400, 403) and item.get("message") in (
+                    "CHANNEL_PRIVATE",
+                    "CHANNEL_PUBLIC_GROUP_NA",
+                    "Chat not found",
+                    "Can't access the chat",
+                )
+                raise TelegramError(code, channel_private=channel_private)
             return item
         except TimeoutError:
             raise TelegramError(504) from None

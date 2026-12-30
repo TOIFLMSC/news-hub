@@ -24,6 +24,7 @@ from . import (
     vision_input,
 )
 from . import vision_source as source
+from .telegram import TelegramError
 from .vision_meter import DOLLAR, PHOTO, TEXT, Meter, Paused
 from .vision_meter import FEED_VERSION as VERSION
 
@@ -347,7 +348,18 @@ class Cloud:
                 prompt_memory.publish(db, self, address, key, stamp, data)
         return True
 
+    def finish_refresh(self):
+        if not self.refresh_task or not self.refresh_task.done():
+            return
+        task, self.refresh_task = self.refresh_task, None
+        exc = task.exception()
+        if isinstance(exc, TelegramError):
+            raise exc
+        if exc:
+            log.warning("Prompt refresh deferred (%s)", type(exc).__name__)
+
     async def wave(self, *, improve=False):
+        self.finish_refresh()
         with store.transaction(self.path) as db:
             db.execute("DELETE FROM cloud_cache WHERE created<=?", (time.time() - TTL,))
             prompt_memory.expire(db)
@@ -356,7 +368,7 @@ class Cloud:
             log.warning("Cloud queue reconciled (imported_score, count=%d)", retired)
         if self.paused() or self.tg.state != "ready":
             return 15
-        if not self.refresh_task or self.refresh_task.done():
+        if not self.refresh_task:
             self.refresh_task = asyncio.create_task(prompt_memory.refresh(self))
         now = time.monotonic()
         self.retry = {k: v for k, v in self.retry.items() if v > now}
@@ -416,6 +428,7 @@ class Cloud:
         # Bound memory use during image decoding. No writer lock across network I/O.
         advanced = False
         for i in range(0, min(len(work), 32), 2):
+            self.finish_refresh()
             if self.paused():
                 break
             pair = work[i : i + 2]
@@ -427,7 +440,13 @@ class Cloud:
                 return_exceptions=True,
             )
             backoff = False
+            systemic = None
             for (key, _, _), result in zip(pair, outcomes, strict=True):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, TelegramError) and result.code in (401, 429):
+                    systemic = result
+                    continue
                 if result is True:
                     continue
                 if isinstance(result, source.RevisionAdvanced):
@@ -446,6 +465,8 @@ class Cloud:
                         or (isinstance(result, vision.Invalid) and str(result).startswith("http_"))
                     ):
                         backoff = True
+            if systemic:
+                raise systemic
             if backoff:
                 return 60
         if improve and not work and (not self.learning_task or self.learning_task.done()):
@@ -460,28 +481,33 @@ class Cloud:
             log.warning("Prompt improvement deferred (%s)", type(exc).__name__)
 
     async def run(self):
-        while not self.stopping.is_set():
-            try:
-                delay = await self.wave(improve=True)
-            except (
-                sqlite3.Error,
-                OSError,
-                ValueError,
-                KeyError,
-                RuntimeError,
-                HTTPException,
-            ) as exc:
-                log.warning("Cloud queue deferred (%s)", type(exc).__name__)
-                delay = 30
-            try:
-                await asyncio.wait_for(self.stopping.wait(), delay)
-            except TimeoutError:
-                pass
-        if self.refresh_task:
-            self.refresh_task.cancel()
-            await asyncio.gather(self.refresh_task, return_exceptions=True)
-        if self.learning_task:
-            await asyncio.gather(self.learning_task, return_exceptions=True)
+        try:
+            while not self.stopping.is_set():
+                try:
+                    delay = await self.wave(improve=True)
+                except TelegramError as exc:
+                    log.warning("Cloud queue deferred (Telegram %d)", exc.code)
+                    delay = 60
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    RuntimeError,
+                    HTTPException,
+                ) as exc:
+                    log.warning("Cloud queue deferred (%s)", type(exc).__name__)
+                    delay = 30
+                try:
+                    await asyncio.wait_for(self.stopping.wait(), delay)
+                except TimeoutError:
+                    pass
+        finally:
+            if self.refresh_task:
+                self.refresh_task.cancel()
+                await asyncio.gather(self.refresh_task, return_exceptions=True)
+            if self.learning_task:
+                await asyncio.gather(self.learning_task, return_exceptions=True)
 
 
 def register(app, path, tg):

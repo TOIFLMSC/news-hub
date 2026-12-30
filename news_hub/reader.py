@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import shutil
 import time
 from contextlib import suppress
@@ -16,6 +17,7 @@ from .forum_reads import ForumReads, published
 from .telegram import TelegramError
 
 FIRST_FILL_SECONDS = 0.65
+log = logging.getLogger(__name__)
 window_id = ContextVar("window_id", default="local")
 
 
@@ -301,6 +303,7 @@ class Reader:
         self.active = set()
         self.excluded = set()
         self.checked = set()
+        self.blocked = set()
         self.completed_scans = set()
         self.scan_tokens = {}
         self.due = {}
@@ -383,6 +386,8 @@ class Reader:
             (cid, c)
             for cid, c in self.chats.items()
             if c.get("channel")
+            and cid not in self.dialogs.banned.values()
+            and not (cid in self.blocked and cid in self.active)
             and c.get("unread", 0) > 0
             and c.get("date")
             and int(c.get("lastMid", 0)) > (c.get("boundary") or 0)
@@ -614,6 +619,39 @@ class Reader:
         self.completed_scans.discard(cid)
         self.scan_tokens.pop(cid, None)
 
+    def unavailable(self, cid):
+        # Loss of access is reversible. Keep the subscription, queue and watermark.
+        self.blocked.add(cid)
+        self.checked.discard(cid)
+        self.invalidate_scan(cid)
+        self.forwards.revoke(cid)
+        self.previews.pop(cid, None)
+        self.content_versions[cid] = self.content_versions.get(cid, 0) + 1
+        if cid in self.active:
+            self.due[cid] = time.monotonic() + 300
+        src = str(cid)
+        self.prompt_origins = {proof for proof in self.prompt_origins if proof[0] != src}
+        if self.prompt_verified or self.prompt_retry:
+            with store.transaction(self.path) as db:
+                for (key,) in db.execute("SELECT id FROM prompt_decisions WHERE source=?", (src,)):
+                    self.prompt_verified.discard(key)
+                    self.prompt_retry.pop(key, None)
+
+    async def read_call(self, method, *, chat_id, **kwargs):
+        if chat_id in self.dialogs.banned.values():
+            raise TelegramError(403, channel_private=True)
+        try:
+            result = await self.call(method, chat_id=chat_id, **kwargs)
+        except TelegramError as exc:
+            if exc.channel_private or (
+                exc.code == 403 and method in ("getChat", "getChatHistory", "getMessage")
+            ):
+                self.unavailable(chat_id)
+            raise
+        if chat_id in self.dialogs.banned.values():
+            raise TelegramError(403, channel_private=True)
+        return result
+
     @staticmethod
     def invalidate_original(db, src, mid):
         db.execute(
@@ -724,6 +762,8 @@ class Reader:
         except TelegramError as exc:
             if exc.code == 404:
                 self.full.add(key)
+            elif exc.code in (401, 429):
+                raise
         finally:
             self.loads.discard(key)
 
@@ -788,21 +828,23 @@ class Reader:
         }
 
     async def chat(self, cid):
-        chat = await self.call("getChat", chat_id=cid)
+        chat = await self.read_call("getChat", chat_id=cid)
         if chat["type"]["@type"] == "chatTypeSecret":
             raise TelegramError(403)
         self.remember(chat)
+        if cid in self.dialogs.banned.values():
+            raise TelegramError(403, channel_private=True)
         return chat
 
     async def message(self, cid, mid):
-        return await self.call("getMessage", chat_id=cid, message_id=mid)
+        return await self.read_call("getMessage", chat_id=cid, message_id=mid)
 
     async def expand_rich(self, msg):
         doc = rich.document(msg)
         if not doc or doc.get("is_full", True):
             return msg
         async with self.rich_slots:
-            full = await self.call(
+            full = await self.read_call(
                 "getFullRichMessage", chat_id=msg["chat_id"], message_id=msg["id"]
             )
         return dict(msg, content=dict(msg["content"], message=full))
@@ -825,7 +867,7 @@ class Reader:
                 last = next((m for m in await self.page(cid, limit=20) if published(m, cid)), None)
             if not last:
                 raise TelegramError(409)
-            await self.call(
+            await self.read_call(
                 "viewMessages",
                 chat_id=cid,
                 message_ids=[last["id"]],
@@ -873,7 +915,7 @@ class Reader:
             return
         if cid and not any(c == cid for c, _ in self.views.values()):
             await self.chat(cid)
-            await self.call("openChat", chat_id=cid)
+            await self.read_call("openChat", chat_id=cid)
         previous = self.opened
         self.opened = cid or None
         if previous and not any(c == previous for c, _ in self.views.values()):
@@ -881,7 +923,7 @@ class Reader:
                 await self.call("closeChat", chat_id=previous)
 
     async def page(self, cid, start=0, offset=0, limit=40):
-        reply = await self.call(
+        reply = await self.read_call(
             "getChatHistory",
             chat_id=cid,
             from_message_id=start,
@@ -1151,15 +1193,20 @@ class Reader:
                     continue
                 await self.scan(cid)
             except TelegramError as exc:
-                if exc.code in (400, 404):
+                if exc.code == 401:
+                    self.checked.clear()
+                    self.completed_scans.clear()
+                    self.scan_tokens.clear()
+                    self.reset_prompt_proofs()
+                if exc.code in (400, 404) and not exc.channel_private:
                     self.due[cid] = time.monotonic() + 15
-                if exc.code == 429:
+                if exc.code in (401, 429):
+                    log.warning("Telegram synchronization paused (code %d)", exc.code)
                     await asyncio.sleep(60)
             await asyncio.sleep(0.45)
 
     async def scan(self, cid):
-        # Access to a channel is known before page one. Reconciliation must
-        # wait for the last committed page, including after edits in flight.
+        # A cached getChat alone cannot establish access to the history.
         self.completed_scans.discard(cid)
         token = self.scan_tokens[cid] = object()
         chat = await self.chat(cid)
@@ -1173,8 +1220,6 @@ class Reader:
         if not channel(chat) or boundary is None or cid not in self.active:
             return
         with store.transaction(self.path) as db:
-            store.read_to(db, src, boundary)
-            self.checked.add(cid)
             db.execute("INSERT OR IGNORE INTO scans(source) VALUES(?)", (src,))
             cursor, high, synced = db.execute(
                 "SELECT cursor,high,synced FROM scans WHERE source=?", (src,)
@@ -1205,13 +1250,14 @@ class Reader:
             ).fetchone()
             if not row or not store.room(db, self.path):
                 return
-            stop = max(row[0], synced)
+            stop = max(row[0] or 0, boundary, synced)
             latest = (chat.get("last_message") or {}).get("id", 0)
             if not cursor and latest > max(stop, high):
                 # The first page does not yet cover the known head of history.
                 # Keep the old watermark and retry, even if TDLib returned [].
                 self.due[cid] = time.monotonic() + 15
                 return
+            store.read_to(db, src, boundary)
             for parts in albums.groups(msgs):
                 if not all(eligible(x) and x["chat_id"] == cid for x in parts):
                     continue
@@ -1229,15 +1275,24 @@ class Reader:
             else:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
-        self.scan_tokens.pop(cid, None)
+        self.blocked.discard(cid)
+        self.checked.add(cid)
         if low <= stop:
             if latest > max(high, stop):
                 self.due[cid] = 0
             else:
-                self.completed_scans.add(cid)
                 from .feed_reads import flush
 
                 await flush(self, cid)
+                if (
+                    self.scan_tokens.get(cid) is token
+                    and cid in self.checked
+                    and cid in self.active
+                    and self.tg.state == "ready"
+                ):
+                    self.completed_scans.add(cid)
+        if self.scan_tokens.get(cid) is token:
+            self.scan_tokens.pop(cid, None)
 
     async def examples(self, known, *, offset=0, semantic=False, topics=False, ads=False):
         with store.transaction(self.path) as db:
@@ -1263,7 +1318,10 @@ class Reader:
                 meta[key]["broadTopic" if r["broad"] else "topic"] = r["topic"]
             if ads and r["not_ad"]:
                 meta[key]["notAd"] = True
-            if key in known or len(fresh) >= 16 or not chat or not r["active"]:
+            if (
+                key in known or len(fresh) >= 16 or not chat or not r["active"]
+                or int(r["source"]) in self.blocked
+            ):
                 continue
             try:
                 m = await self.message(int(r["source"]), r["mid"])
@@ -1272,7 +1330,9 @@ class Reader:
                     eligible(p) for p in parts
                 ):
                     fresh[key] = combined(parts)
-            except TelegramError:
+            except TelegramError as exc:
+                if exc.code in (401, 429):
+                    raise
                 continue
         if semantic:
             return {

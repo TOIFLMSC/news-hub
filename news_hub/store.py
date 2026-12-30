@@ -518,14 +518,15 @@ def finish(db, lease, score, model):
     return changed is not None
 
 
-def feed(db):
+def feed(db, verified=None):
     return [
         dict(r)
         for r in db.execute("""SELECT p.source,CAST(p.mid AS TEXT) AS mid,
         p.published,p.body FROM jobs j JOIN posts p USING(source,mid)
         JOIN sources s ON s.id=p.source WHERE s.active AND NOT p.seen AND p.mid>s.read_until
+        AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))
         AND NOT EXISTS(SELECT 1 FROM ad_flags f WHERE f.source=p.source AND f.mid=p.mid)
-        AND j.score>=0.5 ORDER BY p.published,p.source,p.mid LIMIT 100""")
+        AND j.score>=0.5 ORDER BY p.published,p.source,p.mid LIMIT 100""", (verified, verified))
     ]
 
 

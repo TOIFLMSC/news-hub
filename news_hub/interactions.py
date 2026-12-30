@@ -14,6 +14,19 @@ from .telegram import TelegramError
 MENU_BUDGET = 0.12
 
 
+async def gather_lookups(*lookups):
+    """Finish all lookups before returning a page or propagating its first error."""
+    tasks = [asyncio.create_task(lookup) for lookup in lookups]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 class Reaction(BaseModel):
     key: str = Field(min_length=1, max_length=128)
     selected: bool
@@ -191,8 +204,8 @@ class Interactions:
         ):
             raise HTTPException(409, "Проверь тему сообщения.")
         ids = [m["id"] for m in parts]
-        props = await asyncio.gather(
-            *(self.r.call("getMessageProperties", chat_id=cid, message_id=i) for i in ids)
+        props = await gather_lookups(
+            *(self.r.read_call("getMessageProperties", chat_id=cid, message_id=i) for i in ids)
         )
         p = props[ids.index(mid)]
         link = None
@@ -255,13 +268,16 @@ class Interactions:
                         item["quick"] = list(await self.choices(cid, mid))[:6]
                     else:
                         item["menu"] = await self.describe(parts[0], parts, topic, before)
-                except (TelegramError, HTTPException):
+                except TelegramError as exc:
+                    if not reactions and (exc.channel_private or exc.code in (401, 429)):
+                        raise
+                except HTTPException:
                     # The client retries missing metadata only near the viewport.
                     pass
 
         try:
             async with asyncio.timeout(MENU_BUDGET):
-                await asyncio.gather(
+                await gather_lookups(
                     *(
                         load(parts, item, reactions)
                         for reactions in (False, True)
