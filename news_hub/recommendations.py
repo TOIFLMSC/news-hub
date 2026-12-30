@@ -173,6 +173,34 @@ def register(app, path, tg):
             ]
         )
 
+    def feed_snapshot(db, verified):
+        snapshot = availability(db, verified)
+        if tg:
+            reader = tg.reader_state
+            sources = sorted(json.loads(verified))
+            through = {
+                source: str(boundary)
+                for source, boundary in db.execute(
+                    f"""SELECT s.id,{pilot.FEED_BOUNDARY} FROM sources s
+                    WHERE s.active AND s.read_until IS NOT NULL AND s.id IN (
+                        SELECT value FROM json_each(?)) ORDER BY s.id""",
+                    (verified,),
+                )
+            }
+            snapshot["access"] = {
+                "epoch": reader.feed_epoch,
+                "sources": sources,
+                "through": through,
+                "removed": sorted(
+                    source + "/" + mid for source, mid in reader.feed_removed if source in sources
+                ),
+            }
+            snapshot["signal"] = pilot.token(
+                snapshot["signal"], reader.feed_epoch, len(reader.feed_removed),
+                reader.feed_revision(), through,
+            )[:24]
+        return snapshot
+
     @app.get("/api/pilot")
     def stats():
         with store.transaction(path) as db:
@@ -646,7 +674,7 @@ def register(app, path, tg):
             try:
                 with closing(sqlite3.connect(path, timeout=0.05)) as db:
                     db.execute("PRAGMA query_only=ON")
-                    return availability(db, checked())
+                    return feed_snapshot(db, checked())
             except sqlite3.OperationalError:
                 raise HTTPException(503, "Повтори проверку") from None
         if (
@@ -685,7 +713,7 @@ def register(app, path, tg):
         def read_page(db):
             counts = None if cursor else {}
             verified = checked()
-            snapshot = availability(db, verified)
+            snapshot = feed_snapshot(db, verified)
             config = pilot.config(db)
             rows, more = pilot.page(
                 db,
@@ -843,11 +871,11 @@ def register(app, path, tg):
                     )
                     continue
                 live = db.execute(
-                    """SELECT j.score,c.category,f.mid IS NOT NULL FROM jobs j JOIN posts p USING(source,mid)
+                    f"""SELECT j.score,c.category,f.mid IS NOT NULL FROM jobs j JOIN posts p USING(source,mid)
                     LEFT JOIN corrections c USING(source,mid,revision)
                     LEFT JOIN ad_flags f USING(source,mid)
                     JOIN sources s ON s.id=p.source WHERE source=? AND mid=? AND revision=?
-                    AND s.active AND NOT p.seen AND p.mid>s.read_until""",
+                    AND s.active AND NOT p.seen AND p.mid>{pilot.FEED_BOUNDARY}""",
                     (row["source"], row["mid"], row["revision"]),
                 ).fetchone()
                 if (
@@ -883,6 +911,7 @@ def register(app, path, tg):
             return {
                 "items": output,
                 "signal": snapshot["signal"],
+                "access": snapshot.get("access"),
                 "pageStamp": snapshot.get("pageStamp"),
                 "retry": retry,
                 "warming": snapshot["warming"],

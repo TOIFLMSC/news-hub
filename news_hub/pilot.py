@@ -270,8 +270,15 @@ def examples(db, topics, offset, ads=False):
     ).fetchall()
 
 
+# A pending impression hides the skipped interval only from new feed pages.
+# The Telegram watermark and the work queue still depend on the inbox update.
+FEED_BOUNDARY = """max(s.read_until, coalesce((
+    SELECT max(mid) FROM feed_reads WHERE source=s.id AND jump=1
+), 0))"""
+
+
 def _grouped(mode, verified, legacy=False):
-    query = """WITH eligible AS (
+    query = f"""WITH eligible AS (
       SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
         coalesce(c.category,t.category,'pending') own,c.category manualTopic,
         b.mid IS NOT NULL broadTopic,
@@ -283,7 +290,7 @@ def _grouped(mode, verified, legacy=False):
       LEFT JOIN corrections c USING(source,mid,revision)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_flags f USING(source,mid)
-      WHERE s.active AND NOT p.seen AND p.mid>s.read_until
+      WHERE s.active AND NOT p.seen AND p.mid>{FEED_BOUNDARY}
         AND (f.mid IS NULL OR ?='missed')
         AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
       themed AS (SELECT *,first_value(

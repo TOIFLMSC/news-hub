@@ -202,11 +202,19 @@ def create_app(path, revision, telegram=None):
     async def decide(item: Decision):
         try:
             if tg and item.label not in ("remove", "seen"):
-                await tg.reader_state.decide(int(item.source), item.mid, item.label)
+                await tg.reader_state.decide(
+                    int(item.source), item.mid, item.label, impression=item if item.stamp else None
+                )
                 return status()
             with store.transaction(path) as db:
                 if item.label == "seen":
                     if tg and item.revision is not None:
+                        # A delayed view may arrive after a newer inbox update compacted the row.
+                        if db.execute(
+                            "SELECT 1 FROM sources WHERE id=? AND active AND read_until>=?",
+                            (item.source, item.mid),
+                        ).fetchone():
+                            return store.status(db)
                         feed_reads.record(db, tg.reader_state, item)
                     store.mark(db, item.source, item.mid)
                 else:

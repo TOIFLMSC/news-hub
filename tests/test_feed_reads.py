@@ -37,6 +37,7 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         app = create_app(self.path, "test", self.tg)
         self.decide = next(r.endpoint for r in app.routes if r.path == "/api/decision")
         self.exclude = next(r.endpoint for r in app.routes if r.path == "/api/exclude")
+        self.timeline = next(r.endpoint for r in app.routes if r.path == "/api/timeline")
         self.r = self.tg.reader_state
         self.history, self.boundary, self.views = {}, {}, []
         self.page_limit = 100
@@ -71,6 +72,11 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             anchor = args["from_message_id"]
             page = [m for m in messages if not anchor or m["id"] <= anchor]
             return {"messages": page[:self.page_limit], "total_count": 999}
+        if method == "getMessage":
+            for msg in messages:
+                if msg["id"] == args["message_id"]:
+                    return msg
+            raise TelegramError(404)
         if method == "viewMessages":
             self.views.append(args)
             return {"@type": "ok"}
@@ -96,22 +102,22 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             "unread_count": sum(m["id"] > mid for m in self.history[cid]),
         })
 
-    async def test_only_confirmed_prefix_and_no_duplicate_before_ack(self):
+    async def test_skip_to_target_and_no_duplicate_before_ack(self):
         await self.seen(40)
         await self.r.scan(17)
-        self.assertEqual(self.views, [])
-        await self.seen(20)
-        await self.r.scan(17)
         self.assertEqual(self.views, [{
-            "chat_id": 17, "message_ids": [20, 40],
+            "chat_id": 17, "message_ids": [40],
             "source": {"@type": "messageSourceOther"}, "force_read": True,
         }])
+        await self.seen(20)
+        await self.r.scan(17)
+        self.assertEqual(len(self.views), 1)
         with store.transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT read_until FROM sources").fetchone()[0], 10)
             self.assertEqual(db.execute("SELECT count(*) FROM feed_reads").fetchone()[0], 2)
             status = store.status(db)
             self.assertEqual((status["feedReadSent"], status["feedReadWaiting"],
-                              status["feedReadAwaitingAck"]), (2, 0, 2))
+                              status["feedReadAwaitingAck"]), (1, 1, 1))
         self.restart()
         await self.r.scan(17)
         self.assertEqual(len(self.views), 1)
@@ -123,6 +129,181 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM feed_reads").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT mid FROM jobs").fetchone()[0], 65)
         self.assertIsNone(self.r.opened)
+
+    async def test_refresh_before_ack_hides_only_ordinary_feed_without_retiring_jobs(self):
+        self.restart()
+        await self.seen(40)
+        for mode in ("all", "selected", "missed"):
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE jobs SET score=?", (.1 if mode == "missed" else .9,))
+            page = await self.timeline(mode=mode)
+            self.assertEqual([m["mid"] for m in page["items"]], ["65"])
+            self.assertEqual(page["topicCounts"], {"pending": 1})
+            self.assertEqual(page["access"]["through"], {"17": "40"})
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT read_until FROM sources").fetchone()[0], 10)
+            self.assertEqual([r[0] for r in db.execute("SELECT mid FROM jobs")], [20, 65])
+        await self.r.scan(17)
+        self.assertEqual([m["mid"] for m in (await self.timeline())["items"]], ["65"])
+        self.ack(17, 40)
+        self.assertEqual([m["mid"] for m in (await self.timeline())["items"]], ["65"])
+
+    async def test_unchecked_restart_keeps_stamped_read_and_retries_like(self):
+        self.add_channel(18, [post(20, 18), post(40, 18)])
+        self.restart()
+        self.r.checked.clear()
+        self.r.chats.clear()
+        await self.seen(40)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT mid FROM feed_reads").fetchone()[0], 40)
+        await flush(self.r, 17)
+        self.assertEqual(self.views, [])
+        like = Decision(
+            source="18", mid=40, label="like", revision=40, stamp=message_stamp([post(40, 18)])
+        )
+        with self.assertRaises(HTTPException) as error:
+            await self.decide(like)
+        self.assertEqual(error.exception.status_code, 503)
+        await self.r.scan(17)
+        await self.r.scan(18)
+        await self.decide(like)
+        await self.r.scan(18)
+        self.assertEqual(
+            [(v["chat_id"], v["message_ids"]) for v in self.views], [(17, [40]), (18, [40])]
+        )
+
+    async def test_inbox_update_during_like_is_retryable(self):
+        self.restart()
+
+        def update(method, **args):
+            if method == "getMessage":
+                self.ack(17, 20)
+            return self.call(method, **args)
+
+        self.tg.call.side_effect = update
+        like = Decision(
+            source="17", mid=40, label="like", revision=40, stamp=message_stamp([post(40)])
+        )
+        with self.assertRaises(HTTPException) as error:
+            await self.decide(like)
+        self.assertEqual(error.exception.status_code, 503)
+        self.tg.call.side_effect = self.call
+        await self.decide(like)
+        await self.r.scan(17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
+
+    async def test_quick_like_and_late_vote_after_compaction(self):
+        self.add_channel(18, [post(20, 18), post(40, 18)])
+        with store.transaction(self.path) as db:
+            store.bind_owner(db, 1)
+        await self.decide(Decision(
+            source="17", mid=40, label="like", revision=40, stamp=message_stamp([post(40)])
+        ))
+        await self.r.scan(17)
+        self.assertEqual([(v["chat_id"], v["message_ids"]) for v in self.views], [(17, [40])])
+        self.ack(17, 40)
+        self.ack(17, 20)
+        self.assertEqual(self.r.chats[17]["boundary"], 40)
+        self.assertEqual(self.r.chats[17]["unread"], 1)
+        with store.transaction(self.path) as db:
+            self.assertEqual([tuple(r) for r in db.execute(
+                "SELECT source,mid FROM jobs ORDER BY source,mid"
+            )], [("17", 65), ("18", 20), ("18", 40)])
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='17' AND mid=20").fetchone())
+        await self.decide(Decision(
+            source="17", mid=20, label="like", revision=20, stamp=message_stamp([post(20)])
+        ))
+        await self.r.scan(17)
+        self.assertEqual(len(self.views), 1)
+        with store.transaction(self.path) as db:
+            self.assertEqual([tuple(r) for r in db.execute(
+                "SELECT mid,label FROM ratings ORDER BY mid"
+            )], [(20, "like"), (40, "like")])
+            self.assertEqual(db.execute("SELECT body FROM posts WHERE source='17' AND mid=20").fetchone()[0], "")
+
+    async def test_feed_status_distinguishes_read_deleted_and_unavailable(self):
+        self.add_channel(18, [post(20, 18), post(40, 18)])
+        before = await self.timeline(check=True)
+        self.ack(17, 40)
+        status = await self.timeline(check=True)
+        self.assertNotEqual(before["signal"], status["signal"])
+        self.assertEqual(set(status["access"]["sources"]), {"17", "18"})
+        self.assertEqual(status["access"]["removed"], [])
+        self.r.update({
+            "@type": "updateDeleteMessages", "chat_id": 17, "message_ids": [20],
+            "is_permanent": True, "from_cache": False,
+        })
+        self.r.unavailable(18)
+        status = await self.timeline(check=True)
+        self.assertEqual(status["access"]["sources"], ["17"])
+        self.assertEqual(status["access"]["removed"], ["17/20"])
+        self.restart()
+        self.assertNotEqual(
+            status["access"]["epoch"], (await self.timeline(check=True))["access"]["epoch"]
+        )
+
+    async def test_filtered_read_skips_other_topics_only_in_its_channel(self):
+        self.add_channel(18, [post(20, 18), post(40, 18)])
+        self.restart()
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE jobs SET score=.9 WHERE mid=40")
+            db.execute("UPDATE jobs SET score=.1 WHERE mid=20")
+        selected = await self.timeline(mode="selected", category="pending")
+        card = next(m for m in selected["items"] if m["source"] == "17")
+        self.assertEqual(card["mid"], "40")
+        await self.decide(Decision(
+            source=card["source"], mid=card["mid"], label="seen",
+            revision=card["revision"], stamp=card["menuStamp"],
+        ))
+        await self.r.scan(17)
+        self.ack(17, 40)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
+        fresh = await self.timeline()
+        self.assertEqual(
+            {(m["source"], m["mid"]) for m in fresh["items"]},
+            {("17", "65"), ("18", "20"), ("18", "40")},
+        )
+        self.assertEqual(fresh["topicCounts"], {"pending": 3})
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT seen FROM posts WHERE source='17' AND mid=20").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings").fetchone()[0], 0)
+        history = await self.r.history(17, 0, "inspect")
+        self.assertEqual((history["boundary"], history["unread"]), ("40", 1))
+
+    async def test_old_stamped_queue_only_advances_contiguous_prefix(self):
+        await self.seen(40)
+        with store.transaction(self.path) as db:
+            db.execute("ALTER TABLE feed_reads DROP COLUMN jump")
+        self.restart()
+        await self.r.scan(17)
+        self.assertEqual(self.views, [])
+        await self.seen(40)
+        await self.r.scan(17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
+
+    async def test_like_on_changed_album_cannot_authorize_or_rate(self):
+        album = [post(20, 18, "6"), post(40, 18, "6")]
+        self.add_channel(18, album)
+        stamp = message_stamp(album)
+        album[0]["content"]["text"]["text"] = "updated"
+        with self.assertRaises(HTTPException):
+            await self.decide(Decision(source="18", mid=40, label="like", revision=40, stamp=stamp))
+        await self.r.scan(18)
+        self.assertEqual(self.views, [])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_reads").fetchone()[0], 0)
+
+    async def test_skip_with_large_backlog_and_offline_recovery(self):
+        self.tg.connection = "Connecting"
+        await self.seen(40)
+        await self.r.scan(17)
+        self.assertEqual(self.views, [])
+        self.tg.connection = "Ready"
+        self.history[17][:0] = [post(mid) for mid in range(3000, 70, -1)]
+        self.restart()
+        await self.r.scan(17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
 
     async def test_denied_flush_keeps_receipt_and_only_completes_after_recovery(self):
         await self.seen(20)
@@ -160,13 +341,12 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         self.assertIn(17, self.r.completed_scans)
         self.assertEqual([v["message_ids"] for v in self.views], [[20]])
 
-    async def test_legacy_and_like_never_supply_a_prefix(self):
+    async def test_unstamped_view_and_local_vote_do_not_supply_a_read(self):
         await self.decide(Decision(source="17", mid=20, label="seen"))
-        await self.seen(40)
         await self.r.scan(17)
         self.assertEqual(self.views, [])
         with store.transaction(self.path) as db:
-            self.assertEqual(db.execute("SELECT mid FROM feed_reads").fetchone()[0], 40)
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_reads").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT seen FROM posts WHERE mid=20").fetchone()[0], 1)
         self.ack(17, 40)
         with store.transaction(self.path) as db:
@@ -183,7 +363,7 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         await self.seen(20)
         await self.seen(40)
         await self.r.scan(17)
-        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40]])
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
         with store.transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "like")
 
@@ -209,10 +389,12 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.status(db)["feedReadWaiting"], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM posts WHERE seen").fetchone()[0], 2)
 
-    async def test_history_cannot_skip_local_posts_or_album_parts(self):
+    async def test_old_queue_cannot_skip_local_posts_or_album_parts(self):
         self.add_channel(18, [post(20, 18, "6"), post(40, 18, "6"), post(65, 18)])
         for cid in (17, 18):
             await self.seen(65, cid)
+            with store.transaction(self.path) as db:
+                db.execute("UPDATE feed_reads SET jump=0 WHERE source=?", (str(cid),))
             self.history[cid] = [post(65, cid), post(10, cid)]
             await flush(self.r, cid)
         self.assertEqual(self.views, [])
@@ -348,7 +530,7 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         self.page_limit = 2
         self.restart()
         await flush(self.r, 18)
-        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40]])
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
         self.assertEqual(self.views[0]["chat_id"], 18)
         await self.seen(20)
         await flush(self.r, 17)
@@ -356,13 +538,12 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         self.boundary[17] = 20
         await self.r.scan(17)
         with store.transaction(self.path) as db:
-            self.assertEqual(store.status(db)["feedReadAwaitingAck"], 2)
+            self.assertEqual(store.status(db)["feedReadAwaitingAck"], 1)
 
     async def test_album_requires_every_part_and_unchanged_stamp(self):
         album = [post(20, 18, "6"), post(40, 18, "6")]
         self.add_channel(18, album + [post(65, 18)])
         await self.seen(40, 18, stamp=message_stamp(album))
-        await self.seen(65, 18)
         self.history[18].remove(album[0])
         await flush(self.r, 18)
         self.assertEqual(self.views, [])
@@ -373,7 +554,7 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
         album[0]["content"]["text"]["text"] = "demo 20"
         self.page_limit = 2
         await flush(self.r, 18)
-        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40, 65]])
+        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40]])
 
     async def test_album_part_edit_revokes_and_exclusion_survives_restart(self):
         self.add_channel(18, [post(20, 18, "6"), post(40, 18, "6")])
@@ -435,6 +616,8 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
 
     async def test_incomplete_or_unknown_history_fails_closed(self):
         await self.seen(20)
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_reads SET jump=0")
         self.page_limit = 1
         await flush(self.r, 17)
         self.page_limit = 100
@@ -461,12 +644,12 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             await flush(self.r, 17)
             self.assertEqual(self.views, [], case)
 
-    async def test_races_during_history_and_final_get_chat(self):
+    async def test_races_during_target_and_final_get_chat(self):
         await self.seen(20)
         for case in ("incoming", "manual", "disconnect", "revoke"):
             def response(method, case=case, **args):
                 data = self.call(method, **args)
-                if method == "getChatHistory":
+                if method == "getMessage":
                     if case == "incoming":
                         self.history[17].insert(0, post(88))
                     if case == "manual":
@@ -482,6 +665,67 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             await flush(self.r, 17)
             self.assertEqual(self.views, [], case)
             self.r.chats[17]["marked"] = False
+
+    async def test_target_must_belong_to_selected_channel_and_be_current(self):
+        await self.seen(40)
+        for target in (None, post(40, 18), post(20), dict(post(40), is_outgoing=True)):
+            def response(method, target=target, **args):
+                return target if method == "getMessage" else self.call(method, **args)
+
+            self.tg.call.side_effect = response
+            await flush(self.r, 17)
+            self.assertEqual(self.views, [])
+        self.tg.call.side_effect = self.call
+        await flush(self.r, 17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
+
+    async def test_missing_target_does_not_block_other_valid_impressions(self):
+        await self.seen(20)
+        await self.seen(40)
+        self.history[17].remove(post(40))
+        await flush(self.r, 17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[20]])
+
+    async def test_rejected_target_cannot_hide_earlier_posts_even_after_restart(self):
+        self.add_channel(18, [post(20, 18), post(40, 18), post(65, 18)])
+        self.restart()
+        for cid in (17, 18):
+            await self.seen(40, cid)
+        self.history[17].remove(post(40))
+        self.history[18][1]["content"]["text"]["text"] = "changed"
+        for cid in (17, 18):
+            await flush(self.r, cid)
+        self.assertEqual(self.views, [])
+        for restart in (False, True):
+            if restart:
+                self.restart()
+            page = await self.timeline()
+            self.assertEqual(page["access"]["through"], {"17": "10", "18": "10"})
+            self.assertEqual(
+                {(m["source"], m["mid"]) for m in page["items"]},
+                {("17", "20"), ("17", "65"), ("18", "20"), ("18", "65")},
+            )
+        self.history[18][1]["content"]["text"]["text"] = "demo 40"
+        await flush(self.r, 18)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
+        self.assertEqual((await self.timeline())["access"]["through"], {"17": "10", "18": "40"})
+
+    async def test_temporary_failure_keeps_provisional_boundary(self):
+        self.restart()
+        await self.seen(40)
+        def unavailable(method, **args):
+            if method == "getMessage":
+                raise TelegramError(504)
+            return self.call(method, **args)
+
+        self.tg.call.side_effect = unavailable
+        with self.assertRaises(TelegramError):
+            await flush(self.r, 17)
+        self.tg.call.side_effect = self.call
+        self.restart()
+        self.assertEqual((await self.timeline())["access"]["through"], {"17": "40"})
+        await flush(self.r, 17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[40]])
 
     async def test_rejection_retries_but_timeout_is_held_until_ack(self):
         await self.seen(20)
