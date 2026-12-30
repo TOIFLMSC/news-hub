@@ -292,7 +292,7 @@ def register(app, tg, access):
                 raise HTTPException(400) from None
             if not 1 <= len(ids) <= 100 or ids != sorted(set(ids)) or ids[-1] != mid:
                 raise HTTPException(400)
-        await r.call(
+        await r.read_call(
             "viewMessages",
             chat_id=cid,
             message_ids=ids,

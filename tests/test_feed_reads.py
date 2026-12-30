@@ -124,6 +124,42 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT mid FROM jobs").fetchone()[0], 65)
         self.assertIsNone(self.r.opened)
 
+    async def test_denied_flush_keeps_receipt_and_only_completes_after_recovery(self):
+        await self.seen(20)
+        for private in (False, True):
+            def denied(method, *, private=private, **args):
+                if method == "viewMessages":
+                    raise TelegramError(403, channel_private=private)
+                return self.call(method, **args)
+
+            self.tg.call.side_effect = denied
+            with self.assertRaises(TelegramError):
+                await self.r.scan(17)
+            self.assertNotIn(17, self.r.completed_scans)
+            self.assertEqual(17 in self.r.checked, not private)
+            with store.transaction(self.path) as db:
+                self.assertEqual(db.execute("SELECT submitted FROM feed_reads").fetchone()[0], 0)
+        self.tg.call.side_effect = self.call
+        await self.r.scan(17)
+        await self.r.scan(17)
+        self.assertEqual([v["message_ids"] for v in self.views], [[20]])
+        self.assertIn(17, self.r.completed_scans)
+
+    async def test_invalidation_during_flush_prevents_completion(self):
+        await self.seen(20)
+
+        def invalidate(method, **args):
+            if method == "viewMessages":
+                self.r.invalidate_scan(17)
+            return self.call(method, **args)
+
+        self.tg.call.side_effect = invalidate
+        await self.r.scan(17)
+        self.assertNotIn(17, self.r.completed_scans)
+        await self.r.scan(17)
+        self.assertIn(17, self.r.completed_scans)
+        self.assertEqual([v["message_ids"] for v in self.views], [[20]])
+
     async def test_legacy_and_like_never_supply_a_prefix(self):
         await self.decide(Decision(source="17", mid=20, label="seen"))
         await self.seen(40)

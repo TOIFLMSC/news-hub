@@ -244,7 +244,9 @@ class Forwards:
             m = await self.r.message(draft.source, mid)
             if m.get("self_destruct_type") or m.get("sending_state") or m.get("restriction_info"):
                 reject("Оригинал недоступен для пересылки.")
-            rights = await self.r.call("getMessageProperties", chat_id=draft.source, message_id=mid)
+            rights = await self.r.read_call(
+                "getMessageProperties", chat_id=draft.source, message_id=mid
+            )
             if not rights["can_be_forwarded"]:
                 reject("Telegram не разрешает пересылку этого сообщения.")
             msgs.append(m)
@@ -404,10 +406,12 @@ class Forwards:
             if message.reply_id is not None:
                 try:
                     original = await self.r.message(d.target, message.reply_id)
-                    props = await self.r.call(
+                    props = await self.r.read_call(
                         "getMessageProperties", chat_id=d.target, message_id=message.reply_id
                     )
-                except TelegramError:
+                except TelegramError as exc:
+                    if exc.code in (401, 429):
+                        raise
                     reject("Не удалось проверить исходное сообщение. Ответ не отправлен.")
                 if (
                     original["chat_id"] != d.target
@@ -522,6 +526,8 @@ class Forwards:
         except TelegramError as exc:
             if exc.code in (400, 403, 404, 429):
                 entry["states"][offset : offset + count] = ["failed"] * count
+            if exc.code in (401, 429):
+                raise
             return self.status(key, who)
         finally:
             entry["dispatching"] = False

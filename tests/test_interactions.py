@@ -1,11 +1,13 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
 from news_hub.interactions import Click, Reaction, keyboard
 from news_hub.reader import Reader, media, present
+from news_hub.telegram import TelegramError
 
 
 def message(kind="messageVideoNote", **content):
@@ -59,6 +61,43 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
                 ]
             ],
         }
+
+    async def test_prepare_joins_pending_lookups_on_failure_and_cancellation(self):
+        self.enterContext(patch("news_hub.interactions.MENU_BUDGET", 2))
+        groups = [[dict(self.m, id=i)] for i in range(1, 9)]
+        groups[0].append(dict(self.m, id=9))
+        self.s.choices = AsyncMock(return_value={})
+        for error in (
+            TelegramError(429),
+            TelegramError(401),
+            TelegramError(400, channel_private=True),
+            asyncio.CancelledError(),
+        ):
+            blocked = set()
+            gate = asyncio.Event()
+
+            async def properties(op, message_id, *, error=error, blocked=blocked, gate=gate, **kw):
+                if message_id == 1:
+                    await asyncio.sleep(0)
+                    self.assertIn(9, blocked)
+                    raise error
+                blocked.add(message_id)
+                try:
+                    await gate.wait()
+                finally:
+                    blocked.remove(message_id)
+
+            self.call.side_effect = properties
+            messages = [{"mid": str(g[0]["id"]), "interactive": True} for g in groups]
+            before = asyncio.all_tasks()
+            try:
+                with self.assertRaises(type(error)):
+                    await self.s.prepare(groups, messages, 0, self.s.revision)
+                self.assertFalse(blocked)
+                self.assertFalse(asyncio.all_tasks() - before)
+            finally:
+                gate.set()
+                await asyncio.gather(*(asyncio.all_tasks() - before), return_exceptions=True)
 
     async def test_menu_rights_and_explicit_scope(self):
         from news_hub.interactions import MenuAction

@@ -276,6 +276,51 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         r.message = AsyncMock(side_effect=TelegramError(404))
         self.assertEqual((await timeline())["queued"], 0)
 
+    async def test_worker_keeps_jobs_after_channel_loss_during_frozen_run(self):
+        from news_hub import pilot
+        from news_hub.recommendations import Pulse, Report, Run, Score, Scores, Version
+
+        tg = self.r.tg
+        app = create_app(self.path, "test", tg)
+        api = {route.name: route.endpoint for route in app.routes if route.path.startswith("/worker/v2/")}
+        r = tg.reader_state
+        with store.transaction(self.path) as db:
+            for cid in (101, 202):
+                r.active.add(cid)
+                r.checked.add(cid)
+                r.completed_scans.add(cid)
+                r.chats[cid] = {"channel": True, "protected": False}
+                store.read_to(db, str(cid), 0)
+                db.execute("UPDATE sources SET active=1 WHERE id=?", (str(cid),))
+                store.ingest(db, str(cid), 1, 1, "original", 1, kind="channel")
+
+        for losing_access in (True, False):
+            start = await api["begin"](Version(version=1))
+            run = Run(version=1, run=start["run"])
+            if losing_access:
+                r.unavailable(101)
+            self.assertTrue((await api["pulse"](Pulse()))["warming"])
+            item, = (await api["claim"](run))["items"]
+            self.assertEqual(item["key"], pilot.token("202", 1, 1))
+            score = Score(lease=item["lease"], score=0.8, category="science", model="local", event="1" * 64)
+            batch = Scores(**run.model_dump(), items=[score])
+            self.assertEqual(api["complete"](batch)["accepted"], 1)
+            self.assertEqual(api["complete"](batch)["accepted"], 0)
+            self.assertFalse((await api["claim"](run))["items"])
+            report = Report(**run.model_dump(), model="local", samples=1, elapsed=1, peak=1)
+            if losing_access:
+                with self.assertRaises(HTTPException) as caught:
+                    await api["publish"](report)
+                self.assertEqual(caught.exception.status_code, 409)
+                api["abort"](run)
+            else:
+                self.assertIsNone((await api["publish"](report))["cleanup"])
+
+        with store.transaction(self.path) as db:
+            jobs = db.execute("SELECT source,mid,pending,score FROM jobs ORDER BY source").fetchall()
+            self.assertEqual([tuple(row) for row in jobs], [("101", 1, 1, None), ("202", 1, 0, 0.8)])
+        self.assertEqual((await api["pulse"](Pulse()))["requested"], 0)
+
     async def test_late_verified_channel_requeues_only_skipped_batch(self):
         from news_hub.recommendations import Pulse, Report, Run, Version
 

@@ -328,6 +328,14 @@ async def refresh(cloud):
         versions = {
             int(m["source"]): reader.content_versions.get(int(m["source"]), 0) for m in members
         }
+
+    def current():
+        return reader.prompt_epoch is epoch and all(
+            cid not in getattr(reader, "blocked", ())
+            and reader.content_versions.get(cid, 0) == version
+            for cid, version in versions.items()
+        )
+
     try:
         async with asyncio.timeout(6):
             for member, context in zip(members, job["contexts"], strict=True):
@@ -356,15 +364,17 @@ async def refresh(cloud):
                     if mid == member["mid"] and albums.parent(parts) != context["reply"]:
                         raise HTTPException(409)
     except (HTTPException, TelegramError, TimeoutError) as exc:
-        if getattr(exc, "code", None) in (403, 404) or isinstance(exc, HTTPException):
+        if isinstance(exc, TelegramError) and exc.code in (401, 429):
+            raise
+        # A late 404 cannot prove deletion after a concurrent loss of access.
+        missing = isinstance(exc, TelegramError) and exc.code == 404
+        if (isinstance(exc, HTTPException) or missing) and current():
             with store.transaction(cloud.path) as db:
                 db.execute("DELETE FROM prompt_decisions WHERE id=?", (job["id"],))
         elif reader.prompt_epoch is epoch:
             reader.prompt_retry[job["id"]] = time.monotonic() + 180
         return
-    if reader.prompt_epoch is epoch and all(
-        reader.content_versions.get(c, 0) == v for c, v in versions.items()
-    ):
+    if current():
         reader.prompt_verified.add(job["id"])
 
 

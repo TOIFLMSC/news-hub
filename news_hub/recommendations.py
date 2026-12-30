@@ -200,8 +200,11 @@ def register(app, path, tg):
                     message = await reader.message(cid, item.mid)
                     parts = await reader.parts(message)
                 except TelegramError as exc:
+                    if exc.code in (401, 429):
+                        raise
                     raise HTTPException(
-                        409 if exc.code in (403, 404) else 503, "Оригинал недоступен в Telegram."
+                        409 if exc.channel_private or exc.code in (403, 404) else 503,
+                        "Оригинал недоступен в Telegram.",
                     ) from None
                 if (
                     not parts
@@ -734,12 +737,23 @@ def register(app, path, tg):
             mid = int(row["mid"])
             try:
                 async with slots, asyncio.timeout(deadline):
+                    if cid not in reader.checked:
+                        return None
                     msg = await reader.message(cid, mid)
                     if msg.get("chat_id") != cid or msg.get("id") != mid:
                         return None
                     parts = await reader.parts(msg)
             except (TimeoutError, TelegramError) as exc:
-                if prefetch or getattr(exc, "code", None) not in (403, 404):
+                if isinstance(exc, TelegramError):
+                    if exc.code in (401, 429):
+                        raise
+                    if exc.channel_private or exc.code == 403 or (
+                        exc.code == 404 and cid in reader.blocked
+                    ):
+                        retry = True
+                        snapshot["warming"] = True
+                        return None
+                if prefetch or getattr(exc, "code", None) != 404:
                     if deadline is None:
                         raise
                     retry = True

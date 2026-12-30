@@ -38,6 +38,7 @@ class Dialogs:
         self.users = {}
         self.groups = {}
         self.group_chats = {}
+        self.banned = {}
         self.photos = {}
         self.cache = OrderedDict()
         self.loading = {}
@@ -58,6 +59,9 @@ class Dialogs:
         gid = kind.get("supergroup_id")
         if gid:
             self.group_chats[gid] = c["id"]
+            if gid in self.banned:
+                self.banned[gid] = c["id"]
+                self.r.unavailable(c["id"])
         return {
             "avatar": self.photo(c["id"], c.get("photo")),
             "group": kind["@type"] == "chatTypeBasicGroup"
@@ -69,10 +73,22 @@ class Dialogs:
         kind = e["@type"]
         if kind == "updateSupergroup":
             group = e["supergroup"]
-            self.groups[group["id"]] = group["is_forum"]
-            c = self.r.chats.get(self.group_chats.get(group["id"]))
-            if c:
-                c["forum"] = group["is_forum"]
+            gid = group["id"]
+            cid = self.group_chats.get(gid)
+            c = self.r.chats.get(cid)
+            if "is_forum" in group:
+                self.groups[gid] = group["is_forum"]
+                if c:
+                    c["forum"] = group["is_forum"]
+            status = (group.get("status") or {}).get("@type")
+            if status == "chatMemberStatusBanned" and (group.get("is_channel") or (c and c["channel"])):
+                self.banned[gid] = cid
+                if cid is not None:
+                    self.r.unavailable(cid)
+            elif status and status != "chatMemberStatusBanned" and gid in self.banned:
+                del self.banned[gid]
+                if cid in self.r.active:
+                    self.r.due[cid] = 0
         if kind == "updateUser":
             user = e["user"]
             uid = user["id"]

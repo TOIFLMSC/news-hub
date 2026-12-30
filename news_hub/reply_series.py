@@ -201,7 +201,12 @@ class Series:
                         tail = parts
                         if len(older) + len(newer) == MAX_POSTS - 1:
                             break
-        except (TelegramError, TimeoutError):
+        except (TelegramError, TimeoutError) as exc:
+            if isinstance(exc, TelegramError):
+                if exc.code in (401, 429):
+                    raise
+                if exc.channel_private or exc.code == 403:
+                    return []
             if not older:
                 return []
         if not available(reader, cid) or reader.content_versions.get(cid, 0) != version:

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 from fastapi import HTTPException
 
 from news_hub import gallery
-from news_hub.forward import Draft, Target, TextMessage
+from news_hub.forward import Draft, Story, Target, TextMessage
 from news_hub.reader import Reader
 from news_hub.telegram import TelegramError
 
@@ -105,6 +105,31 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["reply_to"]["@type"], "inputMessageReplyToMessage")
         self.assertFalse(sent["input_message_content"]["link_preview_options"]["is_disabled"])
 
+    async def test_reply_and_send_errors_propagate_without_duplicate_dispatch(self):
+        for index, method in enumerate(("getMessage", "getMessageProperties", "sendMessage")):
+            for code in (401, 429):
+                with self.subTest(method=method, code=code):
+                    self.r.call = self.call
+                    request = await self.draft(reply_id=23, request_id=f"{index}{code}".zfill(32))
+
+                    async def call(op, method=method, code=code, **args):
+                        if op == method:
+                            raise TelegramError(code)
+                        return await self.call(op, **args)
+
+                    self.r.call = AsyncMock(side_effect=call)
+                    with self.assertRaises(TelegramError) as caught:
+                        await self.fw.send(request, b"me")
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertFalse(self.sent)
+                    if method != "sendMessage":
+                        self.assertNotIn("text-" + request.request_id, self.fw.tickets)
+                        continue
+                    calls = self.r.call.await_count
+                    state = "unknown" if code == 401 else "failed"
+                    self.assertEqual((await self.fw.send(request, b"me"))["states"], [state])
+                    self.assertEqual(self.r.call.await_count, calls)
+
     async def test_reject_reply_to_wrong_topic(self):
         self.forum = True
         self.r.topic = 2
@@ -174,6 +199,52 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["items"][0]["mid"], "1")
         self.assertEqual(self.sent, [])
 
+    async def test_forward_properties_block_only_confirmed_private_channel(self):
+        self.r.checked.update({7, 8})
+        draft = Draft(source=7, target=7, mids=[1], single=True)
+        preview = await self.fw.preview(draft, b"me")
+        for error in (TelegramError(403), TelegramError(400, channel_private=True)):
+            async def call(op, error=error, **args):
+                if op == "getMessageProperties":
+                    raise error
+                return await self.call(op, **args)
+
+            self.r.call = call
+            with self.assertRaises(TelegramError):
+                await self.fw.preview(draft, b"me")
+            self.assertEqual(self.r.checked, {8} if error.channel_private else {7, 8})
+        self.r.call = self.call
+        with self.assertRaises(HTTPException):
+            await self.fw.confirm(preview["ticket"], b"me")
+        self.assertFalse(self.sent)
+
+    async def test_story_dispatch_error_preserves_partial_delivery(self):
+        self.r.active.update({8, 9, 10})
+        story = Story(target=7, originals=[{"source": cid, "mids": [1]} for cid in (8, 9, 10)])
+
+        async def call(op, **args):
+            if op == "forwardMessages":
+                attempts.append(args["from_chat_id"])
+                if len(attempts) == 2:
+                    raise TelegramError(code)
+                return {"messages": [{"id": 100}]}
+            data = await self.call(op, **args)
+            if op == "getChat":
+                data["id"] = args["chat_id"]
+            if op == "getMessage":
+                data.update(chat_id=args["chat_id"], media_album_id="0")
+            return data
+
+        self.r.call = call
+        for code, state in ((401, "unknown"), (429, "failed")):
+            attempts = []
+            ticket = (await self.fw.preview(story, b"me"))["ticket"]
+            with self.assertRaises(TelegramError) as caught:
+                await self.fw.confirm(ticket, b"me")
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual((await self.fw.confirm(ticket, b"me"))["states"], ["sent", state, "skipped"])
+            self.assertEqual(attempts, [8, 9])
+
     async def test_gallery_topic_boundaries_and_fallback(self):
         self.r.topic = 4
         batch = [photo(i, 4) for i in (6, 5, 4, 3)] + [photo(8, 5)]
@@ -187,6 +258,16 @@ class Messaging(unittest.IsolatedAsyncioTestCase):
         self.r.call = AsyncMock(side_effect=[TelegramError(400), {"messages": [photo(3, 4)]}])
         self.assertEqual((await gallery.neighbors(self.r, 7, 4, False, 4))["cursor"], "3")
         self.assertEqual(self.r.call.await_args.args[0], "getForumTopicHistory")
+
+    async def test_gallery_private_channel_does_not_fall_back_to_history(self):
+        self.r.checked.update({7, 8})
+        self.r.call = AsyncMock(
+            side_effect=[TelegramError(400, channel_private=True), {"messages": [photo(3)]}]
+        )
+        with self.assertRaises(TelegramError):
+            await gallery.neighbors(self.r, 7, 4, False, 0)
+        self.r.call.assert_awaited_once()
+        self.assertEqual(self.r.checked, {8})
 
     async def test_empty_search_continuation_and_restrictions(self):
         hidden = dict(photo(9), restriction_info={"has_sensitive_content": True})
