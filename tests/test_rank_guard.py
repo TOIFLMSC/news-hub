@@ -1,14 +1,15 @@
 """The desktop protocol with synthetic Telegram originals and no model process."""
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
-from news_hub import pilot, store
+from news_hub import desktop, pilot, store
 from news_hub.api import create_app
 from news_hub.recommendations import Begin, Pulse, Report, Run, Snapshot
 from news_hub.telegram import TelegramError
@@ -173,6 +174,128 @@ class RankGuard(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE ratings SET label='dislike' WHERE source='18' AND mid=2")
         with self.assertRaises(HTTPException):
             await self.begin(state)
+
+    async def test_newer_original_with_empty_cache_retries_without_erasing_feedback(self):
+        def message(cid, mid):
+            return {
+                "id": mid, "date": mid, "chat_id": cid, "is_channel_post": True,
+                "can_be_saved": True, "edit_date": 500 if (cid, mid) == (17, 1) else 0,
+                "content": {"@type": "messageText", "text": {"text": "original"}},
+            }
+
+        self.reader.message = AsyncMock(side_effect=message)
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO corrections VALUES('17',1,1,'science')")
+            db.execute("INSERT INTO ad_exceptions VALUES('17',1,1)")
+        state = await self.pulse("running")
+        with self.assertRaises(HTTPException):
+            await self.snapshot(state, [])
+        with store.transaction(self.path) as db:
+            for table in ("ratings", "corrections", "ad_exceptions", "posts"):
+                self.assertTrue(db.execute(
+                    f"SELECT 1 FROM {table} WHERE source='17' AND mid=1 AND revision=1"
+                ).fetchone())
+            self.assertEqual(pilot.config(db)["samples"], 136)
+            self.assertTrue(pilot.config(db)["requested"])
+        self.assertFalse((await self.pulse())["rankPaused"])
+        state = await self.pulse("running")
+        offset = count = 0
+        while offset is not None:
+            page = await self.snapshot(state, [], offset)
+            self.assertNotIn(pilot.token("17", 1, 1), page["labels"])
+            count += len(page["texts"])
+            offset = page["next"]
+        self.assertEqual(count, 135)
+        await self.begin(state)
+
+    async def test_cached_feedback_after_confirmed_exit_and_restart(self):
+        with store.transaction(self.path) as db:
+            known = pilot.manifest(db)
+        self.reader.left_channel(18)
+        self.start()
+        self.reader.tg.background = lambda job: job.close()
+        self.reader.start()
+        self.reader.checked.update(self.reader.active)
+        self.reader.chats.update({cid: {"channel": True} for cid in self.reader.active})
+        self.assertIn(18, self.reader.left)
+        state = await self.pulse("running")
+        page = await self.snapshot(state, known)
+        self.assertEqual(len(page["labels"]), 128)
+        self.assertNotIn(pilot.token("18", 1, 1), page["meta"])
+        await self.begin(state)
+
+    async def test_excluded_cache_is_available_only_while_permitted(self):
+        with store.transaction(self.path) as db:
+            store.exclude(db, "18")
+        self.reader.active.remove(18)
+        self.reader.checked.remove(18)
+        self.reader.excluded.add(18)
+        state = await self.pulse("running")
+        self.assertEqual(len((await self.snapshot(state))["labels"]), 136)
+        self.reader.chats[18]["visibility"] = "denied"
+        self.reader.unavailable(18)
+        with self.assertRaises(HTTPException):
+            await self.begin(state)
+        state = await self.pulse("running")
+        self.assertEqual(len((await self.snapshot(state))["labels"]), 128)
+        await self.begin(state)
+
+    async def test_no_interval_or_cleanup_process_for_paused_corrections(self):
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM ratings")
+            db.execute("INSERT INTO corrections VALUES('18',1,1,'science')")
+            db.execute("UPDATE pilot SET samples=0")
+        self.reader.unavailable(18)
+        state = await self.pulse()
+        self.assertTrue(state["rankPaused"])
+        self.assertEqual(state["ratings"], 0)
+        (self.path.parent / "examples.json").write_text("{}", encoding="utf8")
+        with (
+            patch.dict("os.environ", {"NEWS_HUB_EXAMPLES": str(self.path.parent)}),
+            patch.object(sys, "argv", ["desktop"]),
+            patch.object(desktop, "request", return_value=state),
+            patch.object(desktop.subprocess, "call") as spawn,
+            patch.object(desktop.time, "sleep", side_effect=StopIteration),
+            self.assertRaises(StopIteration),
+        ):
+            desktop.main()
+        spawn.assert_not_called()
+        self.restore(18)
+        self.assertTrue((await self.pulse())["requested"])
+
+    async def test_unverified_edit_cannot_retire_an_example(self):
+        def message(cid, mid):
+            return {
+                "id": mid, "date": mid, "chat_id": cid, "is_channel_post": True,
+                "can_be_saved": True, "edit_date": 500,
+                "content": {"@type": "messageText", "text": {"text": "original"}},
+            }
+
+        for case in ("other", "wrong_id", "restricted", "album", "revoke"):
+            with self.subTest(case=case):
+                def read(cid, mid, case=case):
+                    item = message(cid, mid)
+                    if case == "other":
+                        item["chat_id"] = 19
+                    elif case == "wrong_id":
+                        item["id"] += 1
+                    elif case == "restricted":
+                        item["restriction_info"] = {"reason": "restricted"}
+                    elif case == "album":
+                        item["media_album_id"] = 55
+                    else:
+                        self.reader.unavailable(cid)
+                        self.restore(cid)
+                    return item
+
+                self.reader.message = AsyncMock(side_effect=read)
+                self.reader.parts = AsyncMock(side_effect=lambda m: [m])
+                with store.transaction(self.path) as db:
+                    known = pilot.manifest(db)
+                known.remove(pilot.token("18", 1, 1))
+                await self.reader.examples(set(known), semantic=True, topics=True, ads=True)
+                with store.transaction(self.path) as db:
+                    self.assertFalse(db.execute("SELECT 1 FROM stale_examples").fetchone())
 
     async def test_only_current_active_feedback_can_pause(self):
         self.reader.unavailable(18)

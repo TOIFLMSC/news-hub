@@ -19,19 +19,24 @@ def profile(db, reader):
     expected = {}
     waiting = set()
     denied = reader.denied_sources
-    active = {int(row[0]) for row in db.execute("SELECT id FROM sources WHERE active AND NOT excluded")}
     offset = 0
     while True:
         rows = pilot.examples(db, True, offset, True)
         for row in rows:
             cid = int(row["source"])
-            if cid not in active or cid in denied:
+            if cid in denied or cid in reader.left:
                 continue
             chat = reader.chats.get(cid, {})
-            if (
+            permitted = (
+                cid not in reader.pending_checks and can_analyze(reader, cid)
+                and (not row["private"] or chat.get("visibility") == "private")
+            )
+            if row["excluded"]:
+                if not permitted:
+                    continue
+            elif (
                 cid not in reader.active or cid not in reader.checked
-                or not can_analyze(reader, cid)
-                or (row["private"] and chat.get("visibility") != "private")
+                or not permitted
             ):
                 waiting.add(cid)
                 continue
@@ -40,7 +45,7 @@ def profile(db, reader):
                 key = pilot.token(key, row["context_stamp"])
             expected[key] = (
                 cid, reader.access_epoch.get(cid, 0), row["label"], row["topic"],
-                row["broad"], row["not_ad"], row["media"], row["private"],
+                row["broad"], row["not_ad"], row["media"], row["private"], row["excluded"],
             )
         if len(rows) < 256:
             return expected, waiting
@@ -124,6 +129,9 @@ class RankGuard:
     def accept(self, db, item, reply, snap):
         if self.page(item) is not snap:
             raise changed()
+        self.check(db, snap)
+        if not all(reply[name].keys() <= snap.expected.keys() for name in ("labels", "meta", "texts")):
+            raise changed()
         keys = reply["labels"].keys() & reply["meta"].keys()
         available = keys & (set(item.known) | reply["texts"].keys())
         snap.samples += sum(bool(reply["labels"][key]) for key in available - snap.seen)
@@ -131,8 +139,7 @@ class RankGuard:
         if reply["next"] is not None:
             snap.offset = reply["next"]
             return
-        self.check(db, snap)
-        missing = snap.expected.keys() - snap.seen
+        missing = {key for key in snap.expected.keys() - snap.seen if not snap.expected[key][-1]}
         if missing:
             self.retry = True
             self.retry_at = time.monotonic() + 60

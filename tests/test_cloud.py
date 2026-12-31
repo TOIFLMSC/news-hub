@@ -295,6 +295,36 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(receipts), 1)
         self.assertNotIn("private caption", str(receipts))
 
+    async def test_temporary_loss_of_training_source_keeps_paid_result_ready(self):
+        self.r.checked.add(18)
+        self.r.active.add(18)
+        self.r.chats[18] = {"channel": True, "protected": False}
+        with store.transaction(self.path) as db:
+            store.read_to(db, "18", 0)
+            store.ingest(db, "18", 1, 100, "original", 100, kind="channel")
+            store.rate(db, "18", 1, "like")
+        await self.runner.wave()
+        before = await self.api["pulse"](Pulse())
+        self.assertTrue(before["cloudReady"])
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.r.unavailable(18)
+        for _ in range(2):
+            state = await self.api["pulse"](Pulse())
+            self.assertTrue(state["rankPaused"])
+            self.assertFalse(state["requested"])
+            self.assertFalse(state["cloudReady"])
+            await self.runner.wave()
+        self.r.blocked.discard(18)
+        self.r.checked.add(18)
+        self.r.access_changed(18)
+        state = await self.api["pulse"](Pulse())
+        self.assertFalse(state["rankPaused"])
+        self.assertTrue(state["cloudReady"])
+        self.assertTrue(state["requested"])
+        self.assertEqual(before["readyStamps"], state["readyStamps"])
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+
     async def test_without_desktop_restart_claim_and_receipts(self):
         await self.runner.wave()
         with store.transaction(self.path) as db:

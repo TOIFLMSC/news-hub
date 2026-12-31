@@ -4887,6 +4887,7 @@ function sourceReason(reason,code){
   const descriptions={
     getChat:"Не удалось получить сведения о канале",
     getChatHistory:"Не удалось загрузить историю канала",
+    incompleteHistory:"Telegram вернул неполную историю канала",
     getForumTopicHistory:"Не удалось загрузить историю темы",
     getMessage:"Не удалось получить сообщение",
     getMessageProperties:"Не удалось проверить права на сообщение",
@@ -4895,6 +4896,7 @@ function sourceReason(reason,code){
     viewMessages:"Не удалось отметить сообщения прочитанными",
     openChat:"Не удалось открыть канал",
     searchChatMessages:"Не удалось выполнить поиск в канале",
+    updateNewChat:"Изменились сведения о канале",
     updateSupergroup:"Telegram изменил статус доступа к каналу",
     chatMemberStatusBanned:"Аккаунт заблокирован в канале",
     chatMemberStatusLeft:"Аккаунт больше не подписан на канал",
@@ -4909,9 +4911,10 @@ function sourceReason(reason,code){
   const method=/^(get|view|open|search|update|leave)[A-Z]/.test(reason)?reason:null;
   return [description,method,Number.isInteger(code)?"Код "+code:null].filter(Boolean).join(" · ");
 }
-function sourceHistory(box,{sourceHealth:health,rankPaused},settings=false){
+function sourceHistory(box,{sourceHealth:health,rankPaused,samples},settings=false){
   if(rankPaused){
-    const note=create("p","Последняя подборка сохранена. Персональные оценки новых постов на паузе до восстановления доступа к каналам.");
+    const saved=samples>0?"Последняя подборка сохранена. ":"";
+    const note=create("p",saved+"Персональные оценки новых постов на паузе до завершения проверок.");
     note.setAttribute("role","status");
     box.append(note);
   }
@@ -4923,7 +4926,8 @@ function sourceHistory(box,{sourceHealth:health,rankPaused},settings=false){
   history.append(create("summary","История доступа к каналам ("+health.incidents.length+")"));
   if(health.transient)statRow(history,"Временно недоступны",health.transient);
   if(health.denied)statRow(history,"Доступ закрыт",health.denied);
-  if(health.transient||health.denied)statRow(history,"Затронуто примеров",health.affected??"—");
+  if(health.transient||health.denied)statRow(history,"Затронуто оценок",health.affected??"—");
+  if(health.adjustments>0)statRow(history,"Правок без оценки",health.adjustments);
   const outcomes={recovered:"Доступ восстановлен",left:"Выход из канала",
     excluded:"Исключён из ленты",revoked:"Доступ отозван"};
   const states={transient:"Временно недоступен",denied:"Доступ закрыт",
@@ -4942,7 +4946,7 @@ function sourceHistory(box,{sourceHealth:health,rankPaused},settings=false){
     statRow(row,"Начало",time);
     statRow(row,"Длительность",elapsed);
     statRow(row,"Повторов",item.retries??"—");
-    statRow(row,"Затронуто примеров",item.affected??"—");
+    statRow(row,"Затронуто оценок",item.affected??"—");
     history.append(row);
   }
   box.append(history);

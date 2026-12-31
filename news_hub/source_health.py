@@ -3,7 +3,8 @@
 import logging
 import sqlite3
 import time
-from contextlib import contextmanager
+
+from . import pilot
 
 MAX_INCIDENTS = 512
 RECENT = 30
@@ -14,6 +15,7 @@ REASONS = {
     "updateSupergroup", "chatMemberStatusBanned", "chatMemberStatusLeft",
     "chatMemberStatusRestricted", "chatMemberStatusCreator", "restriction_info",
     "updateNewChat", "updateChatHasProtectedContent", "leaveChat", "exclude", "unavailable",
+    "incompleteHistory",
 }
 
 
@@ -27,49 +29,38 @@ def migrate(db):
                   ON source_incidents(source) WHERE ended IS NULL""")
 
 
-@contextmanager
-def journal(path, db=None):
-    # Diagnostics must never prevent a revocation, a read receipt or a scan.
+def journal(path, cid, kind=None, reason=None, code=None, *, blocking=True, outcome=None, count=None):
+    """Use a separate transaction so even RAISE(ROLLBACK) cannot undo access changes."""
     if path is None:
-        yield None
-        return
-    opened = db is not None
-    try:
-        if db is None:
-            from . import store
+        return False
+    from . import store
 
-            with store.transaction(path) as connection:
-                opened = True
-                yield connection
-        else:
-            yield db
+    try:
+        with store.transaction(path) as db:
+            if kind is not None:
+                record(db, cid, kind, reason, code, blocking=blocking, count=count)
+            if outcome:
+                finish(db, cid, outcome)
     except sqlite3.Error:
-        # An existing transaction may have been rolled back by SQLite itself.
-        if db is not None and not db.in_transaction:
-            raise
         log.warning("Source incident journal unavailable")
-        if not opened:
-            yield None
+        return False
+    return True
 
 
 def affected(db, source):
-    # Match the labelled portion of pilot.examples(topics=True, ads=True).
-    return db.execute(
-        """SELECT count(*) FROM ratings r JOIN posts p USING(source,mid,revision)
-           LEFT JOIN private_posts priv USING(source,mid)
-           WHERE r.source=? AND priv.suspended IS NOT 1
-           AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
-             ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)
-             JOIN sources z ON z.id=o.source WHERE z.active AND NOT z.excluded
-             AND NOT EXISTS(SELECT 1 FROM private_posts v
-               WHERE (v.source,v.mid)=(o.source,o.mid) AND v.suspended)
-             AND o.label='like' AND r.label='like'
-             AND (l.source,l.mid,l.revision)=(r.source,r.mid,r.revision))""",
-        (source,),
-    ).fetchone()[0]
+    return pilot.example_counts(db, {source})[0]
 
 
-def record(db, cid, kind, reason, code=None, *, blocking=True):
+def snapshot(db, source):
+    """Read the count before the mandatory action removes posts or suspends ratings."""
+    try:
+        return affected(db, source)
+    except sqlite3.Error:
+        log.warning("Source incident count unavailable")
+        return None
+
+
+def record(db, cid, kind, reason, code=None, *, blocking=True, count=None):
     if db is None:
         return
     source = str(cid)
@@ -80,20 +71,23 @@ def record(db, cid, kind, reason, code=None, *, blocking=True):
         (source,),
     ).fetchone()
     if previous:
-        if code is None and tuple(previous) == (kind, reason):
+        retry = code is not None or reason == "incompleteHistory"
+        if not retry and tuple(previous) == (kind, reason):
             return
         db.execute(
             """UPDATE source_incidents SET kind=?,last_reason=?,last_code=?,retries=retries+?,
                blocking=max(blocking,?)
                WHERE source=? AND ended IS NULL""",
-            (kind, reason, code, int(code is not None), blocking, source),
+            (kind, reason, code, int(retry), blocking, source),
         )
         return
+    if count is None:
+        count = affected(db, source)
     db.execute(
         """INSERT INTO source_incidents(
            source,kind,reason,code,started,last_reason,last_code,affected,blocking)
            VALUES(?,?,?,?,?,?,?,?,?)""",
-        (source, kind, reason, code, int(time.time()), reason, code, affected(db, source), blocking),
+        (source, kind, reason, code, int(time.time()), reason, code, count, blocking),
     )
     db.execute(
         """DELETE FROM source_incidents WHERE id IN (
@@ -151,8 +145,9 @@ def summary(db, reader):
             "duration": max(0, (ended if ended is not None else now) - row["started"]),
             "retries": row["retries"], "affected": row["affected"], "outcome": row["outcome"],
         })
+    ratings, adjustments = pilot.example_counts(db, {str(cid) for cid in transient | denied})
     return {
         "transient": len(transient), "denied": len(denied),
-        "affected": sum(affected(db, str(cid)) for cid in transient | denied),
+        "affected": ratings, "adjustments": adjustments,
         "incidents": incidents,
     }

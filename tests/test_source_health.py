@@ -254,3 +254,92 @@ class SourceHealth(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("suppressed", repr(logs.output))
         self.assertEqual(self.r.transient_sources, {17})
         self.assertNotIn(17, self.r.checked)
+
+    async def test_journal_rollback_cannot_undo_access_revocation(self):
+        for cid in (17, 18, 19):
+            await self.r.scan(cid)
+        with store.transaction(self.path) as db:
+            db.execute("CREATE TRIGGER fail_journal BEFORE INSERT ON source_incidents "
+                       "BEGIN SELECT RAISE(ROLLBACK,'fault'); END")
+        exclude = next(r.endpoint for r in self.app.routes if r.path == "/api/exclude")
+        with self.assertLogs("news_hub.source_health", level="WARNING") as logs:
+            self.r.left_channel(17)
+            self.r.revoke(18)
+            await exclude("19")
+        self.assertNotIn("fault", repr(logs.output))
+        self.assertFalse(self.r.active)
+        self.assertNotIn(17, self.r.chats)
+        with store.transaction(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM left_channels")], ["17"])
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='17' AND body!=''").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM jobs").fetchone())
+            self.assertEqual(
+                [tuple(r) for r in db.execute("SELECT active,excluded FROM sources ORDER BY id")],
+                [(0, 0), (0, 1), (0, 1)],
+            )
+
+    async def test_journal_rollback_cannot_undo_history_commit(self):
+        self.r.unavailable(17, reason="getChat", code=403)
+        with store.transaction(self.path) as db:
+            db.execute("CREATE TRIGGER fail_journal BEFORE UPDATE ON source_incidents "
+                       "BEGIN SELECT RAISE(ROLLBACK,'fault'); END")
+        with self.assertLogs("news_hub.source_health", level="WARNING"):
+            await self.r.scan(17)
+        self.assertIn(17, self.r.checked)
+        self.assertIn(17, self.r.completed_scans)
+        self.assertFalse(self.r.transient_sources)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT synced FROM scans WHERE source='17'").fetchone()[0], 30)
+            self.assertEqual(db.execute("SELECT mid FROM jobs WHERE source='17'").fetchone()[0], 30)
+            db.execute("DROP TRIGGER fail_journal")
+        await self.r.scan(17)
+        self.assertEqual(self.summary()["incidents"][0]["outcome"], "recovered")
+
+    async def test_incomplete_history_on_start_and_after_access_loss(self):
+        self.pages[17] = []
+        await self.r.scan(17)
+        self.assertEqual(self.r.transient_sources, {17})
+        self.assertFalse(self.r.blocked)
+        self.assertEqual(self.summary()["incidents"][0]["reason"], "incompleteHistory")
+        self.pages[17] = [30, 10]
+        await self.r.scan(17)
+        self.assertEqual(self.summary()["incidents"][0]["outcome"], "recovered")
+        self.pages[17] = []
+        await self.r.scan(17)
+        self.assertIn(17, self.r.completed_scans)
+        self.r.unavailable(17, reason="getChatHistory", code=403)
+        await self.r.scan(17)
+        self.assertEqual(self.r.transient_sources, {17})
+        self.assertNotIn(17, self.r.checked)
+        self.assertIsNone(self.summary()["incidents"][0]["outcome"])
+        self.pages[17] = [30, 10]
+        await self.r.scan(17)
+        self.assertEqual(self.summary()["incidents"][0]["outcome"], "recovered")
+
+    async def test_affected_excludes_stale_ratings_and_restores_valid_reposts(self):
+        for cid in (17, 18):
+            await self.r.scan(cid)
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO ratings SELECT source,mid,'like',revision FROM posts")
+            db.execute("INSERT INTO origin_links VALUES('17',30,30,'18',30,30)")
+            self.assertEqual(source_health.affected(db, "17"), 0)
+            db.execute("INSERT INTO stale_examples VALUES('18',30,30)")
+            self.assertEqual(source_health.affected(db, "17"), 1)
+            self.assertEqual(source_health.affected(db, "18"), 0)
+            self.assertEqual([r["source"] for r in pilot.examples(db, True, 0, True)], ["17"])
+        self.r.revoke(17)
+        self.assertEqual(self.summary()["incidents"][0]["affected"], 1)
+
+    async def test_adjustments_count_only_unlabelled_rows_once(self):
+        await self.r.scan(17)
+        with store.transaction(self.path) as db:
+            db.execute("INSERT INTO posts VALUES('17',40,40,'',40,1)")
+            db.execute("INSERT INTO ratings VALUES('17',30,'like',30)")
+            for mid in (30, 40):
+                db.execute("INSERT INTO corrections VALUES('17',?,?,'tech')", (mid, mid))
+                db.execute("INSERT INTO ad_exceptions VALUES('17',?,?)", (mid, mid))
+        self.r.unavailable(17, reason="getChat", code=403)
+        report = self.summary()
+        self.assertEqual((report["affected"], report["adjustments"]), (1, 1))
+        await self.r.scan(17)
+        self.assertEqual(self.summary()["adjustments"], 0)

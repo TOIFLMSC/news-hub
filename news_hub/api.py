@@ -259,13 +259,12 @@ def create_app(path, revision, telegram=None):
 
     @app.post("/api/exclude")
     async def exclude(source: str):
+        tracked = False
         with store.transaction(path) as db:
             if tg:
                 cid = int(source)
-                if cid in tg.reader_state.active:
-                    with source_health.journal(path, db) as journal:
-                        source_health.record(journal, cid, "excluded", "exclude")
-                        source_health.finish(journal, cid, "excluded")
+                tracked = cid in tg.reader_state.active
+                count = source_health.snapshot(db, source) if tracked else None
             store.exclude(db, source)
             status = store.status(db)
         if tg:
@@ -276,6 +275,8 @@ def create_app(path, revision, telegram=None):
             tg.reader_state.invalidate_scan(cid)
             tg.reader_state.checked.discard(cid)
             tg.reader_state.due.pop(cid, None)
+            if tracked:
+                source_health.journal(path, cid, "excluded", "exclude", outcome="excluded", count=count)
         return status
 
     @app.post("/worker/claim")

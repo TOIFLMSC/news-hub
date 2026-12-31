@@ -13,7 +13,8 @@ const incidents=[
   {...issue,ended:started+120,outcome:"recovered"},
   {kind:"left",outcome:"left",reason:"leaveChat",retries:0,affected:0},
   {kind:"excluded",outcome:"excluded",reason:"exclude"},
-  {kind:"denied",outcome:"revoked",reason:"updateChatHasProtectedContent"}
+  {kind:"denied",outcome:"revoked",reason:"updateChatHasProtectedContent"},
+  {kind:"transient",outcome:"recovered",reason:"incompleteHistory",lastReason:"updateNewChat"}
 ];
 
 async function test(browser,width,height){
@@ -47,23 +48,29 @@ async function test(browser,width,height){
   const checkWidth=async()=>assert(await box.evaluate(el=>el.scrollWidth<=el.clientWidth));
   async function checkHistory(){
     await history.waitFor();
-    assert.match(await box.locator("[role=status]").innerText(),/подборка сохранена.*оценки новых постов на паузе/);
+    const note=await box.locator("[role=status]").innerText();
+    assert.match(note,/оценки новых постов на паузе до завершения проверок/);
+    assert.equal(note.includes("подборка сохранена"),status.samples>0);
     assert.equal(await rows.first().isVisible(),false);
     await history.locator("summary").click();
     assert.equal(await rows.count(),incidents.length);
-    assert.match(await history.innerText(),/Временно недоступны\s*2.*Доступ закрыт\s*1.*Затронуто примеров\s*16/s);
+    const text=await history.innerText();
+    assert.match(text,/Временно недоступны\s*2.*Доступ закрыт\s*1.*Затронуто оценок\s*16/s);
+    if(status.sourceHealth.adjustments)assert.match(text,/Правок без оценки\s*3/);
+    else assert.doesNotMatch(text,/Правок без оценки/);
     const messages=await rows.allTextContents();
     assert.match(messages[0],/Новости науки.*Временно недоступен.*историю канала.*getChatHistory.*Код 403/);
-    assert.match(messages[0],/Начало.*Длительность2 мин 0 сПовторов1Затронуто примеров8/);
+    assert.match(messages[0],/Начало.*Длительность2 мин 0 сПовторов1Затронуто оценок8/);
     assert.match(messages[1],/getChat.*Код 400.*getChatHistory.*Код 403/);
     assert.equal(await rows.nth(1).locator("b").first().innerText(),longName);
     assert.equal(await history.locator("img,script").count(),0);
     assert.match(messages[2],/Канал без названия.*Доступ закрыт.*заблокирован/);
     assert.doesNotMatch(messages[2],/Код null|undefined/);
     assert.match(messages[3],/Доступ восстановлен/);
-    assert.match(messages[4],/Выход из канала.*Повторов0Затронуто примеров0/);
+    assert.match(messages[4],/Выход из канала.*Повторов0Затронуто оценок0/);
     assert.match(messages[5],/Исключён из ленты/);
     assert.match(messages[6],/Доступ отозван/);
+    assert.match(messages[7],/Telegram вернул неполную историю канала.*Изменились сведения о канале.*updateNewChat/);
     assert.doesNotMatch(await history.innerText(),/undefined|NaN|Invalid Date/);
     await checkWidth();
   }
@@ -86,7 +93,7 @@ async function test(browser,width,height){
   assert.equal(await page.locator("#dialogTitle").innerText(),"Настройки");
   await click("#close");
   await click("#news");
-  status={samples:123,rankPaused:true,sourceHealth:{transient:2,denied:1,affected:16,incidents}};
+  status={samples:0,rankPaused:true,sourceHealth:{transient:2,denied:1,affected:16,adjustments:3,incidents}};
   await click("#pilotReport");
   await checkHistory();
   await click("#close");
