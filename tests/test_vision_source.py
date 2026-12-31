@@ -14,6 +14,17 @@ from news_hub.vision_source import Pick, Scope
 
 
 class Source(unittest.IsolatedAsyncioTestCase):
+    async def begin(self, **params):
+        from news_hub.recommendations import Begin, Pulse, Snapshot
+
+        state = await self.endpoints["pulse"](Pulse(state="running"))
+        version = state["version"]
+        await self.endpoints["examples"](
+            Snapshot(version=version, known=[], offset=0, topics=True, ads=True)
+        )
+        start = await self.endpoints["begin"](Begin(version=version, **params))
+        return version, start
+
     async def test_feed_follows_active_channels_without_extra_configuration(self):
         from news_hub.vision_source import Checks
 
@@ -70,19 +81,18 @@ class Source(unittest.IsolatedAsyncioTestCase):
                 db.execute("UPDATE sources SET excluded=0 WHERE id='101'")
 
     async def test_begin_freezes_only_prepared_posts_and_preserves_waiting(self):
-        from news_hub.recommendations import Begin, Pulse, Report, Run, Score, Scores
+        from news_hub.recommendations import Pulse, Report, Run, Score, Scores
 
         item = Pick(scope="feed", key=self.feed_key)
         stamp = json.loads((await self.get(item)).body)["stamp"]
         await self.get(item.model_copy(update={"stamp": stamp}))
         ready = {item.key: stamp}
         # Same message ID, other channel still waiting, and another key with no proof.
-        request = Begin(version=1, prepared=ready | {pilot.token("102", 2, 102): stamp})
-        start = await self.endpoints["begin"](request)
+        version, start = await self.begin(prepared=ready | {pilot.token("102", 2, 102): stamp})
         self.assertEqual(start["prepared"], [item.key])
         # Another reader of an unchanged original must not revoke this run.
         await self.get(item)
-        run = Run(version=1, run=start["run"])
+        run = Run(version=version, run=start["run"])
         with store.transaction(self.path) as db:
             store.ingest(db, "101", 3, 115, "later", 115, kind="channel")
         batch = await self.endpoints["claim"](run)
@@ -106,22 +116,22 @@ class Source(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM deferred_jobs").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM predictions").fetchone()[0], 1)
-        empty = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        version, empty = await self.begin(prepared={})
         self.assertEqual(empty["prepared"], [])
-        self.assertFalse((await self.endpoints["claim"](Run(version=1, run=empty["run"])))["items"])
+        self.assertFalse((await self.endpoints["claim"](Run(version=version, run=empty["run"])))["items"])
         with store.transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 4)
 
     async def test_aborted_lease_cannot_enter_an_unrelated_prepared_run(self):
-        from news_hub.recommendations import Begin, Run, Score, Scores
+        from news_hub.recommendations import Run, Score, Scores
 
-        first = await self.endpoints["begin"](Begin(version=1))
-        old = Run(version=1, run=first["run"])
+        version, first = await self.begin()
+        old = Run(version=version, run=first["run"])
         row = (await self.endpoints["claim"](old))["items"][0]
         self.endpoints["abort"](old)
-        start = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        version, start = await self.begin(prepared={})
         late = Score(lease=row["lease"], score=1.0, model="test", category="tech", event=row["key"])
-        result = self.endpoints["complete"](Scores(version=1, run=start["run"], items=[late]))
+        result = self.endpoints["complete"](Scores(version=version, run=start["run"], items=[late]))
         self.assertEqual(result["accepted"], 0)
 
     async def test_sharing_change_invalidates_post_and_reply_without_edit_date(self):
@@ -148,24 +158,24 @@ class Source(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             db.execute("UPDATE jobs SET pending=0,score=0.7")
             db.execute("UPDATE pilot SET requested=1")
-        start = await self.endpoints["begin"](Begin(version=1, prepared={}))
+        version, start = await self.begin(prepared={})
         await self.endpoints["publish"](
-            Report(version=1, run=start["run"], model="t", samples=0, elapsed=0, peak=0)
+            Report(version=version, run=start["run"], model="t", samples=0, elapsed=0, peak=0)
         )
         entries = (await self.listing(Scope(scope="feed")))["items"]
         self.assertEqual(sum(e["pending"] for e in entries), 4)
 
     async def test_prepared_publish_cannot_omit_stamps(self):
-        from news_hub.recommendations import Begin, Report
+        from news_hub.recommendations import Report
 
         item = Pick(scope="feed", key=self.feed_key)
         stamp = json.loads((await self.get(item)).body)["stamp"]
         await self.get(item.model_copy(update={"stamp": stamp}))
-        start = await self.endpoints["begin"](Begin(version=1, prepared={item.key: stamp}))
+        version, start = await self.begin(prepared={item.key: stamp})
         with store.transaction(self.path) as db:
             db.execute("""INSERT INTO staging SELECT source,mid,revision,1,0.5,'t','it','topic'
                           FROM posts JOIN workset USING(source,mid)""")
-        report = Report(version=1, run=start["run"], model="t", elapsed=2, peak=1, samples=0)
+        report = Report(version=version, run=start["run"], model="t", elapsed=2, peak=1, samples=0)
         self.assertEqual(await self.endpoints["publish"](report), {"contextsExpired": True})
 
     async def test_unsupported_media_stays_private_and_does_not_block_a_reply(self):
@@ -180,7 +190,7 @@ class Source(unittest.IsolatedAsyncioTestCase):
         self.r.chunk.assert_not_called()
 
     async def test_late_parent_removal_blocks_publication(self):
-        from news_hub.recommendations import Report, Version
+        from news_hub.recommendations import Report
         from news_hub.vision_source import Checks
 
         endpoints = self.endpoints
@@ -193,14 +203,14 @@ class Source(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await endpoints["validate"](check))["valid"], [])
         await self.get(item.model_copy(update={"stamp": fetched["stamp"]}))
         self.assertEqual((await endpoints["validate"](check))["valid"], [item.key])
-        state = await endpoints["begin"](Version(version=1))
+        version, state = await self.begin()
         self.assertEqual(state["vision"], 1)
         with store.transaction(self.path) as db:
             store.mark(db, "101", 1)
             db.execute("""INSERT INTO staging SELECT source,mid,revision,1,0.5,'t','it','topic'
                           FROM posts JOIN workset USING(source,mid)""")
         report = Report(
-            version=1, run=state["run"], model="t", elapsed=2, peak=1, samples=0, contexts=stamps
+            version=version, run=state["run"], model="t", elapsed=2, peak=1, samples=0, contexts=stamps
         )
         self.assertEqual(await endpoints["publish"](report), {"contextsExpired": True})
         with store.transaction(self.path) as db:

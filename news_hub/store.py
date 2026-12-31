@@ -8,7 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import pilot, promotions, vision_meter
+from . import pilot, promotions, source_health, vision_meter
 
 PHOTO_TTL = 48 * 3600
 
@@ -256,6 +256,7 @@ def migrate(path):
             raise ValueError("unsupported schema")
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + PROMPT_SCHEMA)
+        source_health.migrate(db)
         # Older writers can replace a correction without firing a DELETE trigger.
         # Legacy snapshots lack a verifiable target or the complete album membership.
         for table, field in (

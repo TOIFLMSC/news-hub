@@ -162,7 +162,10 @@ const portal=(()=>{
     function draw(){
       const n=input.value.length;
       dots.setAttribute("aria-label",n+" из 6 цифр");
-      Array.from(dots.children).forEach((dot,i)=>dot.classList.toggle("filled",i<n));
+      Array.from(dots.children).forEach((dot,i)=>{
+        dot.classList.toggle("filled",i<n);
+        dot.classList.toggle("current",i===n&&!keys.disabled);
+      });
     }
     function enter(key){
       if(keys.disabled||!form.isConnected)return;
@@ -172,8 +175,9 @@ const portal=(()=>{
       if(input.value.length===6)form.requestSubmit();
     }
     for(const digit of "1234567890")keys.append(button(digit,()=>enter(digit)));
-    const remove=button("⌫",()=>enter("Backspace"),"pinDelete");
+    const remove=button("",()=>enter("Backspace"),"pinDelete");
     remove.setAttribute("aria-label","Удалить последнюю цифру");
+    remove.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8l-7-8 7-8Z M11 9l6 6m0-6-6 6"/></svg>';
     keys.append(remove);
     form.append(input,dots,keys);
     form.onkeydown=e=>{

@@ -87,6 +87,19 @@ async function keypad(browser,width,height){
   const digit=n=>page.getByRole("button",{name:n,exact:true}).tap();
   const dots=page.locator(".pinDots .filled");
   await page.locator(".keypad").waitFor();
+  if(width===1280)await page.emulateMedia({colorScheme:"dark"});
+  const checkFocus=async index=>{
+    const form=page.locator("#gate form.keypad");
+    assert.equal(await form.evaluate(el=>getComputedStyle(el).outlineStyle),"none");
+    const current=page.locator(".pinDots span.current");
+    assert.equal(await current.count(),1);
+    assert.equal(await current.evaluate(el=>[...el.parentNode.children].indexOf(el)),index);
+    assert.ok(await current.evaluate(el=>el.offsetWidth>=28&&el.offsetHeight>=32));
+  };
+  await page.keyboard.press("Tab");
+  assert.ok(await page.locator(".keypad button:focus-visible").evaluate(el=>getComputedStyle(el).outlineStyle!=="none"));
+  await page.locator("form.keypad").focus();
+  await checkFocus(0);
   assert.equal(await page.locator(".pinDots span").count(),6);
   assert.equal(await page.locator("#gate input:visible").count(),0);
   const layout=await page.locator("#gate").evaluate(g=>({
@@ -97,13 +110,16 @@ async function keypad(browser,width,height){
   assert.ok(layout.size>=44);
   for(const n of "00567")await digit(n);
   assert.equal(await dots.count(),5);
+  await checkFocus(5);
   await page.getByRole("button",{name:"Удалить последнюю цифру"}).tap();
   assert.equal(await dots.count(),4);
+  await checkFocus(4);
   await digit("7");
   assert.equal(count("unlock"),0);
   await digit("9");
   await page.getByText("Неверный PIN. Попробуй ещё раз.").waitFor();
   assert.equal(await dots.count(),0);
+  await checkFocus(0);
   fail.set("unlock",0);
   for(const n of "005678")await digit(n);
   await page.getByText("Нет связи. Проверь подключение и повтори.").waitFor();
@@ -303,7 +319,7 @@ async function windowAccess(browser){
 (async()=>{
   const browser=await chromium.launch({channel:"chrome"});
   try{
-    for(const [w,h] of [[320,568],[390,844],[844,390],[820,1180],[1180,820]])await keypad(browser,w,h);
+    for(const [w,h] of [[1280,766],[320,568],[390,844],[844,390],[820,1180],[1180,820]])await keypad(browser,w,h);
     await windowAccess(browser);
     await resumeBoundary(browser);
     await stalledResume(browser);

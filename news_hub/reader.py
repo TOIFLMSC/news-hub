@@ -12,7 +12,7 @@ from heapq import nlargest
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, interactions, pilot, rich, store
+from . import albums, interactions, pilot, rich, source_health, store
 from .channel_access import can_analyze, can_export, can_process, track_private
 from .dialogs import Dialogs, forum_id, topic_summary
 from .forum_reads import ForumReads, published
@@ -327,6 +327,9 @@ class Reader:
         self.excluded = set()
         self.checked = set()
         self.blocked = set()
+        self.pending_checks = set()
+        self.pending_recovery_log = set()
+        self.access_epoch = {}
         self.left = set()
         self.completed_scans = set()
         self.scan_tokens = {}
@@ -337,6 +340,8 @@ class Reader:
 
     def start(self):
         self.reset_prompt_proofs()
+        for cid in self.active:
+            self.access_changed(cid)
         self.checked.clear()
         self.completed_scans.clear()
         self.scan_tokens.clear()
@@ -346,6 +351,8 @@ class Reader:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
             self.left = {int(r[0]) for r in db.execute("SELECT id FROM left_channels")}
+            blocked, self.pending_checks = source_health.restore(db, self.active)
+            self.blocked.update(blocked)
         for cid in self.left:
             self.chats.pop(cid, None)
             self.memberships.pop(cid, None)
@@ -506,7 +513,7 @@ class Reader:
         name = "Вы" if m.get("is_outgoing") else (author or {}).get("name")
         return ((name + " · " if name else "") + text)[:90]
 
-    def remember(self, c):
+    def remember(self, c, *, reason="getChat"):
         cid = c["id"]
         if cid in self.left:
             if channel(c) and c["type"].get("supergroup_id"):
@@ -574,14 +581,14 @@ class Reader:
         if not previous or any(
             previous.get(k) != self.chats[cid].get(k) for k in ("channel", "protected", "visibility")
         ):
-            self.check_protection(cid, invalidate=previous is not None)
+            self.check_protection(cid, invalidate=previous is not None, reason=reason)
 
     def change_visibility(self, cid, visibility):
         self.chats[cid]["visibility"] = visibility
         self.read_changed(cid)
-        self.check_protection(cid)
+        self.check_protection(cid, reason="updateSupergroup")
 
-    def check_protection(self, cid, *, invalidate=True):
+    def check_protection(self, cid, *, invalidate=True, reason="updateChatHasProtectedContent"):
         chat = self.chats.get(cid)
         if not chat:
             return
@@ -591,12 +598,13 @@ class Reader:
         if chat.get("protected"):
             self.forwards.revoke(cid)
         if chat.get("visibility") == "denied":
-            self.unavailable(cid)
+            denial = self.dialogs.denials.get(self.channel_groups.get(cid), "updateSupergroup")
+            self.unavailable(cid, reason=denial)
             return
         if getattr(self.tg, "state", None) != "ready" or cid not in self.active | self.excluded:
             return
         if chat.get("protected") and chat.get("visibility") == "public":
-            self.revoke(cid)
+            self.revoke(cid, reason=reason)
         else:
             if chat.get("visibility") in ("public", "private"):
                 with store.transaction(self.path) as db:
@@ -611,6 +619,7 @@ class Reader:
                                 (str(cid),),
                             )
             if invalidate:
+                self.access_changed(cid)
                 self.checked.discard(cid)
                 self.invalidate_scan(cid)
                 if cid in self.active:
@@ -631,7 +640,7 @@ class Reader:
             self.full.intersection_update({"main", "archive", *self.folders})
             self.warm_folders()
         if typ == "updateNewChat":
-            self.remember(e["chat"])
+            self.remember(e["chat"], reason=typ)
             self.origins.recheck(e["chat"]["id"])
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         if typ == "updateSupergroup":
@@ -715,6 +724,7 @@ class Reader:
                 self.read_changed(cid)
         if typ == "updateChatHasProtectedContent" and not c:
             self.pending_protection[cid] = e["has_protected_content"]
+            self.access_changed(cid)
             self.checked.discard(cid)
             self.invalidate_scan(cid)
             if cid in self.active:
@@ -741,10 +751,33 @@ class Reader:
         self.completed_scans.discard(cid)
         self.scan_tokens.pop(cid, None)
 
-    def unavailable(self, cid):
+    def access_changed(self, cid):
+        self.access_epoch[cid] = self.access_epoch.get(cid, 0) + 1
+
+    @property
+    def denied_sources(self):
+        return {
+            cid for cid in self.active & self.blocked
+            if self.chats.get(cid, {}).get("visibility") == "denied"
+            or cid in self.dialogs.banned.values()
+        }
+
+    @property
+    def transient_sources(self):
+        return self.active & (self.blocked | self.pending_checks) - self.denied_sources
+
+    def check_failed(self, cid, method, code):
+        # A failed initial scan can delay ranking even without a channel denial.
+        if cid in self.active and cid not in self.checked and cid not in self.blocked:
+            self.pending_checks.add(cid)
+            source_health.journal(self.path, cid, "transient", method, code, blocking=False)
+
+    def unavailable(self, cid, *, reason="unavailable", code=None):
         # Loss of access is reversible. Keep the subscription, queue and watermark.
+        self.access_changed(cid)
         self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.blocked.add(cid)
+        self.pending_checks.discard(cid)
         self.checked.discard(cid)
         self.invalidate_scan(cid)
         self.forwards.revoke(cid)
@@ -752,6 +785,8 @@ class Reader:
         self.content_versions[cid] = self.content_versions.get(cid, 0) + 1
         if cid in self.active:
             self.due[cid] = time.monotonic() + 300
+            kind = "denied" if cid in self.denied_sources else "transient"
+            source_health.journal(self.path, cid, kind, reason, code)
         src = str(cid)
         self.prompt_origins = {proof for proof in self.prompt_origins if proof[0] != src}
         if self.prompt_verified or self.prompt_retry:
@@ -773,7 +808,7 @@ class Reader:
                     "getChat", "getChatHistory", "getForumTopicHistory", "getMessage"
                 )
             ):
-                self.unavailable(chat_id)
+                self.unavailable(chat_id, reason=method, code=exc.code)
             raise
         if chat_id in self.dialogs.banned.values():
             raise TelegramError(403, channel_private=True)
@@ -868,16 +903,20 @@ class Reader:
         db.execute("UPDATE pilot SET requested=1,model=NULL,samples=0")
         store._refresh(db)
 
-    def revoke(self, cid):
+    def revoke(self, cid, *, reason="updateChatHasProtectedContent"):
+        was_active = cid in self.active
+        self.access_changed(cid)
         self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.forwards.revoke(cid)
         self.active.discard(cid)
+        self.pending_checks.discard(cid)
         self.excluded.add(cid)
         self.invalidate_scan(cid)
         self.checked.discard(cid)
         self.due.pop(cid, None)
         with store.transaction(self.path) as db:
             src = str(cid)
+            count = source_health.snapshot(db, src) if was_active else None
             store.suspend_private(db, src)
             store.exclude(db, src, temporary=True)
             db.execute(
@@ -893,11 +932,14 @@ class Reader:
                 (src,),
             )
             self.reset_predictions(db)
+        if was_active:
+            source_health.journal(self.path, cid, "denied", reason, outcome="revoked", count=count)
 
     def left_channel(self, cid):
         """Keep owner decisions, but remove content and stale access after a confirmed exit."""
         src = str(cid)
         with store.transaction(self.path) as db:
+            count = source_health.snapshot(db, src)
             store.exclude(db, src)
             db.execute("UPDATE sources SET excluded=0 WHERE id=?", (src,))
             db.execute("INSERT OR IGNORE INTO left_channels VALUES(?)", (src,))
@@ -915,6 +957,7 @@ class Reader:
             if opened == cid:
                 del self.views[window]
         self.read_changed(cid)
+        source_health.journal(self.path, cid, "left", "leaveChat", outcome="left", count=count)
 
     def restore_channel(self, cid):
         if cid in self.left:
@@ -1023,7 +1066,7 @@ class Reader:
             group = await self.call("getSupergroup", supergroup_id=gid)
         except TelegramError as exc:
             if exc.channel_private:
-                self.unavailable(cid)
+                self.unavailable(cid, reason="getSupergroup", code=exc.code)
             raise
         if group.get("id") != gid or version != self.content_versions.get(cid, 0):
             raise TelegramError(409)
@@ -1468,6 +1511,8 @@ class Reader:
                 await self.scan(cid)
             except TelegramError as exc:
                 if exc.code == 401:
+                    for source in self.checked:
+                        self.access_changed(source)
                     self.checked.clear()
                     self.completed_scans.clear()
                     self.scan_tokens.clear()
@@ -1479,11 +1524,27 @@ class Reader:
                     await asyncio.sleep(60)
             await asyncio.sleep(0.45)
 
+    async def scan_step(self, cid, token, method, request):
+        try:
+            return await request
+        except TelegramError as exc:
+            if self.scan_tokens.get(cid) is token:
+                self.check_failed(cid, method, exc.code)
+            raise
+
+    async def scan_history(self, cid, cursor):
+        msgs = await self.page(cid, cursor, limit=64)
+        if any(msg["chat_id"] != cid for msg in msgs):
+            raise TelegramError(409)
+        return await albums.complete_edges(
+            msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
+        )
+
     async def scan(self, cid):
         # A cached getChat alone cannot establish access to the history.
         self.completed_scans.discard(cid)
         token = self.scan_tokens[cid] = object()
-        chat = await self.chat(cid)
+        chat = await self.scan_step(cid, token, "getChat", self.chat(cid))
         if self.scan_tokens.get(cid) is not token:
             return
         src = str(cid)
@@ -1496,7 +1557,7 @@ class Reader:
                     "SELECT 1 FROM private_posts WHERE source=? LIMIT 1", (src,)
                 ).fetchone()
             if pending or self.chats[cid].get("protected"):
-                await self.confirm_visibility(cid)
+                await self.scan_step(cid, token, "getSupergroup", self.confirm_visibility(cid))
                 if self.chats[cid].get("visibility") is None:
                     return
         if self.scan_tokens.get(cid) is not token:
@@ -1507,12 +1568,29 @@ class Reader:
                 "SELECT cursor,high,synced FROM scans WHERE source=?", (src,)
             ).fetchone()
         scan_start = (cursor, high, synced)
-        msgs = await self.page(cid, cursor, limit=64)
-        msgs = await albums.complete_edges(
-            msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
-        )
+        msgs = await self.scan_step(cid, token, "getChatHistory", self.scan_history(cid, cursor))
+        latest = (chat.get("last_message") or {}).get("id", 0)
+        missing_head = False
+        if cursor and not msgs and cid not in self.checked:
+            # A cached cursor can outlive access. Verify the head, then retry the
+            # same page. A verified empty tail or the anchor alone ends the scan.
+            if self.scan_tokens.get(cid) is not token:
+                return
+            head = await self.scan_step(cid, token, "getChatHistory", self.scan_history(cid, 0))
+            if self.scan_tokens.get(cid) is not token:
+                return
+            missing_head = latest > max((msg["id"] for msg in head), default=0)
+            if not missing_head:
+                msgs = await self.scan_step(
+                    cid, token, "getChatHistory", self.scan_history(cid, cursor)
+                )
+                # The head can already include the missing interval even if the
+                # repeated cursor lookup returns an empty tail.
+                merged = {msg["id"]: msg for msg in head if msg["id"] < cursor}
+                merged.update((msg["id"], msg) for msg in msgs)
+                msgs = [merged[mid] for mid in sorted(merged, reverse=True)]
         if any(msg.get("can_be_saved") is False for msg in msgs):
-            await self.confirm_visibility(cid)
+            await self.scan_step(cid, token, "getSupergroup", self.confirm_visibility(cid))
             if self.chats[cid].get("visibility") is None:
                 return
         if (
@@ -1537,32 +1615,45 @@ class Reader:
             if not row or not store.room(db, self.path):
                 return
             stop = max(row[0] or 0, boundary, synced)
-            latest = (chat.get("last_message") or {}).get("id", 0)
-            if not cursor and latest > max(stop, high):
-                # The first page does not yet cover the known head of history.
-                # Keep the old watermark and retry, even if TDLib returned [].
+            incomplete = missing_head or not cursor and (
+                latest > max(stop, high) or (latest and not msgs and cid not in self.checked)
+            )
+            if incomplete:
+                # An empty cached page cannot confirm access to a known head.
                 self.due[cid] = time.monotonic() + 15
-                return
-            self.blocked.discard(cid)
-            store.read_to(db, src, boundary)
-            for parts in albums.groups(msgs):
-                if not all(can_process(self, x) and x["chat_id"] == cid for x in parts):
-                    continue
-                if parts[-1]["id"] > stop:
-                    original(db, parts, protected=self.chats[cid].get("protected", False))
-                else:
-                    # Learn edges of already queued posts on the next ordinary scan.
-                    remember_reply(db, parts)
-            store.compact(db, src)
-            if low <= stop:
-                db.execute(
-                    "UPDATE scans SET cursor=0,high=0,synced=? WHERE source=?",
-                    (max(high, synced), src),
-                )
             else:
-                db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
-                self.due[cid] = time.monotonic()
+                restored = cid in self.blocked or cid in self.pending_checks
+                self.blocked.discard(cid)
+                store.read_to(db, src, boundary)
+                for parts in albums.groups(msgs):
+                    if not all(can_process(self, x) and x["chat_id"] == cid for x in parts):
+                        continue
+                    if parts[-1]["id"] > stop:
+                        original(db, parts, protected=self.chats[cid].get("protected", False))
+                    else:
+                        # Learn edges of already queued posts on the next ordinary scan.
+                        remember_reply(db, parts)
+                store.compact(db, src)
+                if low <= stop:
+                    db.execute(
+                        "UPDATE scans SET cursor=0,high=0,synced=? WHERE source=?",
+                        (max(high, synced), src),
+                    )
+                else:
+                    db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
+                    self.due[cid] = time.monotonic()
+        if incomplete:
+            self.check_failed(cid, "incompleteHistory", None)
+            return
+        if restored:
+            self.pending_checks.discard(cid)
+            self.access_changed(cid)
+            self.pending_recovery_log.add(cid)
         self.checked.add(cid)
+        if cid in self.pending_recovery_log and source_health.journal(
+            self.path, cid, outcome="recovered"
+        ):
+            self.pending_recovery_log.discard(cid)
         from .feed_reads import flush
 
         # A new impression need only verify its target, even during a long initial scan.
@@ -1588,6 +1679,7 @@ class Reader:
         fresh = {}
         meta = {}
         proofs = {}
+        edited = {}
         processed = 0
         for r in rows:
             if semantic and len(fresh) >= 16:
@@ -1598,13 +1690,23 @@ class Reader:
                 key = pilot.token(key, r["context_stamp"])
             cid = int(r["source"])
             chat = self.chats.get(cid)
+            if (
+                cid in self.left or cid in self.blocked or cid in self.pending_checks
+                or cid in self.dialogs.banned.values()
+            ):
+                continue
+            if r["excluded"] and (not chat or key not in known):
+                continue
             if chat and not can_analyze(self, cid):
                 continue
             if r["private"] and (not chat or chat.get("visibility") != "private"):
                 continue
             if not semantic and (not chat or r["label"] in ("repeat", "style", "ad")):
                 continue
-            proofs[key] = cid, self.content_versions.get(cid, 0), cid in self.checked
+            proofs[key] = (
+                cid, self.content_versions.get(cid, 0), cid in self.checked,
+                self.access_epoch.get(cid, 0),
+            )
             keys[key] = r["label"]
             meta[key] = pilot.identity(r)
             meta[key]["key"] = key
@@ -1618,10 +1720,20 @@ class Reader:
                 continue
             try:
                 m = await self.message(int(r["source"]), r["mid"])
+                if m.get("chat_id") != cid or m.get("id") != r["mid"]:
+                    continue
                 parts = await self.parts(m)
-                if max(p.get("edit_date") or p["date"] for p in parts) == r["revision"] and all(
+                if not parts or parts[-1]["id"] != r["mid"] or not all(
                     p["chat_id"] == int(r["source"]) and can_process(self, p) for p in parts
                 ):
+                    continue
+                revision = max(p.get("edit_date") or p["date"] for p in parts)
+                if revision > r["revision"] and any(p.get("edit_date") == revision for p in parts):
+                    if parts[0]["date"] == r["published"] and all(
+                        albums.key(p) == albums.key(m) for p in parts
+                    ):
+                        edited[key] = r, [p["id"] for p in parts], bool(albums.key(m))
+                elif revision == r["revision"]:
                     text = combined(parts)
                     if r["context_stamp"]:
                         if not self.cloud or interactions.message_stamp(parts) != r["context_stamp"]:
@@ -1635,9 +1747,10 @@ class Reader:
                 continue
         # An update while fetching a later example can invalidate every earlier
         # label, metadata record and body from the same source.
-        for key, (cid, proof, checked) in proofs.items():
+        for key, (cid, proof, checked, epoch) in proofs.items():
             if (
                 self.content_versions.get(cid, 0) != proof
+                or self.access_epoch.get(cid, 0) != epoch
                 or (checked and cid not in self.checked)
                 or cid in self.blocked
                 or (cid in self.chats and not can_analyze(self, cid))
@@ -1645,6 +1758,17 @@ class Reader:
                 keys.pop(key)
                 meta.pop(key)
                 fresh.pop(key, None)
+                edited.pop(key, None)
+        if edited:
+            with store.transaction(self.path) as db:
+                if pilot.config(db)["version"] == version and self.tg.state == "ready":
+                    for key, (row, parts, album) in edited.items():
+                        cid = int(row["source"])
+                        if cid not in self.active or cid not in self.checked:
+                            continue
+                        if pilot.mark_stale(db, row, parts, album):
+                            keys.pop(key)
+                            meta.pop(key)
         if semantic:
             return {
                 "version": version,

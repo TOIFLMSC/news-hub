@@ -168,7 +168,7 @@ def main():
             now = time.time()
             due = now - (state["completed"] or 0) >= interval
             changed = last_version != state["version"]
-            if now >= retry and (
+            if now >= retry and not state.get("rankPaused") and (
                 state["requested"]
                 or state.get("cloudReady")
                 or (

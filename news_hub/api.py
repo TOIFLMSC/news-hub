@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import categorization, cloud, feed_reads, recommendations, store
+from . import categorization, cloud, feed_reads, recommendations, source_health, store
 from .channel_access import can_analyze, can_process
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
@@ -250,6 +250,8 @@ def create_app(path, revision, telegram=None):
                 tg
                 and db.execute("SELECT 1 FROM sources WHERE active AND id=?", (source,)).fetchone()
             ):
+                if int(source) not in tg.reader_state.active:
+                    tg.reader_state.access_changed(int(source))
                 tg.reader_state.active.add(int(source))
                 tg.reader_state.excluded.discard(int(source))
                 tg.reader_state.due[int(source)] = 0
@@ -257,15 +259,25 @@ def create_app(path, revision, telegram=None):
 
     @app.post("/api/exclude")
     async def exclude(source: str):
+        tracked = False
         with store.transaction(path) as db:
             if tg:
-                tg.reader_state.active.discard(int(source))
-                tg.reader_state.excluded.add(int(source))
-                tg.reader_state.invalidate_scan(int(source))
-                tg.reader_state.checked.discard(int(source))
-                tg.reader_state.due.pop(int(source), None)
+                cid = int(source)
+                tracked = cid in tg.reader_state.active
+                count = source_health.snapshot(db, source) if tracked else None
             store.exclude(db, source)
-            return store.status(db)
+            status = store.status(db)
+        if tg:
+            tg.reader_state.access_changed(cid)
+            tg.reader_state.active.discard(cid)
+            tg.reader_state.pending_checks.discard(cid)
+            tg.reader_state.excluded.add(cid)
+            tg.reader_state.invalidate_scan(cid)
+            tg.reader_state.checked.discard(cid)
+            tg.reader_state.due.pop(cid, None)
+            if tracked:
+                source_health.journal(path, cid, "excluded", "exclude", outcome="excluded", count=count)
+        return status
 
     @app.post("/worker/claim")
     async def claim():

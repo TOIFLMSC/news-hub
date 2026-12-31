@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from deploy import adapter
 from news_hub import handoff, pilot, store
 from news_hub.api import create_app
-from news_hub.recommendations import Begin, Pulse, Report, Run, Score, Scores
+from news_hub.recommendations import Begin, Pulse, Report, Run, Score, Scores, Snapshot
 
 
 class Handoff(unittest.IsolatedAsyncioTestCase):
@@ -235,11 +235,21 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                 return app, r, api
 
             app, reader, api = service("old")
+
+            async def sync():
+                state = await api["pulse"](Pulse(state="running"))
+                with store.transaction(path) as db:
+                    known = pilot.manifest(db)
+                await api["examples"](
+                    Snapshot(version=state["version"], known=known, offset=0, topics=True, ads=True)
+                )
+                return state
+
             async with app.router.lifespan_context(app):
                 reader.checked.add(17)
-                old = await api["pulse"](Pulse())
-                before = await api["begin"](Begin(version=version))
-                run = Run(version=version, run=before["run"])
+                old = await sync()
+                before = await api["begin"](Begin(version=old["version"]))
+                run = Run(version=old["version"], run=before["run"])
                 batch = await api["claim"](run)
                 self.assertEqual(len(batch["items"]), 2)
                 score = Score(
@@ -267,7 +277,10 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                 async with app.router.lifespan_context(app):
                     current = await api["pulse"](Pulse())
                     self.assertNotEqual(old["generation"], current["generation"])
-                    self.assertTrue(current["requested"])
+                    self.assertTrue(current["rankPaused"])
+                    self.assertFalse(current["requested"])
+                    with store.transaction(path) as db:
+                        self.assertTrue(pilot.config(db)["requested"])
                     with self.assertRaises(HTTPException):
                         await api["claim"](run)
                     with store.transaction(path) as db:
@@ -289,28 +302,18 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
                         continue
                     # A healthy server can still have zero synced channels.
                     self.assertTrue(current["warming"])
-                    partial = await api["begin"](Begin(version=version, prepared={}))
-                    result = await api["publish"](
-                        Report(
-                            version=version,
-                            run=partial["run"],
-                            model="test",
-                            samples=1,
-                            elapsed=0,
-                            peak=0,
-                        )
-                    )
-                    self.assertIsNone(result["cleanup"])
+                    with self.assertRaises(HTTPException):
+                        await api["begin"](Begin(version=version, prepared={}))
                     reader.checked.add(17)
                     reader.completed_scans.add(17)
-                    fresh = await api["pulse"](Pulse())
+                    fresh = await sync()
                     self.assertFalse(fresh["warming"])
                     self.assertEqual(fresh["queued"], 2)
                     manifest = await api["begin"](
-                        Begin(version=version, prepared={}, generation=fresh["generation"])
+                        Begin(version=fresh["version"], prepared={}, generation=fresh["generation"])
                     )
                     report = Report(
-                        version=version,
+                        version=fresh["version"],
                         run=manifest["run"],
                         model="test",
                         samples=1,

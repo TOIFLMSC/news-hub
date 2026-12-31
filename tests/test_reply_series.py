@@ -488,7 +488,8 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO workset SELECT source,mid FROM jobs WHERE mid BETWEEN 2 AND 7")
             db.execute("INSERT INTO ad_flags VALUES('101',4)")
             db.execute("INSERT INTO album_parts VALUES('101',1,2)")
-            original(db, [message(7, 1)])
+            # Only change the reply target. A new timestamp would edit the frozen job.
+            original(db, [dict(message(7, 1), date=self.rows[7]["date"])])
             items = store.claim(db, semantic=True, frozen=True)["items"]
             self.assertEqual(len(items), 6)
             self.assertNotIn("topicParent", items[0])

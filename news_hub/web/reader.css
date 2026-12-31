@@ -759,6 +759,17 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
 .pilotBody .primary{width:100%;margin:10px 0 2px}
 .pilotBody details{margin-top:10px;border-top:1px solid var(--line);padding:10px 0}
 .pilotBody summary,.cutoff button{cursor:pointer;color:var(--blue)}
+.sourceHealth{overflow-wrap:anywhere}
+.sourceHealth summary{min-height:44px;padding:10px 0}
+.sourceIncident{border-top:1px solid var(--line);padding:10px 0}
+.sourceIncident p{margin:4px 0}
+.sourceIncident .statRow{padding:2px 0}
+@media(max-width:360px){
+  #picker:has(.sourceHealthBody) .dialogBar{padding-inline:8px;gap:4px}
+  #picker:has(.sourceHealthBody) #dialogTitle{font-size:15px;white-space:normal}
+  .sourceHealthBody{padding-inline:12px}
+  .sourceHealthBody .budgetLine{font-size:14px}
+}
 .categorization{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .categorization p{margin:4px 0 10px}
 .categorization .statRow b{min-width:0}

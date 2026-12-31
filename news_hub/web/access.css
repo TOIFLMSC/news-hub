@@ -7,16 +7,32 @@
 #gate .signinStep{margin:-20px 0 24px;text-align:center;font-size:14px;color:var(--ink)}
 #gate .credentials{grid-template-columns:minmax(0,1fr)}
 #gate .enter:disabled{opacity:.65;cursor:progress}
-#gate .keypad{--key-size:clamp(44px,9dvh,72px);--key-gap:clamp(8px,1.7dvh,16px);gap:var(--key-gap);text-align:center}
+#gate .keypad{
+  --key-size:clamp(44px,9dvh,72px);--key-gap:clamp(8px,1.7dvh,16px);
+  --pin-accent:#096bc0;--pin-bg:#dfeaf3;--pin-ring:#849bb0;
+  gap:var(--key-gap);text-align:center;
+}
+#gate form.keypad:focus-visible{outline:none}
 #gate .keypad fieldset{display:grid;grid-template-columns:repeat(3,var(--key-size));gap:var(--key-gap) clamp(16px,5vw,28px);justify-content:center;margin:0;padding:0;border:0;min-width:0}
 #gate .keypad button{height:var(--key-size);padding:0;border-radius:50%;background:var(--surface);font-size:clamp(24px,4dvh,32px);font-weight:500;touch-action:manipulation;user-select:none;-webkit-tap-highlight-color:transparent}
 #gate .keypad button:nth-child(10){grid-column:2}
-#gate .keypad .pinDelete{background:transparent;font-size:24px;color:inherit}
+#gate .keypad .pinDelete{display:grid;place-items:center;background:transparent}
+#gate .pinDelete svg{width:26px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 #gate .keypad button:active{background:#096bc0;color:#fff}
-#gate .keypad button:focus-visible{outline:2px solid #2583d7;outline-offset:2px}
-#gate .pinDots{display:flex;gap:14px;justify-content:center;margin:0 0 10px}
-#gate .pinDots span{width:12px;height:12px;border-radius:50%;border:2px solid #2583d7}
-#gate .pinDots .filled{background:#2583d7}
+#gate .keypad button:focus-visible{outline:2px solid var(--pin-accent);outline-offset:2px}
+#gate .pinDots{
+  --pin-width:clamp(36px,5dvh,40px);
+  --pin-height:clamp(44px,6dvh,46px);
+  display:flex;gap:clamp(7px,1dvh,8px);justify-content:center;margin-bottom:4px;
+}
+#gate .pinDots span{
+  display:grid;place-items:center;width:var(--pin-width);height:var(--pin-height);
+  border:2px solid transparent;border-radius:9px;background:var(--pin-bg);
+}
+#gate .pinDots span::before{content:"";width:8px;height:8px;border:1.5px solid var(--pin-ring);border-radius:50%}
+#gate .pinDots .current{border-color:var(--pin-accent);background:var(--surface)}
+#gate .pinDots .current::before{width:14px;height:3px;border:0;border-radius:2px;background:var(--pin-accent)}
+#gate .pinDots .filled::before{width:11px;height:11px;border:0;background:currentColor}
 #gate .keypad .issue{display:block;min-height:2.6em;line-height:1.3}
 @media(max-height:520px) and (orientation:landscape){
   #gate section:has(.keypad){display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto;column-gap:24px;width:min(100%,560px)}
@@ -24,6 +40,7 @@
   #gate section:has(.keypad)>h1{align-self:start;margin:10px 0 0}
   #gate section:has(.keypad)>.signinStep{margin:0}
   #gate .keypad{grid-column:2;grid-row:1/4}
+  #gate .pinDots{--pin-width:clamp(28px,7.5dvh,36px);--pin-height:clamp(32px,8.5dvh,44px)}
 }
 @media(max-height:620px){
   .locked #gate:has(.keypad){padding-block:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom))}
@@ -49,6 +66,7 @@
 .public #pilotReport{display:none!important}
 @media(prefers-color-scheme:dark){
   .locked #gate{background:#101c29;color:#e5f2fc;--surface:#1c2d40;--border:#34485f}
+  #gate .keypad{--pin-accent:#79c8ff;--pin-bg:#203448;--pin-ring:#7895ae}
   #gate .alternate{color:#79c8ff}
   #gate .signinStep{color:#abc4d7}
   .credentials .issue{color:#ff828c}

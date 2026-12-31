@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS workset(
 CREATE TABLE IF NOT EXISTS deferred_jobs(
  source TEXT,mid INTEGER,PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
+-- Keep the decision when Telegram can only supply a newer version of its text.
+CREATE TABLE IF NOT EXISTS stale_examples(
+ source TEXT,mid INTEGER,revision INTEGER,PRIMARY KEY(source,mid,revision),
+ FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS tags(
  source TEXT,mid INTEGER,media INTEGER,PRIMARY KEY(source,mid),
  FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE);
@@ -258,11 +262,30 @@ def stats(db):
     return result
 
 
-def examples(db, topics, offset, ads=False):
-    return db.execute(
-        """SELECT p.*,r.label,t.media,s.active,c.category topic,
-      x.stamp AS context_stamp,x.data AS context_data,
-      b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad,priv.mid IS NOT NULL private FROM posts p
+def mark_stale(db, row, parts, album):
+    """Retire only the verified original, including its full stored album."""
+    address = row["source"], row["mid"]
+    stored = [
+        r[0] for r in db.execute(
+            "SELECT part FROM album_parts WHERE source=? AND mid=? ORDER BY part", address
+        )
+    ]
+    if bool(stored) != album or (stored or [row["mid"]]) != parts:
+        return False
+    changed = db.execute(
+        """INSERT OR IGNORE INTO stale_examples
+           SELECT p.source,p.mid,p.revision FROM posts p JOIN sources s ON s.id=p.source
+           LEFT JOIN private_posts x USING(source,mid)
+           WHERE (p.source,p.mid,p.revision,p.published)=(?,?,?,?)
+           AND s.active AND NOT s.excluded AND x.suspended IS NOT 1""",
+        (*address, row["revision"], row["published"]),
+    ).rowcount
+    if changed:
+        db.execute("UPDATE pilot SET requested=1")
+    return bool(changed)
+
+
+EXAMPLE_ROWS = """FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
       LEFT JOIN private_posts priv USING(source,mid)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
@@ -271,15 +294,37 @@ def examples(db, topics, offset, ads=False):
       LEFT JOIN origin_context x ON (p.source,p.mid,p.revision)=(x.source,x.mid,x.revision)
         AND x.created>unixepoch()-172800
       WHERE priv.suspended IS NOT 1 AND (? OR r.label IS NOT 'ad')
+        AND (s.active OR s.excluded)
+        AND NOT EXISTS(SELECT 1 FROM left_channels WHERE id=p.source)
+        AND NOT EXISTS(SELECT 1 FROM stale_examples v
+          WHERE (v.source,v.mid,v.revision)=(p.source,p.mid,p.revision))
         AND NOT EXISTS(SELECT 1 FROM origin_links l JOIN ratings o
           ON (l.target,l.original,l.target_revision)=(o.source,o.mid,o.revision)
           JOIN sources z ON z.id=o.source WHERE z.active AND NOT z.excluded
           AND NOT EXISTS(SELECT 1 FROM private_posts v
             WHERE (v.source,v.mid)=(o.source,o.mid) AND v.suspended)
+          AND NOT EXISTS(SELECT 1 FROM stale_examples v
+            WHERE (v.source,v.mid,v.revision)=(o.source,o.mid,o.revision))
           AND o.label='like' AND r.label='like'
           AND (l.source,l.mid,l.revision)=(p.source,p.mid,p.revision))
         AND (r.label IS NOT NULL OR (? AND c.category IS NOT NULL) OR (? AND e.mid IS NOT NULL))
-      ORDER BY p.source,p.mid LIMIT 256 OFFSET ?""",
+      """
+
+
+def example_counts(db, sources):
+    return tuple(db.execute(
+        "SELECT count(r.label), count(*)-count(r.label) " + EXAMPLE_ROWS
+        + " AND p.source IN (SELECT value FROM json_each(?))",
+        (True, True, True, json.dumps(sorted(sources))),
+    ).fetchone())
+
+
+def examples(db, topics, offset, ads=False):
+    return db.execute(
+        """SELECT p.*,r.label,t.media,s.active,s.excluded,c.category topic,
+      x.stamp AS context_stamp,x.data AS context_data,
+      b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad,priv.mid IS NOT NULL private """
+        + EXAMPLE_ROWS + " ORDER BY p.source,p.mid LIMIT 256 OFFSET ?",
         (ads, topics, ads, offset),
     ).fetchall()
 
