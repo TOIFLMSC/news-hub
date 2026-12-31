@@ -18,7 +18,8 @@ def profile(db, reader):
     """Use the same revision, suspension and repost rules as the desktop snapshot."""
     expected = {}
     waiting = set()
-    denied = reader.denied_sources
+    cleanup_pending = False
+    denied = reader.denied_sources | set(reader.dialogs.banned.values())
     offset = 0
     while True:
         rows = pilot.examples(db, True, offset, True)
@@ -33,6 +34,10 @@ def profile(db, reader):
             )
             if row["excluded"]:
                 if not permitted:
+                    # The desktop owns the only copy of a manually excluded
+                    # example. Missing chat metadata is not proof of revocation.
+                    if chat.get("visibility") != "denied":
+                        cleanup_pending = True
                     continue
             elif (
                 cid not in reader.active or cid not in reader.checked
@@ -48,7 +53,7 @@ def profile(db, reader):
                 row["broad"], row["not_ad"], row["media"], row["private"], row["excluded"],
             )
         if len(rows) < 256:
-            return expected, waiting
+            return expected, waiting, cleanup_pending
         offset += len(rows)
 
 
@@ -81,11 +86,11 @@ class RankGuard:
         return time.monotonic() < self.retry_at and bool(self.missing & expected.keys())
 
     def paused(self, db):
-        expected, waiting = profile(db, self.reader)
+        expected, waiting, _ = profile(db, self.reader)
         return bool(waiting) or self.delayed(expected)
 
     def pulse(self, db, status, state):
-        expected, waiting = profile(db, self.reader)
+        expected, waiting, _ = profile(db, self.reader)
         paused = bool(waiting) or self.delayed(expected)
         status["rankPaused"] = paused
         # Remember a skipped pass even when the affected channels have no jobs.
@@ -148,10 +153,11 @@ class RankGuard:
         snap.offset = None
 
     def check(self, db, snap):
-        expected, waiting = profile(db, self.reader)
+        expected, waiting, cleanup_pending = profile(db, self.reader)
         if waiting or expected != snap.expected:
             self.retry = True
             raise changed()
+        return not cleanup_pending
 
     def begin(self, db, item):
         snap = self.snapshot
@@ -161,7 +167,7 @@ class RankGuard:
             self.check(db, snap)
             return snap
         # Legacy direct runs without a snapshot can only rank an empty profile.
-        expected, waiting = profile(db, self.reader)
+        expected, waiting, _ = profile(db, self.reader)
         if expected or waiting or snap:
             raise changed()
         return Snapshot(item.version, expected, ticket=item.version)
@@ -170,13 +176,13 @@ class RankGuard:
         self.running = (run, snap)
         self.snapshot = None
 
-    def current(self, db, item):
-        snap = self.running[1]
-        self.check(db, snap)
-        return snap
+    def current(self, db):
+        return self.check(db, self.running[1])
 
     def publish(self, db, item):
-        snap = self.current(db, item)
+        can_cleanup = self.current(db)
+        snap = self.running[1]
         if snap.ticket != snap.version and item.samples != snap.samples:
             self.retry = True
             raise changed()
+        return can_cleanup

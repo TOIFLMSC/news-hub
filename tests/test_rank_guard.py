@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
-from news_hub import desktop, pilot, store
+from news_hub import desktop, handoff, pilot, store
 from news_hub.api import create_app
 from news_hub.recommendations import Begin, Pulse, Report, Run, Snapshot
 from news_hub.telegram import TelegramError
@@ -239,6 +239,47 @@ class RankGuard(unittest.IsolatedAsyncioTestCase):
         state = await self.pulse("running")
         self.assertEqual(len((await self.snapshot(state))["labels"]), 128)
         await self.begin(state)
+
+    async def test_excluded_cache_survives_restart_until_access_is_known(self):
+        with store.transaction(self.path) as db:
+            store.exclude(db, "18")
+            known = pilot.manifest(db)
+        self.start()
+        self.reader.tg.background = lambda job: job.close()
+        self.reader.start()
+        self.reader.checked.update(self.reader.active)
+        self.reader.completed_scans.update(self.reader.active)
+        self.reader.chats.update({cid: {"channel": True} for cid in self.reader.active})
+        key = pilot.token("18", 1, 1)
+
+        async def publish():
+            state = await self.pulse("running")
+            self.assertFalse(state["warming"])
+            self.assertFalse(state["rankPaused"])
+            page = await self.snapshot(state, known)
+            manifest = await self.begin(state)
+            result = await self.api["publish"](Report(
+                version=state["version"], run=manifest["run"], samples=len(page["labels"]),
+                model="new", elapsed=1, peak=0,
+            ))
+            return page, handoff.can_prune(state, manifest, result)
+
+        page, prune = await publish()
+        self.assertNotIn(key, page["labels"])
+        self.assertFalse(prune)
+        self.reader.chats[18] = {"channel": True, "visibility": "public"}
+        page, prune = await publish()
+        self.assertEqual(page["labels"][key], "like")
+        self.assertTrue(prune)
+        self.reader.dialogs.banned[42] = 18
+        page, prune = await publish()
+        self.assertNotIn(key, page["labels"])
+        self.assertTrue(prune)
+        self.reader.dialogs.banned.clear()
+        self.reader.left_channel(18)
+        page, prune = await publish()
+        self.assertNotIn(key, page["labels"])
+        self.assertTrue(prune)
 
     async def test_no_interval_or_cleanup_process_for_paused_corrections(self):
         with store.transaction(self.path) as db:

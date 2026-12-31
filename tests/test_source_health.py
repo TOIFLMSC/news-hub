@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from news_hub import pilot, source_health, store
+from news_hub import albums, pilot, source_health, store
 from news_hub.api import create_app
 from news_hub.reader import Reader
 from news_hub.telegram import TelegramError
@@ -315,6 +315,100 @@ class SourceHealth(unittest.IsolatedAsyncioTestCase):
         self.pages[17] = [30, 10]
         await self.r.scan(17)
         self.assertEqual(self.summary()["incidents"][0]["outcome"], "recovered")
+
+    async def test_empty_continuation_after_access_loss_preserves_cursor_until_fresh_history(self):
+        self.pages[17] = [30]
+        await self.r.scan(17)
+        self.failures["getChatHistory", 17] = TelegramError(403)
+        with self.assertRaises(TelegramError):
+            await self.r.scan(17)
+        self.failures.clear()
+        self.pages[17] = []
+        await self.r.scan(17)
+        self.assertEqual(self.r.transient_sources, {17})
+        self.assertNotIn(17, self.r.checked)
+        self.assertNotIn(17, self.r.completed_scans)
+        self.assertIsNone(self.summary()["incidents"][0]["ended"])
+        with store.transaction(self.path) as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT cursor,high,synced FROM scans WHERE source='17'"
+            ).fetchone()), (30, 30, 0))
+
+        pages = iter([[], [30], [20, 10]])
+        anchors = []
+
+        def restored(method, **args):
+            if method == "getChatHistory":
+                anchors.append(args["from_message_id"])
+                return {"messages": [message(17, mid) for mid in next(pages)]}
+            return self.rpc(method, **args)
+
+        self.tg.call.side_effect = restored
+        await self.r.scan(17)
+        self.assertEqual(anchors, [30, 0, 30])
+        self.assertEqual(self.r.completed_scans, {17})
+        self.assertFalse(self.r.transient_sources)
+        self.assertEqual(self.summary()["incidents"][0]["outcome"], "recovered")
+        with store.transaction(self.path) as db:
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT mid FROM jobs WHERE source='17' ORDER BY mid"
+            )], [20, 30])
+
+    async def test_empty_end_and_single_anchor_are_valid_with_history_proof(self):
+        for cid in (17, 18, 19):
+            self.pages[cid] = [30]
+            await self.r.scan(cid)
+        self.pages[17] = []
+        await self.r.scan(17)
+        self.r.unavailable(18, reason="getChatHistory", code=403)
+        await self.r.scan(18)
+        self.r.unavailable(19, reason="getChatHistory", code=403)
+        pages = iter([[], [30], []])
+        self.tg.call.side_effect = lambda method, **args: (
+            {"messages": [message(19, mid) for mid in next(pages)]}
+            if method == "getChatHistory" else self.rpc(method, **args)
+        )
+        await self.r.scan(19)
+        self.assertEqual(self.r.completed_scans, {17, 18, 19})
+        self.assertFalse(self.r.transient_sources)
+        self.assertTrue(all(row["outcome"] == "recovered" for row in self.summary()["incidents"]))
+
+    async def test_head_with_older_messages_keeps_them_if_second_page_is_empty(self):
+        self.pages[17] = [30]
+        await self.r.scan(17)
+        self.r.unavailable(17, reason="getChatHistory", code=403)
+        pages = iter([[], [30, 20, 10], []])
+        self.tg.call.side_effect = lambda method, **args: (
+            {"messages": [message(17, mid) for mid in next(pages)]}
+            if method == "getChatHistory" else self.rpc(method, **args)
+        )
+        await self.r.scan(17)
+        self.assertIn(17, self.r.completed_scans)
+        with store.transaction(self.path) as db:
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT mid FROM jobs WHERE source='17' ORDER BY mid"
+            )], [20, 30])
+
+    async def test_overlapping_head_and_cursor_process_one_album_in_order(self):
+        self.pages[17] = [30]
+        await self.r.scan(17)
+        self.r.unavailable(17, reason="getChatHistory", code=403)
+        album = [dict(message(17, mid), media_album_id="7") for mid in (20, 19)]
+        page = [message(17, 30), *album, message(17, 10)]
+        pages = iter([[], page, page])
+        self.tg.call.side_effect = lambda method, **args: (
+            {"messages": next(pages)} if method == "getChatHistory" else self.rpc(method, **args)
+        )
+        with patch("news_hub.reader.albums.groups", wraps=albums.groups) as groups:
+            await self.r.scan(17)
+        self.assertEqual([m["id"] for m in groups.call_args.args[0]], [20, 19, 10])
+        with store.transaction(self.path) as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT part,mid FROM album_parts WHERE source='17' ORDER BY part"
+            )], [(19, 20), (20, 20)])
+            self.assertEqual([row[0] for row in db.execute(
+                "SELECT mid FROM jobs WHERE source='17' ORDER BY mid"
+            )], [20, 30])
 
     async def test_affected_excludes_stale_ratings_and_restores_valid_reposts(self):
         for cid in (17, 18):

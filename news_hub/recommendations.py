@@ -648,7 +648,7 @@ def register(app, path, tg):
         with store.transaction(path) as db:
             verify(db, item, guard)
             if guard:
-                guard.current(db, item)
+                guard.current(db)
             batch = store.claim(db, verified=checked(), semantic=True, frozen=True)
             if cloud.enabled(db):
                 if not app.state.cloud or "." not in item.run:
@@ -666,8 +666,7 @@ def register(app, path, tg):
     async def publish(item: Report):
         with store.transaction(path) as db:
             version = verify(db, item, guard)
-            if guard:
-                guard.publish(db, item)
+            can_cleanup = not guard or guard.publish(db, item)
             if (
                 db.execute(
                     "SELECT * FROM workset EXCEPT SELECT source,mid FROM staging LIMIT 1"
@@ -694,7 +693,9 @@ def register(app, path, tg):
             release(db)
             # A job arriving or disappearing during a rank pass also changes
             # this seal. Never acknowledge an earlier partial set as complete.
-            cleanup = None if warming(db) else handoff.seal(generation, pilot.manifest(db))
+            cleanup = None
+            if can_cleanup and not warming(db):
+                cleanup = handoff.seal(generation, pilot.manifest(db))
             return dict(store.status(db), cleanup=cleanup)
 
     @app.get("/api/timeline")

@@ -1569,6 +1569,26 @@ class Reader:
             ).fetchone()
         scan_start = (cursor, high, synced)
         msgs = await self.scan_step(cid, token, "getChatHistory", self.scan_history(cid, cursor))
+        latest = (chat.get("last_message") or {}).get("id", 0)
+        missing_head = False
+        if cursor and not msgs and cid not in self.checked:
+            # A cached cursor can outlive access. Verify the head, then retry the
+            # same page. A verified empty tail or the anchor alone ends the scan.
+            if self.scan_tokens.get(cid) is not token:
+                return
+            head = await self.scan_step(cid, token, "getChatHistory", self.scan_history(cid, 0))
+            if self.scan_tokens.get(cid) is not token:
+                return
+            missing_head = latest > max((msg["id"] for msg in head), default=0)
+            if not missing_head:
+                msgs = await self.scan_step(
+                    cid, token, "getChatHistory", self.scan_history(cid, cursor)
+                )
+                # The head can already include the missing interval even if the
+                # repeated cursor lookup returns an empty tail.
+                merged = {msg["id"]: msg for msg in head if msg["id"] < cursor}
+                merged.update((msg["id"], msg) for msg in msgs)
+                msgs = [merged[mid] for mid in sorted(merged, reverse=True)]
         if any(msg.get("can_be_saved") is False for msg in msgs):
             await self.scan_step(cid, token, "getSupergroup", self.confirm_visibility(cid))
             if self.chats[cid].get("visibility") is None:
@@ -1595,8 +1615,7 @@ class Reader:
             if not row or not store.room(db, self.path):
                 return
             stop = max(row[0] or 0, boundary, synced)
-            latest = (chat.get("last_message") or {}).get("id", 0)
-            incomplete = not cursor and (
+            incomplete = missing_head or not cursor and (
                 latest > max(stop, high) or (latest and not msgs and cid not in self.checked)
             )
             if incomplete:
@@ -1671,7 +1690,10 @@ class Reader:
                 key = pilot.token(key, r["context_stamp"])
             cid = int(r["source"])
             chat = self.chats.get(cid)
-            if cid in self.left or cid in self.blocked or cid in self.pending_checks:
+            if (
+                cid in self.left or cid in self.blocked or cid in self.pending_checks
+                or cid in self.dialogs.banned.values()
+            ):
                 continue
             if r["excluded"] and (not chat or key not in known):
                 continue
