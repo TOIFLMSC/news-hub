@@ -590,6 +590,23 @@ class AccessTests(unittest.TestCase):
         self.request("/access/lock", body={}, **a)
         self.request("/media" + path + "&view=" + view, 401, **a)
 
+    def test_source_health_is_read_only_and_requires_current_window(self):
+        self.start()
+        url = "/api/settings/source-health"
+        self.request(url, 401)
+        a, _ = self.unlock(self.codes[1])
+        self.request(url, 401, Cookie=a["Cookie"])
+        self.request(url, 403, Origin="https://other.example.org", **a)
+        self.request(url, 404, {}, **a)
+        report = json.loads(self.request(url, **a)[1])
+        self.assertEqual(set(report), {"sourceHealth", "rankPaused", "samples"})
+        self.assertEqual(report["sourceHealth"]["incidents"], [])
+        self.assertFalse(report["rankPaused"])
+        self.assertEqual(report["samples"], 0)
+        self.request("/api/pilot", 404, **a)
+        self.request("/access/lock", body={}, **a)
+        self.request(url, 401, **a)
+
     def test_budget_settings_require_current_window(self):
         self.start()
         url = "/api/settings/budget"

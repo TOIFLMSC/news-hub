@@ -17,7 +17,7 @@ from news_hub import cloud, pilot, prompt_learning, prompt_memory, store, topic_
 from news_hub.api import create_app
 from news_hub.interactions import message_stamp
 from news_hub.reader import original
-from news_hub.recommendations import Begin, Change, Pulse, Report, Run, Score, Scores
+from news_hub.recommendations import Begin, Change, Pulse, Report, Run, Score, Scores, Snapshot
 from news_hub.telegram import TelegramError
 from news_hub.vision_source import Scope
 
@@ -315,11 +315,15 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state["cloudReady"])
         with self.assertRaises(HTTPException):
             await self.api["begin"](Begin(version=1))
+        state = await self.api["pulse"](Pulse(state="running"))
+        await self.api["examples"](
+            Snapshot(version=state["version"], offset=0, known=[], topics=True, ads=True)
+        )
         stamps = state["readyStamps"]
         run = await self.api["begin"](
-            Begin(version=1, prepared=stamps, generation=state["generation"])
+            Begin(version=state["version"], prepared=stamps, generation=state["generation"])
         )
-        claim = Run(version=1, run=run["run"])
+        claim = Run(version=state["version"], run=run["run"])
         item = (await self.api["claim"](claim))["items"][0]
         self.assertEqual(item["context"]["category"], "science")
         self.assertNotIn("origin", item["context"])
@@ -330,7 +334,7 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         self.api["complete"](Scores(**claim.model_dump(), items=[score]))
         await self.api["publish"](
             Report(
-                **claim.model_dump(), contexts=stamps, model="local", samples=1, elapsed=0, peak=0
+                **claim.model_dump(), contexts=stamps, model="local", samples=0, elapsed=0, peak=0
             )
         )
         self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
@@ -1237,7 +1241,11 @@ class Queue(unittest.IsolatedAsyncioTestCase):
             store._refresh(db)
             self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE pending").fetchone()[0], 0)
             db.execute("UPDATE pilot SET requested=1")
-        state = await self.api["pulse"](Pulse())
+            known = pilot.manifest(db)
+        state = await self.api["pulse"](Pulse(state="running"))
+        await self.api["examples"](
+            Snapshot(version=state["version"], offset=0, known=known, topics=True, ads=True)
+        )
         run = await self.api["begin"](
             Begin(version=state["version"], prepared={}, generation=state["generation"])
         )

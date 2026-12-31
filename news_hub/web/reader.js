@@ -3511,7 +3511,8 @@ ui("appearance").onclick=()=>{
   const run=dialog("Настройки"),wrap=create("div",null,"appearanceBody");
   pickerBody.append(wrap);
   for(const [id,title,open] of [["openBudget","Лимит OpenAI",showBudget],
-    ["openCategorization","Категоризация",showCategorization]]){
+    ["openCategorization","Категоризация",showCategorization],
+    ["openSourceHealth","Доступность каналов",showSourceHealth]]){
     const link=button(title,open,"prefLink settingsLink");
     link.id=id;link.append(create("span","›"));
     wrap.append(link);
@@ -4882,6 +4883,94 @@ function duration(seconds){return Math.floor(seconds/60)+" мин "+seconds%60+"
 function dateLabel(value){
   return value?new Date(value*1000).toLocaleString("ru",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"Ещё не было";
 }
+function sourceReason(reason,code){
+  const descriptions={
+    getChat:"Не удалось получить сведения о канале",
+    getChatHistory:"Не удалось загрузить историю канала",
+    getForumTopicHistory:"Не удалось загрузить историю темы",
+    getMessage:"Не удалось получить сообщение",
+    getMessageProperties:"Не удалось проверить права на сообщение",
+    getFullRichMessage:"Не удалось загрузить полную публикацию",
+    getSupergroup:"Не удалось проверить доступ к каналу",
+    viewMessages:"Не удалось отметить сообщения прочитанными",
+    openChat:"Не удалось открыть канал",
+    searchChatMessages:"Не удалось выполнить поиск в канале",
+    updateSupergroup:"Telegram изменил статус доступа к каналу",
+    chatMemberStatusBanned:"Аккаунт заблокирован в канале",
+    chatMemberStatusLeft:"Аккаунт больше не подписан на канал",
+    chatMemberStatusRestricted:"Права аккаунта в канале ограничены",
+    chatMemberStatusCreator:"Telegram указал статус владельца канала",
+    restriction_info:"Telegram ограничил доступ к каналу",
+    updateChatHasProtectedContent:"В канале изменились настройки защиты контента",
+    leaveChat:"Отписка от канала",exclude:"Исключение из ленты",
+    unavailable:"Telegram не подтвердил доступ к каналу"
+  };
+  const description=Object.hasOwn(descriptions,reason)?descriptions[reason]:"Причина неизвестна";
+  const method=/^(get|view|open|search|update|leave)[A-Z]/.test(reason)?reason:null;
+  return [description,method,Number.isInteger(code)?"Код "+code:null].filter(Boolean).join(" · ");
+}
+function sourceHistory(box,{sourceHealth:health,rankPaused},settings=false){
+  if(rankPaused){
+    const note=create("p","Последняя подборка сохранена. Персональные оценки новых постов на паузе до восстановления доступа к каналам.");
+    note.setAttribute("role","status");
+    box.append(note);
+  }
+  if(!health?.incidents?.length){
+    if(settings)box.append(create("p",health?.incidents?"Сбои доступа пока не зарегистрированы.":"Нет данных о доступности каналов."));
+    return;
+  }
+  const history=create("details",null,"sourceHealth");
+  history.append(create("summary","История доступа к каналам ("+health.incidents.length+")"));
+  if(health.transient)statRow(history,"Временно недоступны",health.transient);
+  if(health.denied)statRow(history,"Доступ закрыт",health.denied);
+  if(health.transient||health.denied)statRow(history,"Затронуто примеров",health.affected??"—");
+  const outcomes={recovered:"Доступ восстановлен",left:"Выход из канала",
+    excluded:"Исключён из ленты",revoked:"Доступ отозван"};
+  const states={transient:"Временно недоступен",denied:"Доступ закрыт",
+    left:outcomes.left,excluded:outcomes.excluded};
+  for(const item of health.incidents){
+    const row=create("div",null,"sourceIncident");
+    const status=outcomes[item.outcome]||states[item.kind]||"Статус неизвестен";
+    row.append(create("b",item.name||"Канал без названия"),create("div",status),
+      create("p",sourceReason(item.reason,item.code)));
+    if(item.lastReason&&(item.lastReason!==item.reason||item.lastCode!==item.code)){
+      row.append(create("p","Последнее событие · "+sourceReason(item.lastReason,item.lastCode)));
+    }
+    const time=item.started?dateLabel(item.started):"—";
+    const elapsed=item.duration==null?"—":item.duration<3600?duration(item.duration):
+      Math.floor(item.duration/3600)+" ч "+Math.floor(item.duration%3600/60)+" мин";
+    statRow(row,"Начало",time);
+    statRow(row,"Длительность",elapsed);
+    statRow(row,"Повторов",item.retries??"—");
+    statRow(row,"Затронуто примеров",item.affected??"—");
+    history.append(row);
+  }
+  box.append(history);
+}
+async function showSourceHealth(){
+  const id=dialog("Доступность каналов",()=>{
+    ui("appearance").click();
+    ui("openSourceHealth").focus();
+  });
+  const box=create("div",null,"pilotBody sourceHealthBody");
+  const note=create("p","Загружаем данные…");
+  note.setAttribute("role","status");
+  box.append(note);
+  pickerBody.append(box);
+  try{
+    const data=await api("/api/settings/source-health");
+    if(id!==dialogRun||!picker.open)return;
+    const head=create("div",null,"budgetLine");
+    head.append(create("b","Примеров в модели · "+(data.samples??"—")),button("Обновить",showSourceHealth,"budgetReload"));
+    box.replaceChildren(head);
+    sourceHistory(box,data,true);
+  }catch(e){
+    if(id!==dialogRun||!picker.open)return;
+    if(e.status===401)return error(e);
+    note.textContent="Не удалось загрузить данные.";
+    box.append(button("Обновить данные",showSourceHealth,"budgetReload"));
+  }
+}
 ui("pilotReport").onclick=async()=>{
   flushActivity();
   const id=dialog("Статистика ленты");
@@ -4893,6 +4982,7 @@ ui("pilotReport").onclick=async()=>{
     const states={running:"Идёт расчёт",deferred:"Ожидает GPU",failed:"Сбой расчёта",ready:"На связи",idle:"На связи",waiting:"Ожидает запуска"};
     const good=s.ratings.like||0,negative=(s.ratings.topic||0)+(s.ratings.dislike||0)+(s.ratings.style||0);
     box.append(create("h3","Обучение"));
+    sourceHistory(box,s);
     statRow(box,"Каналов на разборе",s.sources);
     statRow(box,"Интересно / неинтересно",good+" / "+negative);
     statRow(box,"Уже видел",s.ratings.repeat||0);
@@ -4936,7 +5026,7 @@ ui("pilotReport").onclick=async()=>{
       statRow(day,"Точность",ratio(d.checked_selected));
       box.append(day);
     }
-    if(s.time.length){
+    if(s.time?.length){
       box.append(create("h3","Активное чтение"),create("small","До 30 секунд после действия в активном окне. В Telegram учитываются только каналы на разборе."));
       const names={all:"Все",selected:"Подборка",missed:"Отсеянные",review:"Сверка",telegram:"Telegram",saved:"Закладки"};
       for(const row of s.time)statRow(box,row.day+" · "+names[row.mode],duration(row.seconds));

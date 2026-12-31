@@ -317,7 +317,7 @@ async def flush(reader, cid, *, complete=True):
         )
     except TelegramError as exc:
         if exc.channel_private:
-            reader.unavailable(cid)
+            reader.unavailable(cid, reason="viewMessages", code=exc.code)
         if exc.code in (400, 403, 404, 429):
             with store.transaction(reader.path) as db:
                 db.executemany(

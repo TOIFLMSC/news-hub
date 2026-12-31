@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from . import albums, cloud, handoff, pilot, prompt_memory, store
 from .channel_access import can_analyze, can_process, track_private
 from .interactions import message_stamp
+from .rank_guard import RankGuard
 from .reader import combined, original
 from .reply_series import Series, editable_series, filter_quote
 from .telegram import TelegramError
@@ -98,8 +99,9 @@ class Timing(BaseModel):
     seconds: int = Field(ge=1, le=60)
 
 
-def verify(db, item):
-    if pilot.config(db)["version"] != item.version:
+def verify(db, item, guard):
+    version = guard.version(item) if guard else item.version
+    if pilot.config(db)["version"] != version:
         raise HTTPException(409, "Оценки изменились")
     if isinstance(item, Run):
         now = int(time.time())
@@ -108,6 +110,7 @@ def verify(db, item):
         ).rowcount:
             raise HTTPException(409, "Расчёт истёк")
         db.execute("UPDATE pilot SET heartbeat=?", (now,))
+    return version
 
 
 def release(db):
@@ -149,6 +152,10 @@ def recover_interrupted(path):
 def register(app, path, tg):
     series_store = Series()
     generation = secrets.token_hex(16)
+    guard = RankGuard(tg.reader_state) if tg else None
+
+    def rank_paused(db):
+        return bool(guard and guard.paused(db))
 
     def warming(db):
         if not tg:
@@ -202,10 +209,23 @@ def register(app, path, tg):
             )[:24]
         return snapshot
 
+    def health_report(db):
+        from . import source_health
+
+        return {
+            "sourceHealth": source_health.summary(db, tg.reader_state if tg else None),
+            "rankPaused": rank_paused(db),
+        }
+
+    @app.get("/api/settings/source-health")
+    async def source_status():
+        with store.transaction(path) as db:
+            return dict(health_report(db), samples=pilot.config(db)["samples"])
+
     @app.get("/api/pilot")
     def stats():
         with store.transaction(path) as db:
-            return dict(pilot.stats(db), **store.status(db))
+            return dict(pilot.stats(db), **store.status(db), **health_report(db))
 
     @app.post("/api/pilot/run")
     def run():
@@ -513,12 +533,14 @@ def register(app, path, tg):
                 skipped = {r[0] for r in db.execute("SELECT DISTINCT source FROM deferred_jobs")}
                 if skipped and skipped.issubset(json.loads(checked())):
                     status["requested"] = 1
+            if guard:
+                guard.pulse(db, status, item.state)
             return status
 
     @app.post("/worker/v2/examples")
     async def examples(item: Snapshot):
         with store.transaction(path) as db:
-            verify(db, item)
+            verify(db, item, guard)
             if not tg:
                 rows = pilot.examples(db, item.topics, item.offset, item.ads)
                 meta = {pilot.identity(r)["key"]: r for r in rows}
@@ -537,11 +559,14 @@ def register(app, path, tg):
                         for k, r in meta.items()
                     },
                 }
+            proof = guard.page(item)
         snap = await tg.reader_state.examples(
             set(item.known), offset=item.offset, semantic=True, topics=item.topics, ads=item.ads
         )
         with store.transaction(path) as db:
-            verify(db, item)
+            verify(db, item, guard)
+            guard.accept(db, item, snap, proof)
+            snap["version"] = item.version
         return snap
 
     @app.post("/worker/v2/begin")
@@ -549,10 +574,12 @@ def register(app, path, tg):
         if getattr(item, "generation", None) not in (None, generation):
             raise HTTPException(409, "Версия службы изменилась")
         with store.transaction(path) as db:
-            verify(db, item)
+            verify(db, item, guard)
             now = int(time.time())
             if db.execute("SELECT 1 FROM running WHERE expires>?", (now,)).fetchone():
                 raise HTTPException(409, "Расчёт уже идёт")
+            if guard:
+                proof = guard.begin(db, item)
             release(db)
             run = secrets.token_hex(16)
             valid = checked()
@@ -595,6 +622,8 @@ def register(app, path, tg):
             else:
                 db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
             db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))
+            if guard:
+                guard.started(run, proof)
             return {
                 "generation": generation,
                 "warming": warming(db),
@@ -610,14 +639,16 @@ def register(app, path, tg):
     @app.post("/worker/v2/abort")
     def abort(item: Run):
         with store.transaction(path) as db:
-            verify(db, item)
+            verify(db, item, guard)
             release(db)
         return {"ok": True}
 
     @app.post("/worker/v2/claim")
     async def claim(item: Run):
         with store.transaction(path) as db:
-            verify(db, item)
+            verify(db, item, guard)
+            if guard:
+                guard.current(db, item)
             batch = store.claim(db, verified=checked(), semantic=True, frozen=True)
             if cloud.enabled(db):
                 if not app.state.cloud or "." not in item.run:
@@ -628,13 +659,15 @@ def register(app, path, tg):
     @app.post("/worker/v2/results")
     def complete(batch: Scores):
         with store.transaction(path) as db:
-            verify(db, batch)
-            return {"accepted": sum(pilot.stage(db, r, batch.version) for r in batch.items)}
+            version = verify(db, batch, guard)
+            return {"accepted": sum(pilot.stage(db, r, version) for r in batch.items)}
 
     @app.post("/worker/v2/publish")
     async def publish(item: Report):
         with store.transaction(path) as db:
-            verify(db, item)
+            version = verify(db, item, guard)
+            if guard:
+                guard.publish(db, item)
             if (
                 db.execute(
                     "SELECT * FROM workset EXCEPT SELECT source,mid FROM staging LIMIT 1"
@@ -655,7 +688,8 @@ def register(app, path, tg):
                     current.get(k) != v for k, v in item.contexts.items()
                 ):
                     raise HTTPException(409, "Source changed")
-            if not pilot.publish(db, **item.model_dump(exclude={"run", "contexts"})):
+            report = item.model_dump(exclude={"run", "contexts", "version"})
+            if not pilot.publish(db, version=version, **report):
                 raise HTTPException(409)
             release(db)
             # A job arriving or disappearing during a rank pass also changes

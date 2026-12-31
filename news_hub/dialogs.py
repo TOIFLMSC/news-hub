@@ -67,6 +67,7 @@ class Dialogs:
         self.groups = {}
         self.group_chats = {}
         self.visibility = {}
+        self.denials = {}
         self.banned = {}
         self.photos = {}
         self.cache = OrderedDict()
@@ -92,7 +93,7 @@ class Dialogs:
             self.group_chats[key] = c["id"]
             if key in self.banned:
                 self.banned[key] = c["id"]
-                self.r.unavailable(c["id"])
+                self.r.unavailable(c["id"], reason=self.denials.get(key, "updateSupergroup"))
         return {
             "avatar": self.photo(c["id"], c.get("photo")),
             "group": kind["@type"] == "chatTypeBasicGroup"
@@ -113,6 +114,13 @@ class Dialogs:
                     c["forum"] = group["is_forum"]
             previous = self.visibility.get(gid)
             self.visibility[gid] = visibility(group)
+            if self.visibility[gid] == "denied":
+                self.denials[gid] = (
+                    "restriction_info" if group.get("restriction_info")
+                    else (group.get("status") or {}).get("@type", "updateSupergroup")
+                )
+            else:
+                self.denials.pop(gid, None)
             if c and c["channel"] and previous != self.visibility[gid]:
                 self.r.change_visibility(cid, self.visibility[gid])
             self.update_membership(gid, group, channel=group.get("is_channel", bool(c and c["channel"])))
@@ -140,7 +148,7 @@ class Dialogs:
         if role == "chatMemberStatusBanned" or (departed and not channel and not public):
             self.banned[key] = cid
             if cid is not None and cid not in self.r.blocked:
-                self.r.unavailable(cid)
+                self.r.unavailable(cid, reason=role)
         elif key in self.banned:
             del self.banned[key]
             if cid in self.r.active:

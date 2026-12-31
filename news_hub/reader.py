@@ -12,7 +12,7 @@ from heapq import nlargest
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, interactions, pilot, rich, store
+from . import albums, interactions, pilot, rich, source_health, store
 from .channel_access import can_analyze, can_export, can_process, track_private
 from .dialogs import Dialogs, forum_id, topic_summary
 from .forum_reads import ForumReads, published
@@ -327,6 +327,8 @@ class Reader:
         self.excluded = set()
         self.checked = set()
         self.blocked = set()
+        self.pending_checks = set()
+        self.access_epoch = {}
         self.left = set()
         self.completed_scans = set()
         self.scan_tokens = {}
@@ -337,6 +339,8 @@ class Reader:
 
     def start(self):
         self.reset_prompt_proofs()
+        for cid in self.active:
+            self.access_changed(cid)
         self.checked.clear()
         self.completed_scans.clear()
         self.scan_tokens.clear()
@@ -346,6 +350,9 @@ class Reader:
             self.active = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE active")}
             self.excluded = {int(r[0]) for r in db.execute("SELECT id FROM sources WHERE excluded")}
             self.left = {int(r[0]) for r in db.execute("SELECT id FROM left_channels")}
+            with source_health.journal(self.path, db) as journal:
+                blocked, self.pending_checks = source_health.restore(journal, self.active)
+                self.blocked.update(blocked)
         for cid in self.left:
             self.chats.pop(cid, None)
             self.memberships.pop(cid, None)
@@ -506,7 +513,7 @@ class Reader:
         name = "Вы" if m.get("is_outgoing") else (author or {}).get("name")
         return ((name + " · " if name else "") + text)[:90]
 
-    def remember(self, c):
+    def remember(self, c, *, reason="getChat"):
         cid = c["id"]
         if cid in self.left:
             if channel(c) and c["type"].get("supergroup_id"):
@@ -574,14 +581,14 @@ class Reader:
         if not previous or any(
             previous.get(k) != self.chats[cid].get(k) for k in ("channel", "protected", "visibility")
         ):
-            self.check_protection(cid, invalidate=previous is not None)
+            self.check_protection(cid, invalidate=previous is not None, reason=reason)
 
     def change_visibility(self, cid, visibility):
         self.chats[cid]["visibility"] = visibility
         self.read_changed(cid)
-        self.check_protection(cid)
+        self.check_protection(cid, reason="updateSupergroup")
 
-    def check_protection(self, cid, *, invalidate=True):
+    def check_protection(self, cid, *, invalidate=True, reason="updateChatHasProtectedContent"):
         chat = self.chats.get(cid)
         if not chat:
             return
@@ -591,12 +598,13 @@ class Reader:
         if chat.get("protected"):
             self.forwards.revoke(cid)
         if chat.get("visibility") == "denied":
-            self.unavailable(cid)
+            denial = self.dialogs.denials.get(self.channel_groups.get(cid), "updateSupergroup")
+            self.unavailable(cid, reason=denial)
             return
         if getattr(self.tg, "state", None) != "ready" or cid not in self.active | self.excluded:
             return
         if chat.get("protected") and chat.get("visibility") == "public":
-            self.revoke(cid)
+            self.revoke(cid, reason=reason)
         else:
             if chat.get("visibility") in ("public", "private"):
                 with store.transaction(self.path) as db:
@@ -611,6 +619,7 @@ class Reader:
                                 (str(cid),),
                             )
             if invalidate:
+                self.access_changed(cid)
                 self.checked.discard(cid)
                 self.invalidate_scan(cid)
                 if cid in self.active:
@@ -631,7 +640,7 @@ class Reader:
             self.full.intersection_update({"main", "archive", *self.folders})
             self.warm_folders()
         if typ == "updateNewChat":
-            self.remember(e["chat"])
+            self.remember(e["chat"], reason=typ)
             self.origins.recheck(e["chat"]["id"])
         cid = e.get("chat_id") or (e.get("message") or {}).get("chat_id")
         if typ == "updateSupergroup":
@@ -715,6 +724,7 @@ class Reader:
                 self.read_changed(cid)
         if typ == "updateChatHasProtectedContent" and not c:
             self.pending_protection[cid] = e["has_protected_content"]
+            self.access_changed(cid)
             self.checked.discard(cid)
             self.invalidate_scan(cid)
             if cid in self.active:
@@ -741,10 +751,34 @@ class Reader:
         self.completed_scans.discard(cid)
         self.scan_tokens.pop(cid, None)
 
-    def unavailable(self, cid):
+    def access_changed(self, cid):
+        self.access_epoch[cid] = self.access_epoch.get(cid, 0) + 1
+
+    @property
+    def denied_sources(self):
+        return {
+            cid for cid in self.active & self.blocked
+            if self.chats.get(cid, {}).get("visibility") == "denied"
+            or cid in self.dialogs.banned.values()
+        }
+
+    @property
+    def transient_sources(self):
+        return self.active & (self.blocked | self.pending_checks) - self.denied_sources
+
+    def check_failed(self, cid, method, code):
+        # A failed initial scan can delay ranking even without a channel denial.
+        if cid in self.active and cid not in self.checked and cid not in self.blocked:
+            self.pending_checks.add(cid)
+            with source_health.journal(self.path) as db:
+                source_health.record(db, cid, "transient", method, code, blocking=False)
+
+    def unavailable(self, cid, *, reason="unavailable", code=None):
         # Loss of access is reversible. Keep the subscription, queue and watermark.
+        self.access_changed(cid)
         self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.blocked.add(cid)
+        self.pending_checks.discard(cid)
         self.checked.discard(cid)
         self.invalidate_scan(cid)
         self.forwards.revoke(cid)
@@ -752,6 +786,9 @@ class Reader:
         self.content_versions[cid] = self.content_versions.get(cid, 0) + 1
         if cid in self.active:
             self.due[cid] = time.monotonic() + 300
+            kind = "denied" if cid in self.denied_sources else "transient"
+            with source_health.journal(self.path) as db:
+                source_health.record(db, cid, kind, reason, code)
         src = str(cid)
         self.prompt_origins = {proof for proof in self.prompt_origins if proof[0] != src}
         if self.prompt_verified or self.prompt_retry:
@@ -773,7 +810,7 @@ class Reader:
                     "getChat", "getChatHistory", "getForumTopicHistory", "getMessage"
                 )
             ):
-                self.unavailable(chat_id)
+                self.unavailable(chat_id, reason=method, code=exc.code)
             raise
         if chat_id in self.dialogs.banned.values():
             raise TelegramError(403, channel_private=True)
@@ -868,16 +905,23 @@ class Reader:
         db.execute("UPDATE pilot SET requested=1,model=NULL,samples=0")
         store._refresh(db)
 
-    def revoke(self, cid):
+    def revoke(self, cid, *, reason="updateChatHasProtectedContent"):
+        was_active = cid in self.active
+        self.access_changed(cid)
         self.playback_epoch[cid] = self.playback_epoch.get(cid, 0) + 1
         self.forwards.revoke(cid)
         self.active.discard(cid)
+        self.pending_checks.discard(cid)
         self.excluded.add(cid)
         self.invalidate_scan(cid)
         self.checked.discard(cid)
         self.due.pop(cid, None)
         with store.transaction(self.path) as db:
             src = str(cid)
+            if was_active:
+                with source_health.journal(self.path, db) as journal:
+                    source_health.record(journal, cid, "denied", reason)
+                    source_health.finish(journal, cid, "revoked")
             store.suspend_private(db, src)
             store.exclude(db, src, temporary=True)
             db.execute(
@@ -898,6 +942,9 @@ class Reader:
         """Keep owner decisions, but remove content and stale access after a confirmed exit."""
         src = str(cid)
         with store.transaction(self.path) as db:
+            with source_health.journal(self.path, db) as journal:
+                source_health.record(journal, cid, "left", "leaveChat")
+                source_health.finish(journal, cid, "left")
             store.exclude(db, src)
             db.execute("UPDATE sources SET excluded=0 WHERE id=?", (src,))
             db.execute("INSERT OR IGNORE INTO left_channels VALUES(?)", (src,))
@@ -1023,7 +1070,7 @@ class Reader:
             group = await self.call("getSupergroup", supergroup_id=gid)
         except TelegramError as exc:
             if exc.channel_private:
-                self.unavailable(cid)
+                self.unavailable(cid, reason="getSupergroup", code=exc.code)
             raise
         if group.get("id") != gid or version != self.content_versions.get(cid, 0):
             raise TelegramError(409)
@@ -1468,6 +1515,8 @@ class Reader:
                 await self.scan(cid)
             except TelegramError as exc:
                 if exc.code == 401:
+                    for source in self.checked:
+                        self.access_changed(source)
                     self.checked.clear()
                     self.completed_scans.clear()
                     self.scan_tokens.clear()
@@ -1479,11 +1528,27 @@ class Reader:
                     await asyncio.sleep(60)
             await asyncio.sleep(0.45)
 
+    async def scan_step(self, cid, token, method, request):
+        try:
+            return await request
+        except TelegramError as exc:
+            if self.scan_tokens.get(cid) is token:
+                self.check_failed(cid, method, exc.code)
+            raise
+
+    async def scan_history(self, cid, cursor):
+        msgs = await self.page(cid, cursor, limit=64)
+        if any(msg["chat_id"] != cid for msg in msgs):
+            raise TelegramError(409)
+        return await albums.complete_edges(
+            msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
+        )
+
     async def scan(self, cid):
         # A cached getChat alone cannot establish access to the history.
         self.completed_scans.discard(cid)
         token = self.scan_tokens[cid] = object()
-        chat = await self.chat(cid)
+        chat = await self.scan_step(cid, token, "getChat", self.chat(cid))
         if self.scan_tokens.get(cid) is not token:
             return
         src = str(cid)
@@ -1496,7 +1561,7 @@ class Reader:
                     "SELECT 1 FROM private_posts WHERE source=? LIMIT 1", (src,)
                 ).fetchone()
             if pending or self.chats[cid].get("protected"):
-                await self.confirm_visibility(cid)
+                await self.scan_step(cid, token, "getSupergroup", self.confirm_visibility(cid))
                 if self.chats[cid].get("visibility") is None:
                     return
         if self.scan_tokens.get(cid) is not token:
@@ -1507,12 +1572,9 @@ class Reader:
                 "SELECT cursor,high,synced FROM scans WHERE source=?", (src,)
             ).fetchone()
         scan_start = (cursor, high, synced)
-        msgs = await self.page(cid, cursor, limit=64)
-        msgs = await albums.complete_edges(
-            msgs, lambda anchor, offset: self.page(cid, anchor, offset, 22)
-        )
+        msgs = await self.scan_step(cid, token, "getChatHistory", self.scan_history(cid, cursor))
         if any(msg.get("can_be_saved") is False for msg in msgs):
-            await self.confirm_visibility(cid)
+            await self.scan_step(cid, token, "getSupergroup", self.confirm_visibility(cid))
             if self.chats[cid].get("visibility") is None:
                 return
         if (
@@ -1543,6 +1605,7 @@ class Reader:
                 # Keep the old watermark and retry, even if TDLib returned [].
                 self.due[cid] = time.monotonic() + 15
                 return
+            restored = cid in self.blocked or cid in self.pending_checks
             self.blocked.discard(cid)
             store.read_to(db, src, boundary)
             for parts in albums.groups(msgs):
@@ -1562,6 +1625,12 @@ class Reader:
             else:
                 db.execute("UPDATE scans SET cursor=?,high=? WHERE source=?", (low, high, src))
                 self.due[cid] = time.monotonic()
+            if restored:
+                with source_health.journal(self.path, db) as journal:
+                    source_health.finish(journal, cid, "recovered")
+        if restored:
+            self.pending_checks.discard(cid)
+            self.access_changed(cid)
         self.checked.add(cid)
         from .feed_reads import flush
 
