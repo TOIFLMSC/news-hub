@@ -601,6 +601,18 @@ def study(db, now):
         for k in ("A", "b"):
             d[k + "_served"] = int(bool(d[k]) and not r["lost"])
         rows.append(d)
+    # Keep the safety veto independent from the display filter, including
+    # known losses in an unfinished draw left open across midnight.
+    important_loss = any(
+        r["task"] == "check"
+        and r["day"] >= after // DAY
+        and r["A"]
+        and r["b"] == 0
+        and r["created"] >= after
+        and r["answer"] == "yes"
+        and r["important"]
+        for r in rows
+    )
     # The draw has fixed quotas per arm. Publishing even aggregate results
     # for a prefix could disclose which arm the final question belongs to.
     blind = {
@@ -732,9 +744,7 @@ def study(db, now):
         and benefit
         and (gate["low"] or 0) >= 0.9
         and (gate["hit"] or 0) >= 10
-        and not any(
-            x["important"] and x["answer"] == "yes" and x["A"] and not x["b"] for x in confirmed
-        )
+        and not important_loss
     )
     return {
         "ready": ready,

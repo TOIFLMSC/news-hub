@@ -691,6 +691,21 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["skippedPosts"]["hit"], 8)
             db.execute("ROLLBACK TO extra")
             db.execute("RELEASE extra")
+            db.execute("SAVEPOINT blind")
+            yesterday = day + 12
+            db.execute(
+                """INSERT INTO feed_questions(id,day,task,source,mid,revision,size,taken,shown,answer,important)
+                SELECT lower(hex(randomblob(16))),?,'check',source,mid,revision,2,2,?,
+                CASE WHEN mid=31 THEN 'yes' END,mid=31 FROM audit WHERE mid IN (31,32)""",
+                (yesterday, (yesterday + 1) * experiment.DAY - 1),
+            )
+            later = (yesterday + 2) * experiment.DAY
+            self.assertEqual(feed_pilot.study(db, later)["checkedCount"], 0)
+            self.assertFalse(feed_pilot.study(db, later)["ready"])
+            db.execute("UPDATE feed_questions SET important=0 WHERE mid=31")
+            self.assertTrue(feed_pilot.study(db, later)["ready"])
+            db.execute("ROLLBACK TO blind")
+            db.execute("RELEASE blind")
             db.execute("UPDATE feed_questions SET answer='skip' WHERE mid=8")
             self.assertTrue(feed_pilot.study(db, now)["uncertainLoss"])
             self.assertFalse(feed_pilot.study(db, now)["ready"])
