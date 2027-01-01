@@ -107,9 +107,14 @@ def windows(plan, study, now):
             f"Сквозная полнота {pct(m['low'])} – {pct(m['high'])}"
         )
     if study["skippedWindows"]:
+        posts = study["skippedPosts"]
         lines.append(
-            f"Пропущено разборов: {study['skippedWindows']}. Для них учтены только посты. События и продолжения неизвестны."
+            f"Без разбора · окон {study['skippedWindows']}, B сохранил {posts['hit']:g} из {posts['useful']:g} полезных постов. События и продолжения неизвестны."
         )
+    gate = study["gate"]
+    lines.append(
+        f"Для допуска учитываются только подтверждённые окна из 8 постов. B сохранил {gate['hit']:g} из {gate['useful']:g} полезных."
+    )
     events = study["events"]
     if events:
         lines.append(

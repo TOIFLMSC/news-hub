@@ -581,8 +581,6 @@ def study(db, now):
         if r["task"] == "window" and r["checked"] is None:
             pending = True
             continue
-        if r["task"] == "check" and not r["answer"] and not r["unavailable"]:
-            continue
         d = dict(r)
         if r["stamp"] and r["decision_stamp"] and r["stamp"] != r["decision_stamp"]:
             d["unavailable"] = 1
@@ -603,6 +601,17 @@ def study(db, now):
         for k in ("A", "b"):
             d[k + "_served"] = int(bool(d[k]) and not r["lost"])
         rows.append(d)
+    # The draw has fixed quotas per arm. Publishing even aggregate results
+    # for a prefix could disclose which arm the final question belongs to.
+    blind = {
+        r["day"]
+        for r in rows
+        if r["task"] == "check"
+        and not r["answer"]
+        and not r["unavailable"]
+        and (r["day"] >= now // DAY or r["shown"] is not None)
+    }
+    rows = [r for r in rows if r["task"] != "check" or r["day"] not in blind]
     random = [r for r in rows if r["task"] == "check" and r["b"] is not None]
     confirmed = [r for r in random if r["day"] >= after // DAY and r["created"] >= after]
     full = [r for r in rows if r["task"] == "window" and r["day"] >= after // DAY]
@@ -664,12 +673,19 @@ def study(db, now):
         for r in group:
             r["equal"] = int(r["id"] in chosen)
             r["equal_a"] = int(r["id"] in equal_a)
+    # Only whole, confirmed windows can contribute to the promotion gate.
+    # Keep incomplete and skipped windows in post-level reporting.
+    sizes = Counter(r["day"] for r in full if r["checked"])
+    days = {d for d, count in sizes.items() if count == 8}
+    reviewed = [r for r in full if r["day"] in days]
+    gate = quality(reviewed, "b_served")
+    skipped = quality([r for r in full if not r["checked"]], "b_served")
     events = {}
     roots = {}
     missed_updates = 0
-    for x in full:
+    for x in reviewed:
         roots[x["id"]] = roots.get(x["parent"], x["id"])
-        if not x["checked"] or x["answer"] != "yes" or x["familiar"] or x["unavailable"]:
+        if x["answer"] != "yes" or x["familiar"] or x["unavailable"]:
             continue
         key = roots[x["id"]]
         state = events.setdefault(key, [False, False, False])
@@ -682,44 +698,40 @@ def study(db, now):
     b_count = sum(r["card"] for r in full)
     gain = sum(b - a for a, b, _ in events.values())
     # With one ambiguous answer, do not promote based on a single borderline win.
-    saved = sum((r["A"] or 0) - r["card"] for r in full if r["checked"])
+    saved = sum((r["A"] or 0) - r["card"] for r in reviewed)
     benefit = (saved > 0 and gain >= 0) or (saved == 0 and gain >= 2)
     disputed_loss = any(
         x["A_served"]
         and not x["b_served"]
         and (x["answer"] not in ("yes", "no") or x["unavailable"] or x["familiar"])
-        for x in full
+        for x in reviewed
     )
-    completed = sum(
-        len(group) == 8 and all(r["checked"] for r in group)
-        for _, group in (
-            (day, list(items)) for day, items in itertools.groupby(full, key=lambda r: r["day"])
-        )
-    )
+    completed = len(days)
     ready = bool(
         start
         and now >= after + 7 * DAY
         and not plan(db)["disabled"]
         and completed >= 3
         and not pending
-        and all(r["role"] for r in full if r["answer"] in ("yes", "no"))
+        and all(r["role"] for r in reviewed if r["answer"] in ("yes", "no"))
         and sum(
             r["eligible"]
             and r["answer"] in ("yes", "no")
             and not r["familiar"]
             and not r["unavailable"]
             for r in forecasted
+            if r["day"] in days
         )
         >= 10
         and not missed_updates
-        and all(r["b"] is not None for r in full if r["A"] is not None)
+        and all(r["b"] is not None for r in reviewed if r["A"] is not None)
         and sum(important for _, _, important in events.values()) >= 2
         and not new_loss
         and not disputed_loss
-        and not bounds["lost"]
+        and not gate["lost"]
         and benefit
-        and (bounds["low"] or 0) >= 0.9
-        and (bounds["hit"] or 0) >= 10
+        and (gate["low"] or 0) >= 0.9
+        and (gate["hit"] or 0) >= 10
         and not any(
             x["important"] and x["answer"] == "yes" and x["A"] and not x["b"] for x in confirmed
         )
@@ -729,6 +741,8 @@ def study(db, now):
         "random": {k: quality(random, k) for k in ("A", "b")},
         "validation": comparisons,
         "windows": bounds,
+        "gate": gate,
+        "skippedPosts": skipped,
         "scored": quality(forecasted, "b"),
         "sameVolume": quality(forecasted, "equal"),
         "sameVolumeA": quality(forecasted, "equal_a"),
@@ -741,16 +755,16 @@ def study(db, now):
             "b": sum(b for _, b, _ in events.values()),
             "important": sum(i for _, _, i in events.values()),
         }
-        if any(x["checked"] for x in full)
+        if reviewed
         else None,
         "pairCount": len(forecasted),
         "checkedCount": len(confirmed),
         "skippedWindows": len({r["day"] for r in full if not r["checked"]}),
-        "newLoss": new_loss if any(x["checked"] for x in full) else None,
+        "newLoss": new_loss if reviewed else None,
         "uncertainLoss": disputed_loss,
         "fullA": quality(full, "A_served"),
         "completed": completed,
-        "missedUpdates": missed_updates if any(x["checked"] for x in full) else None,
+        "missedUpdates": missed_updates if reviewed else None,
         "fallback": sum(not r["eligible"] for r in forecasted),
         "unpaired": sum(r["b"] is None for r in rows),
     }
@@ -865,7 +879,7 @@ def report(db, verified):
                 f"{key.upper()} · точность {pct(m['precision'])}, полнота {pct(m['recall'])}, "
                 f"полезных отобрано {m['hit']:g} из {m['useful']:g} с учётом весов"
             )
-    bounds = results["windows"]
+    bounds = results["gate"]
     if results["windowCount"] and not trial:
         lines.append(
             f"Полнота среди рассчитанных {pct(results['scored']['recall'])} · "

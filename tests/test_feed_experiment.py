@@ -456,6 +456,20 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                 db.execute("UPDATE sources SET active=1")
                 db.execute("DELETE FROM posts WHERE mid=1")
 
+    def test_no_running_scores_while_last_control_still_blind(self):
+        with store.transaction(self.path) as db:
+            feed_pilot.take(db, "check", None)
+            db.execute("""UPDATE feed_questions SET answer='yes',important=0 WHERE task='check'
+                AND rowid<>(SELECT max(rowid) FROM feed_questions WHERE task='check')""")
+            self.assertEqual(feed_pilot.report(db, None)["study"]["random"]["A"]["reviewed"], 0)
+            db.execute(
+                "UPDATE feed_questions SET shown=unixepoch() WHERE task='check' AND answer IS NULL"
+            )
+            later = int(time.time()) + experiment.DAY
+            self.assertEqual(feed_pilot.study(db, later)["random"]["A"]["reviewed"], 0)
+            db.execute("UPDATE feed_questions SET answer='yes',important=0 WHERE task='check'")
+            self.assertGreater(feed_pilot.report(db, None)["study"]["random"]["A"]["reviewed"], 0)
+
     def test_no_old_unpaired_questions_in_new_blind_sample(self):
         with store.transaction(self.path) as db:
             db.execute("UPDATE feed_first SET details=NULL WHERE mid<=16")
@@ -649,6 +663,34 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                     db, feed_pilot.Control(action="confirm", day=progress["day"]), None
                 )
             self.assertTrue(feed_pilot.study(db, now)["ready"])
+            db.execute("SAVEPOINT extra")
+            db.execute("UPDATE feed_questions SET answer='no' WHERE (mid-1)%8>=4")
+            for mid in (4, 12):
+                db.execute(
+                    "UPDATE feed_questions SET role='copy',parent=(SELECT id FROM feed_questions WHERE mid=?) WHERE mid=?",
+                    (mid - 3, mid),
+                )
+            db.execute(
+                "UPDATE feed_first SET details=json_set(details,'$.b',.1) WHERE mid IN (4,12)"
+            )
+            db.execute("UPDATE feed_first SET details=json_set(details,'$.b',.9) WHERE mid>24")
+            db.execute(
+                "UPDATE feed_arrivals SET arrived=?+mid WHERE mid>24",
+                ((day + 15) * 86400 + 7 * 3600,),
+            )
+            later = (day + 16) * 86400
+            feed_pilot.reserve(db, day + 15, "window", None, later)
+            db.execute("UPDATE feed_questions SET answer='yes',important=0,role='new' WHERE mid>24")
+            db.execute("INSERT INTO feed_confirmed VALUES(?,0)", (day + 15,))
+            data = feed_pilot.study(db, later)
+            self.assertEqual(data["completed"], 3)
+            self.assertEqual(data["skippedWindows"], 1)
+            self.assertEqual(data["windows"]["low"], 0.9)
+            self.assertFalse(data["ready"])
+            self.assertEqual(data["gate"]["low"], 10 / 12)
+            self.assertEqual(data["skippedPosts"]["hit"], 8)
+            db.execute("ROLLBACK TO extra")
+            db.execute("RELEASE extra")
             db.execute("UPDATE feed_questions SET answer='skip' WHERE mid=8")
             self.assertTrue(feed_pilot.study(db, now)["uncertainLoss"])
             self.assertFalse(feed_pilot.study(db, now)["ready"])
