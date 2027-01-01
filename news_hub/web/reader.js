@@ -4645,7 +4645,7 @@ let activeReferences=[];
 const timingRequests=new Map(),lostTimings=new Set(),trialDevices=new Map();
 const deviceKey=id=>"pilot.device."+id;
 const trialDevice=id=>trialDevices.get(id)??preference(deviceKey(id),null);
-const timingOpen=()=>!trial||trial.status!=="due"&&(trial.until==null||Date.now()<trial.until*1000);
+const timingOpen=()=>news&&feedMode!=="saved"&&trial&&trial.status!=="due"&&(trial.until==null||Date.now()<trial.until*1000);
 const timingKey=id=>"pilot.incomplete."+id;
 const incompleteTiming=id=>lostTimings.has(id)||preference(timingKey(id),false);
 function markIncomplete(id){
@@ -4664,12 +4664,12 @@ function flushActivity(){
   if(!activeSeconds)return;
   const seconds=activeSeconds;
   activeSeconds=0;
-  if(!timingOpen())return;
   const mode=news?feedMode:"telegram";
-  const body={mode,seconds,trial:trial?.id};
-  if(!body.trial)return api("/api/pilot/time",body).catch(error);
+  const body={mode,seconds};
+  if(!timingOpen())return api("/api/pilot/time",body).catch(error);
+  body.trial=trial.id;
   body.device=trialDevice(body.trial);
-  body.references=mode==="review"||mode==="telegram"?[]:activeReferences;
+  body.references=mode==="review"?[]:activeReferences;
   const request=api("/api/pilot/time",body).catch(e=>{
     markIncomplete(body.trial);
     error(e);
@@ -4678,8 +4678,8 @@ function flushActivity(){
   return request;
 }
 setInterval(()=>{
-  if(!controlling&&timingOpen()&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
-    if(trial&&news&&feedMode!=="review"&&!activeReferences.length)return;
+  if(!controlling&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+    if(timingOpen()&&feedMode!=="review"&&!activeReferences.length)return;
     if(++activeSeconds>=15)flushActivity();
   }
 },1000);

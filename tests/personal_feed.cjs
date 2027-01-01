@@ -37,6 +37,7 @@ async function fixture(browser,width,task="",mixed=false){
     if(q==="/session")json={session:"mock"};
     if(q==="/api/auth")json={state:"ready",connection:"Ready",sources:3};
     if(q==="/api/chats")json={chats:[],folders:{},order:["main"],counts:{},total:3};
+    if(q==="/api/open/10")json={messages:[rows[0]],boundary:"0"};
     if(q==="/api/feed/report")json=report;
     if(q==="/api/feed/control"){
       controls.push(body);
@@ -537,14 +538,47 @@ async function expiredTiming(browser,status){
     report.trial={id:"expired",mode:"selected",status,until:Math.floor(Date.now()/1000)-1};
     await click('[data-mode="all"]');
     await page.waitForSelector("#feedNotice button");
+    await page.locator("#scroll").hover();
+    await page.mouse.wheel(0,100);
+    await page.waitForFunction(()=>activeSeconds>0);
+    const sent=page.waitForResponse(r=>r.url().endsWith("/api/pilot/time"));
     await page.evaluate(()=>{activeSeconds=4;flushActivity()});
+    await sent;
     await page.reload();
-    assert.equal(times.length,0);
+    assert.deepEqual(times,[{mode:"all",seconds:4}]);
     assert(!controls.some(c=>c.action==="incomplete"));
     assert.equal(await page.evaluate(()=>localStorage.getItem("hub.pilot.incomplete.expired")),null);
     assert.deepEqual(errors,[]);
     console.log("Expired timing",status);
   }finally{await page.close()}
+}
+async function unrelatedTiming(browser,mode){
+  const {page,click,report,times,controls,timeFailures,errors}=await fixture(browser,375);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  try{
+    report.trial={id:"active",mode:"selected",status:"pending",until:Math.floor(Date.now()/1000)+300};
+    if(mode==="saved")await click(".savePost");
+    await click('[data-mode="selected"]');
+    await page.waitForSelector("#feedNotice button");
+    if(mode==="saved")await click("#savedPosts");
+    else{
+      await click("#tg");
+      await page.evaluate(()=>openChat({id:"10",name:"Канал",channel:true,active:true}));
+    }
+    await page.waitForSelector("#posts article");
+    const pending=page.waitForRequest(r=>r.url().endsWith("/api/pilot/time"));
+    timeFailures.push({wait:gate,status:500});
+    await page.evaluate(()=>{activeSeconds=5;flushActivity()});
+    await pending;
+    await page.reload();
+    release();
+    assert.deepEqual(times,[{mode,seconds:5}]);
+    assert(!controls.some(c=>c.action==="incomplete"));
+    assert.equal(await page.evaluate(()=>localStorage.getItem("hub.pilot.incomplete.active")),null);
+    assert.deepEqual(errors,[]);
+    console.log("Unrelated timing",mode);
+  }finally{release();await page.close()}
 }
 async function direct(browser,task){
   const {page,requests,decisions,errors}=await fixture(browser,375,task);
@@ -573,6 +607,7 @@ async function direct(browser,task){
       await interruptedTiming(browser);
       await trialDevice(browser);
       for(const status of ["due","pending"])await expiredTiming(browser,status);
+      for(const mode of ["telegram","saved"])await unrelatedTiming(browser,mode);
     }
     for(const task of ["check","help"])await direct(browser,task);
   }
