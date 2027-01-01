@@ -8,7 +8,8 @@ async function check(browser,width,height){
   const errors=[],requests=[],votes=[];
   page.on("pageerror",e=>errors.push(e.message));
   const post=n=>({mid:String(n),source:"11",name:"Канал",published:1700000000+n,
-    kind:"messageText",category:"tech",body:"Текст публикации"});
+    kind:"messageText",category:"tech",body:"Текст публикации",revision:1,
+    menuStamp:"stamp"+n,proof:"proof"+n});
   const media={mime:"image/jpeg",width:600,height:2000};
   const part=n=>({...post(n),kind:"messagePhoto",media,body:""});
   const graph={kind:"media",mediaKind:"messagePhoto",media};
@@ -32,7 +33,7 @@ async function check(browser,width,height){
       requests.push(path.split("/").pop()+":"+(url.searchParams.get("block")??""));
       return send({path:"news_hub/web/favicon.svg",headers:{"Cache-Control":"no-store"}});
     }
-    if(path==="/api/decision")votes.push(req.postDataJSON().label);
+    if(path==="/api/decision"&&req.postDataJSON().label!=="exposed")votes.push(req.postDataJSON().label);
     const json={
       "/session":{session:"mock"},
       "/api/auth":{state:"ready",connection:"Ready",sources:1},
@@ -72,13 +73,13 @@ async function check(browser,width,height){
   assert.deepEqual([first,bottom,nearby,back],[10,10,10,10]);
   assert.equal(requests.length,10,"short reversals must not refetch photos");
   await go(1,"end");
-  const like=card(1).locator(".votes button").first();
+  const like=card(1).locator(".up");
   await like.click();
   const notice=page.locator("#toast");
   await notice.waitFor();
-  assert.equal(await notice.evaluate(n=>n.firstChild.textContent),"Оценка учтена");
+  assert.equal(await notice.evaluate(n=>n.firstChild.textContent),"Оценка сохранена");
   await notice.getByRole("button",{name:"Отменить"}).click();
-  await page.waitForFunction(()=>document.querySelector(".votes button").getAttribute("aria-pressed")==="false");
+  await page.waitForFunction(()=>document.querySelector(".up").getAttribute("aria-pressed")==="false");
   assert.deepEqual(votes.filter(x=>x!=="seen"),["like","remove"]);
 
   // Keep scrolling past the settle timer. The whole rich post must start loading anyway.
@@ -109,7 +110,7 @@ async function check(browser,width,height){
   await card(1).waitFor();
   await page.waitForTimeout(350);
   assert.equal(await ready(),10);
-  await like.click();
+  await card(1).locator(".votes button").first().click();
   await notice.waitFor();
   assert.equal(await notice.evaluate(n=>n.firstChild.textContent),"Оценка учтена");
   if(width===1180){

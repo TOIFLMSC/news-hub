@@ -1,0 +1,310 @@
+const {chromium}=require("playwright");
+const {strict:assert}=require("node:assert"),path=require("node:path");
+const web=path.join(__dirname,"../news_hub/web");
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function fixture(browser,width,task=""){
+  const page=await browser.newPage({viewport:{width,height:850},hasTouch:true,serviceWorkers:"block"});
+  page.setDefaultTimeout(3500);
+  const decisions=[],requests=[],errors=[],answers=[],times=[],controls=[];
+  const read=new Set(),votes=new Map(),failures=[];
+  const rows=["Измерения","Проверка","Новости"].map((name,i)=>({
+    name,source:String(i+10),mid:"22",body:"Синтетический оригинал "+i,published:1798110000+i,
+    revision:3,menuStamp:"stamp"+i,category:"tech",score:i===2?.3:.8,story:"event"+i,
+    feedKey:"key"+i,proof:"proof"+i,picked:i!==2,reasons:["Похожая тема"],copies:i===0?1:0,
+    earlier:i===1?1:0,exportable:i!==1,kind:"messageText",rateable:true
+  }));
+  const report={lines:["Проверено 2 из 8"],variant:"B",trial:null,applicable:[],canStart:true};
+  page.on("pageerror",e=>errors.push(e.message));
+  await page.route("**/*",async route=>{
+    const r=route.request(),url=new URL(r.url()),q=url.pathname,p=url.searchParams;
+    if(url.origin!=="http://127.0.0.1:18902")return route.abort();
+    if(q==="/reader.css")return route.fulfill({contentType:"text/css",body:
+      require("node:fs").readFileSync(path.join(web,"reader.css"),"utf8")+"\nhtml.largeTest #posts .feedActions button{font-size:28px}"});
+    if(["/","/reader.js","/access.js"].includes(q))return route.fulfill({
+      path:path.join(web,q==="/"?"index.html":q.slice(1)),headers:{"Content-Security-Policy":"default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"}
+    });
+    const body=r.postDataJSON(),mode=p.get("mode");
+    requests.push({q,body,mode,params:p});
+    let json={};
+    if(q==="/session")json={session:"mock"};
+    if(q==="/api/auth")json={state:"ready",connection:"Ready",sources:3};
+    if(q==="/api/chats")json={chats:[],folders:{},order:["main"],counts:{},total:3};
+    if(q==="/api/feed/report")json=report;
+    if(q==="/api/feed/control"){
+      controls.push(body);
+      if(body.action==="start")report.trial={id:"trial1",status:"reading",mode:"selected"};
+      if(body.action==="finish")report.trial.status="pending";
+      if(body.action==="followup")report.trial=null;
+      if(body.action==="apply")report.applicable=[];
+      if(body.action==="rollback"){report.variant="A";report.paused=true}
+      if(body.action==="resume")report.paused=false;
+      json=report;
+    }
+    if(q==="/api/feed/anchor")report.anchor=body;
+    if(q==="/api/timeline"){
+      const items=rows.map(m=>({...m,selectedRead:read.has(m.source),label:votes.get(m.source)||null}))
+        .filter(m=>mode==="selected"?m.picked&&(!m.selectedRead||p.has("include_read")):mode==="missed"?!m.picked:mode==="saved"?m.savedPost:true);
+      json={items,threshold:.5,next:null,sources:3,queued:0};
+      if(mode==="review"){
+        const task=p.get("task"),done=answers.filter(a=>a.question.startsWith(task)).length;
+        const full=task==="full",total=full?2:1;
+        json={items:done===total?[]:[{...rows[done],question:task+(done+1)}],
+          progress:{day:"2027-01-01",done,total,window:full,blind:!done,prior:done?[{question:task+"1",title:"Публикация №1"}]:[]},next:null};
+      }
+    }
+    if(q==="/api/decision"){
+      decisions.push(body);
+      if(failures.length&&failures[0].label===body.label){
+        return route.fulfill({status:failures.shift().status,json:{}});
+      }
+      if(body.mode==="selected"&&!["unread","remove","exposed"].includes(body.label))read.add(body.source);
+      if(body.label==="unread")read.delete(body.source);
+      if(!["seen","exposed","unread"].includes(body.label))votes.set(body.source,body.label==="remove"?null:body.label);
+      json={sources:3,proof:"renewed"+body.source,selectedRead:read.has(body.source),label:votes.get(body.source)||null};
+    }
+    if(q==="/api/feed/answer"){answers.push(body);json={ok:true}}
+    if(q==="/api/pilot/time")times.push(body);
+    if(q==="/api/pilot/bookmark"){
+      json={saved:p.get("save")==="true"};
+      rows.find(m=>m.source===p.get("source")).savedPost=json.saved;
+    }
+    return route.fulfill({json});
+  });
+  await page.goto("http://127.0.0.1:18902/#ticket=mock"+(task?"&task="+task:""));
+  const click=selector=>page.locator(selector).first().click();
+  if(!task)await click("#news");
+  await page.waitForSelector("#posts article");
+  return {page,click,decisions,requests,errors,answers,times,report,read,votes,controls,failures};
+}
+async function test(browser,width){
+  const {page,click,decisions,errors,answers,times,report,requests,controls,read,votes}=await fixture(browser,width);
+  const named=(text,scope="body")=>page.locator(scope).getByRole("button",{name:text,exact:true}).first().click();
+  const mode=async key=>{
+    await click('[data-mode="'+key+'"]');
+    await page.waitForSelector(key==="review"?".reviewNav":"#posts article");
+  };
+  const seen=()=>decisions.filter(d=>d.label==="seen");
+  const checkNavigation=async()=>{
+    for(const publicMode of [true,false]){
+      const result=await page.evaluate(hidden=>{
+        document.getElementById("pilotReport").hidden=hidden;
+        const modes=document.getElementById("modes");
+        const bar=document.querySelector(".feedTop");
+        const items=[...bar.querySelectorAll("button")].filter(b=>!b.hidden&&b.offsetWidth);
+        return {tabs:modes.children.length,visible:items.length,
+          clipped:items.filter(b=>b.getBoundingClientRect().right>bar.getBoundingClientRect().right+.5||
+            b.getBoundingClientRect().left<bar.getBoundingClientRect().left||b.scrollWidth>b.clientWidth).map(b=>b.textContent),
+          overflow:modes.scrollWidth-modes.clientWidth};
+      },publicMode);
+      assert.deepEqual(result,{tabs:4,visible:(publicMode?7:8)-(width>940?1:0),clipped:[],overflow:0},JSON.stringify({width,publicMode,result}));
+    }
+  };
+  const checkRows=async()=>{
+    const result=await page.locator(".feedActions").evaluateAll(rows=>rows.map(row=>{
+      const buttons=[...row.querySelectorAll("button")].filter(b=>b.offsetWidth).map(b=>b.getBoundingClientRect());
+      return buttons.length===5&&buttons.every((b,i)=>b.width>=44&&b.height>=44&&b.y===buttons[0].y&&
+        (!i||buttons[i-1].right<=b.left)&&b.right<=row.getBoundingClientRect().right+.5);
+    }));
+    assert(result.length&&result.every(Boolean),width+" "+result);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  };
+  try{
+    await wait(520);
+    assert.deepEqual(seen(),[]);
+    assert(decisions.some(d=>d.label==="exposed"&&d.hint));
+    await checkNavigation();
+    await checkRows();
+    await click(".why");
+    await page.waitForSelector(".feedPanel");
+    assert((await page.innerText(".feedPanel")).includes("Похожая тема"));
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#picker",{state:"hidden"});
+    assert(await page.evaluate(()=>document.activeElement.classList.contains("why")));
+    await click(".chooseReason");
+    await click("#close");
+    assert(!decisions.some(d=>d.label==="dislike"));
+    await click(".chooseReason");
+    await named("Уже видел",".feedPanel");
+    await page.waitForSelector(".down.chosen");
+    assert.equal(votes.get("10"),"repeat");
+    assert.equal(decisions.at(-1).proof,"renewed10");
+    await click(".down.chosen");
+    await page.waitForSelector(".down.chosen",{state:"hidden"});
+    assert.equal(votes.get("10"),null);
+    await click('article[data-source="11"] .more');
+    assert(!(await page.innerText(".feedPanel")).includes("Переслать"));
+    await click("#close");
+    await checkRows();
+    await page.evaluate(()=>document.documentElement.classList.add("largeTest"));
+    await wait(80);
+    await checkRows();
+    await page.evaluate(()=>document.documentElement.classList.remove("largeTest"));
+    await mode("selected");
+    await wait(530);
+    assert(seen().length&&seen().every(d=>d.mode==="selected"));
+    assert(seen().every(d=>d.proof&&d.stamp&&d.actionId));
+    assert.equal(read.size,2);
+    assert(requests.some(r=>r.q==="/api/feed/anchor"));
+    await click(".up");
+    await page.waitForSelector(".up.chosen");
+    await click(".more");
+    await named("Отметить непрочитанным в подборке",".feedPanel");
+    await page.waitForFunction(()=>!document.querySelector("article .feedStatus").textContent.includes("Читали"));
+    assert.equal(votes.get("10"),"like");
+    await click("#reloadFeed");
+    await page.waitForSelector(".up.chosen");
+    await named("Прочитанные","#feedNotice");
+    await page.waitForFunction(()=>document.querySelectorAll("#posts article").length===2);
+    assert(requests.some(r=>r.params.has("include_read")));
+    await named("Копии · 1");
+    await page.waitForSelector("#feedNotice button");
+    assert(requests.some(r=>r.params.get("copies_of")==="key0"));
+    await named("К подборке","#feedNotice");
+    await named("Продолжить","#feedNotice");
+    await page.waitForSelector("#feedNotice button");
+    assert(requests.some(r=>r.params.get("resume")==="true"));
+    await named("К подборке","#feedNotice");
+    await named("Прочитанные","#feedNotice");
+    await page.waitForSelector(".savePost");
+    await click(".savePost");
+    await page.waitForSelector('.savePost[aria-pressed="true"]');
+    await click("#savedPosts");
+    await page.waitForSelector("#posts article");
+    await wait(370);
+    assert(seen().every(d=>d.mode==="selected"));
+    await mode("missed");
+    await click(".up");
+    await page.waitForSelector(".up.chosen");
+    assert(decisions.some(d=>d.mode==="missed"&&d.label==="like"));
+    await mode("review");
+    const start=decisions.length;
+    await wait(400);
+    assert.equal(decisions.length,start);
+    assert.equal(await page.locator(".feedActions,.feedStatus,.savePost,.originalLink,.interactions").count(),0);
+    await named("Да",".reviewAnswers");
+    await page.locator(".reviewDetails input").check();
+    await named("Сохранить ответ");
+    await page.waitForSelector(".reviewNext");
+    assert.equal(answers[0].important,true);
+    assert.equal(answers[0].stamp,"stamp0");
+    await named("Помочь подборке",".reviewNav");
+    await page.waitForSelector(".reviewAnswers");
+    await named("Нет",".reviewAnswers");
+    await page.selectOption(".reviewDetails select","topic");
+    await named("Сохранить ответ");
+    await page.waitForSelector(".reviewNext");
+    assert.equal(answers[1].reason,"topic");
+    assert.equal(decisions.length,start);
+    await named("Читать всё");
+    await page.waitForSelector("#feedNotice .primary");
+    await wait(540);
+    assert(!seen().some(d=>d.mode==="all"));
+    await click("#feedNotice .primary");
+    await wait(180);
+    assert(!seen().some(d=>d.mode==="all"));
+    await wait(230);
+    assert(seen().some(d=>d.mode==="all"));
+    if(width===375){
+      await mode("review");
+      await named("Полная сверка");
+      await page.waitForSelector(".reviewAnswers");
+      await named("Да",".reviewAnswers");
+      await named("Сохранить ответ");
+      await page.waitForSelector('article[data-source="11"]');
+      await named("Да",".reviewAnswers");
+      await page.selectOption(".reviewDetails select:first-of-type","update");
+      await named("Сохранить ответ");
+      await page.waitForSelector(".reviewNext");
+      assert.equal(answers.at(-1).parent,"full1");
+      assert.equal(answers.at(-1).role,"update");
+      await named("Отчёт");
+      await named("Начать измерение");
+      await page.waitForSelector('#modes [data-mode="selected"][aria-pressed="true"]');
+      assert(requests.some(r=>r.params.get("trial")==="trial1"));
+      await click(".up");await wait(1200);
+      await named("Завершить порцию");
+      await page.waitForFunction(()=>!document.getElementById("feedNotice").textContent.includes("Завершить"));
+      assert(times.some(t=>t.trial==="trial1"&&t.mode==="selected"));
+      report.trial.status="due";
+      await mode("review");
+      await named("Отчёт");
+      await named("Не знаю");
+      assert.equal(controls.at(-1).minutes,null);
+      await named("Остановить сравнение и вернуть A");
+      await named("Отмена",".feedPanel");
+      assert.equal(controls.at(-1).action,"followup");
+      await named("Остановить сравнение и вернуть A");
+      await named("Подтвердить остановку");
+      await named("Возобновить сравнение");
+      assert.equal(controls.at(-1).action,"rollback");
+      await named("Подтвердить возобновление");
+      await page.waitForFunction(()=>document.querySelector(".feedPanel").textContent.includes("Остановить сравнение"));
+      assert.equal(controls.at(-1).action,"resume");
+    }
+    assert.deepEqual(errors,[]);
+    console.log("Passed",width);
+  }finally{await page.close()}
+}
+async function failures(browser){
+  const {page,click,failures,decisions,errors}=await fixture(browser,375);
+  try{
+    await page.waitForSelector(".up");
+    await wait(600);
+    failures.push({label:"dislike",status:503});
+    await click(".down");
+    await page.waitForSelector("#toast button");
+    assert.equal(await page.locator(".down.chosen").count(),0);
+    await click("#toast button");
+    await page.waitForSelector(".down.chosen");
+    const retry=decisions.filter(d=>d.label==="dislike");
+    assert.equal(retry.length,2);
+    assert.deepEqual(retry[0],retry[1]);
+    failures.push({label:"like",status:409});
+    await click(".up");
+    await page.waitForSelector("#toast");
+    assert.equal(await page.locator(".up.chosen").count(),0);
+    await click("#reloadFeed");
+    await page.waitForSelector(".up");
+    await click(".chooseReason");
+    await page.getByRole("button",{name:"Реклама",exact:true}).click();
+    await page.waitForSelector("#toast button");
+    assert.equal(await page.locator("#posts article").count(),2);
+    await click("#toast button");
+    await page.waitForFunction(()=>document.querySelectorAll("#posts article").length===3);
+    assert.equal(await page.locator(".down.chosen").count(),1);
+    await click("#appearance");
+    await page.getByRole("button",{name:"Скрыть отметки подборки"}).click();
+    await page.waitForSelector(".up");
+    assert.equal(await page.locator(".feedMark").count(),0);
+    assert.equal(await page.locator(".why").first().getAttribute("aria-label"),"О подборке");
+    assert(!decisions.some(d=>d.label==="seen"));
+    await page.locator("#scroll").hover();
+    await page.mouse.wheel(0,150);
+    await wait(430);
+    assert(decisions.some(d=>d.label==="seen"&&d.mode==="all"));
+    assert.deepEqual(errors,[]);
+    console.log("Retries, stale vote, ad undo, hide hints, wheel");
+  }finally{await page.close()}
+}
+async function direct(browser,task){
+  const {page,requests,decisions,errors}=await fixture(browser,375,task);
+  try{
+    await page.waitForSelector(".reviewAnswers");
+    await wait(400);
+    assert(!requests.some(r=>r.q==="/api/timeline"&&r.mode!=="review"));
+    assert.equal(requests.find(r=>r.q==="/api/timeline").params.get("task"),task);
+    assert.deepEqual(decisions,[]);
+    assert.deepEqual(errors,[]);
+    console.log("Direct",task);
+  }finally{await page.close()}
+}
+(async()=>{
+  const browser=await chromium.launch({headless:true,channel:"chrome"});
+  try{
+    const widths=process.argv[2]?[+process.argv[2]]:[320,375,390,480,768,1280];
+    for(const width of widths)await test(browser,width);
+    if(widths.includes(375))await failures(browser);
+    for(const task of ["check","help"])await direct(browser,task);
+  }
+  finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});

@@ -59,6 +59,14 @@ class ApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def confirm(self, mid):
+        card = next(c for c in self.request("/api/timeline", self.ui)["items"]
+                    if int(c["mid"]) == mid)
+        self.request("/api/decision", self.ui, payload={
+            "source": card["source"], "mid": mid, "label": "seen", "mode": "all",
+            "revision": card["revision"], "stamp": card["menuStamp"], "proof": card["proof"],
+        })
+
     def test_browser_grant(self):
         self.request("/api/ticket", self.worker, 401, {})
         grant = self.request("/api/ticket", self.ui, payload={})
@@ -67,6 +75,32 @@ class ApiTest(unittest.TestCase):
         self.request("/api/ticket", session, 401, {})
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
+
+    def test_feed_proof_is_bound_to_session_mode_and_current_vote(self):
+        grant = self.request("/api/ticket", self.ui, payload={})
+        session = self.request("/session", payload=grant)["session"]
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=1")
+            store._enqueue(db, "a")
+        card = self.request("/api/timeline", session)["items"][0]
+        body = {
+            "source": "a", "mid": card["mid"], "revision": card["revision"],
+            "proof": card["proof"], "stamp": card["menuStamp"], "mode": "all", "label": "topic",
+        }
+        url = "/api/decision"
+        self.request(url, self.worker, 401, body)
+        self.request(url, self.ui, 409, body)
+        self.request(url, session, 409, dict(body, mode="selected"))
+        self.request(url, session, 409, dict(body, proof=None))
+        self.request(url, session, 409, dict(body, proof=None, mode=None, label="seen"))
+        self.request(url, session, payload=body)
+        self.request(url, session, payload=body)
+        self.request("/api/feed/enter", session, payload={"mode": "review"})
+        self.request(url, session, 409, dict(body, label="seen"))
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_actions").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "topic")
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE seen").fetchone())
 
     def test_categorization_rejects_worker_and_missing_module(self):
         url = "/api/settings/categorization"
@@ -133,7 +167,7 @@ class ApiTest(unittest.TestCase):
         send([card])
         page = self.request("/api/timeline?category=ai", self.ui)
         self.assertEqual(page["items"][0]["manualTopic"], "ai")
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        self.confirm(3)
         send([dict(card, category="games")])
         status = self.request("/api/pilot", self.ui)
         send([dict(card, category="games")])
@@ -265,7 +299,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(early["items"][0]["mid"], "3")
         self.assertNotIn("score", self.request("/api/timeline?mode=review", self.ui)["items"][0])
         self.request("/api/pilot/bookmark?source=a&mid=3&save=true", self.ui, payload={})
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        self.confirm(3)
         self.assertFalse(self.request("/api/timeline", self.ui)["items"])
         for view in ["review", "saved"]:
             self.assertEqual(
@@ -292,5 +326,5 @@ class ApiTest(unittest.TestCase):
             reply = worker.post(self.port, self.worker, "/worker/results", results)
             self.assertEqual(reply["accepted"], accepted)
         self.assertEqual([p["mid"] for p in self.request("/api/feed", self.ui)], ["3"])
-        self.request("/api/decision", self.ui, payload={**decision, "mid": 3, "label": "seen"})
+        self.confirm(3)
         self.assertEqual(self.request("/api/feed", self.ui), [])

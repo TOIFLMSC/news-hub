@@ -9,7 +9,7 @@ async function run(browser,voteScenario=false){
   let phase=voteScenario?1:0,failView=voteScenario;
   const key=i=>String(i).padStart(16,"0");
   const post=i=>({source:"11",mid:String(i),feedKey:key(i),name:"Канал",published:1700000000+i,
-    kind:"messageText",revision:1,menuStamp:key(i).repeat(4),score:.7,
+    kind:"messageText",revision:1,menuStamp:key(i).repeat(4),score:.7,proof:key(i).repeat(4),picked:true,
     category:voteScenario&&i===1?"politics":"tech",
     ad:voteScenario&&i===4,body:"Пост "+i+" "+(i===1||i===4?"Коротко":"Длинное сообщение. ".repeat(330))});
   await page.route("**/*",async route=>{
@@ -18,7 +18,9 @@ async function run(browser,voteScenario=false){
     if(["/","/reader.js","/reader.css","/access.js","/access.css","/favicon.svg","/icon-180.png"].includes(path))
       return send({path:"news_hub/web"+(path==="/"?"/index.html":path)});
     if(path==="/api/decision"){
-      const body=req.postDataJSON();marks.push(body);
+      const body=req.postDataJSON();
+      if(body.label==="exposed")return send({json:{sources:2}});
+      marks.push(body);
       if(body.label==="seen"&&body.mid==="1"&&failView){
         failView=false;
         return send({status:503,json:{}});
@@ -50,9 +52,11 @@ async function run(browser,voteScenario=false){
   const card=n=>page.locator('#posts article[data-mid="'+n+'"]');
   if(voteScenario){
     const first=card(1),views=()=>marks.filter(m=>m.mid==="1"&&m.label==="seen");
-    await first.locator(".votes button").first().waitFor();
+    await first.locator(".up").waitFor();
+    await page.waitForTimeout(500);
+    assert.deepEqual(marks,[]);
     await first.evaluate(el=>{
-      el.querySelector(".votes button").click();
+      el.querySelector(".up").click();
       document.getElementById("scroll").scrollTop=el.offsetHeight+400;
     });
     await page.waitForTimeout(420);
@@ -89,6 +93,9 @@ async function run(browser,voteScenario=false){
   });
   assert.ok(requests.some(x=>x.check&&!x.prefetch));
   assert.ok(requests.some(x=>x.omit===""&&x.batch==="4"));
+  await page.waitForTimeout(500);
+  assert.equal(marks.length,0);
+  await page.locator("#feedNotice .primary").click();
   await page.evaluate(async()=>{
     const sc=document.getElementById("scroll");
     for(let i=0;i<20;i++){
@@ -114,7 +121,7 @@ async function run(browser,voteScenario=false){
   assert.equal(await card(1).count(),0);
   assert.equal(await card(2).count(),0);
   assert.ok(marks.every(m=>m.label==="seen"&&m.source==="11"&&m.mid!=="5"));
-  assert.ok(marks.every(m=>m.revision===1&&m.stamp===post(m.mid).menuStamp));
+  assert.ok(marks.every(m=>m.mode==="all"&&m.proof&&m.revision===1&&m.stamp===post(m.mid).menuStamp));
   assert.deepEqual(errors,[]);
   console.log("Cold recovery, scrolling reads, refresh, prefetch revalidation OK");
 }
@@ -125,7 +132,7 @@ async function continuity(browser){
   const items=[["11",1],["11",2],["11",3],["22",2],["22",3]].map(([source,n])=>({
     source,mid:String(n),name:"Канал "+source,published:1700000000+n,
     feedKey:(source+n).padStart(16,"0"),menuStamp:(source+n).padStart(64,"0"),
-    revision:n,category:"tech",kind:"messageText",body:"Пост "+n+" "+"Текст. ".repeat(600)
+    revision:n,category:"tech",proof:(source+n).padStart(64,"0"),kind:"messageText",body:"Пост "+n+" "+"Текст. ".repeat(600)
   }));
   page.on("pageerror",e=>errors.push(e.message));
   let boundary=0,signal=1,fail=true,failNext=true,threshold=.5,split=false;
@@ -137,7 +144,10 @@ async function continuity(browser){
       return send({path:"news_hub/web"+(path==="/"?"/index.html":path)});
     if(path==="/api/decision"){
       const vote=req.postDataJSON();
+      if(vote.label==="exposed")return send({json:{sources:2}});
       votes.push(vote);
+      const target=items.find(m=>m.mid===vote.mid&&m.source===vote.source);
+      if(target&&vote.label!=="seen"&&vote.label!=="like")target.label=vote.label==="remove"?null:vote.label;
       if(vote.label==="like"&&vote.source==="22"&&delayedLike){
         if(!delayedLike.started){
           delayedLike.started=true;
@@ -182,10 +192,13 @@ async function continuity(browser){
   const card=(source,mid)=>page.locator('#posts article[data-source="'+source+'"][data-mid="'+mid+'"]');
   await click("#news");
   await card(11,2).evaluate(el=>{
-    el.querySelector(".votes button").click();
+    el.querySelector(".up").click();
     el.scrollIntoView({block:"start",behavior:"instant"});
   });
-  await page.waitForFunction(()=>document.querySelector("#toast").textContent.includes("Не удалось"));
+  await page.waitForFunction(()=>document.querySelector("#toast").textContent.includes("Повторить"));
+  await click("#toast button");
+  await page.waitForFunction(()=>!pendingWrites.size);
+  assert.equal(votes[0].actionId,votes[1].actionId);
   const scroll=await page.evaluate(()=>sc.scrollTop);
   assert(scroll>0);
   await click("#tg");
@@ -195,29 +208,32 @@ async function continuity(browser){
   await page.waitForFunction(()=>!pendingWrites.size);
   assert.equal(boundary,2);
   await click("#news");
-  await card(11,2).waitFor();
-  assert.equal(await card(11,1).count(),1);
+  await card(11,3).waitFor();
+  assert.equal(await card(11,1).count(),0);
+  assert.equal(await card(11,2).count(),0);
   assert.equal(await card(22,2).count(),1);
-  assert.equal(await page.evaluate(()=>sc.scrollTop),scroll);
-  assert.equal(await card(11,2).locator(".votes button").first().getAttribute("aria-pressed"),"true");
+  assert.ok(scroll>0);
   await page.waitForFunction(()=>topicCounts.tech===3&&!loading);
+  await card(22,2).evaluate(el=>el.scrollIntoView({block:"start",behavior:"instant"}));
+  const restored=await page.evaluate(()=>sc.scrollTop);
+  assert.ok(restored>0);
   await click("#tg");
   await click("#news");
+  await card(22,2).waitFor();
+  assert.equal(await page.evaluate(()=>sc.scrollTop),restored);
   await page.locator("#moreFeed").evaluate(b=>b.click());
   await page.locator("#moreFeed[data-retry]").waitFor();
   await click("#tg");
   await click("#news");
-  await page.locator("#moreFeed[data-retry]").evaluate(b=>b.click());
+  await page.locator("#moreFeed").evaluate(b=>b.click());
   await card(22,3).waitFor();
-  await card(11,1).locator(".votes button").first().click();
-  await page.waitForFunction(()=>!pendingWrites.size);
   assert.equal(await page.evaluate(()=>topicCounts.tech),3);
-  assert.equal(votes.filter(v=>v.label==="like").length,3);
+  assert.equal(votes.filter(v=>v.label==="like").length,2);
   assert.equal(votes[0].stamp,items[1].menuStamp);
   for(const [mid,status] of [[2,503],[3,200]]){
     delayedLike={};
-    const target=card(22,mid),key="like/22/"+mid;
-    await target.locator(".votes button").first().evaluate(b=>b.click());
+    const target=card(22,mid),key="22/"+mid+"/vote";
+    await target.locator(".up").evaluate(b=>b.click());
     await page.waitForFunction(k=>retries.has(k),key);
     const started=page.waitForRequest(req=>req.url().endsWith("/api/decision")&&req.postDataJSON().label==="like");
     await page.evaluate(()=>window.dispatchEvent(new Event("online")));
@@ -233,12 +249,18 @@ async function continuity(browser){
   assert.equal(votes.filter(v=>v.source==="22"&&v.label==="like").length,4);
   for(const [mid,status,remove] of [[2,503,false],[3,200,false],[2,503,true],[3,200,true]]){
     delayedLike={started:true};
-    const target=card(22,mid),key="like/22/"+mid;
+    const target=card(22,mid),key="22/"+mid+"/vote";
+    await target.locator(".up").waitFor();
     const started=page.waitForRequest(req=>req.url().endsWith("/api/decision")&&req.postDataJSON().label==="like");
-    await target.locator(".votes button").first().evaluate(b=>b.click());
+    await target.locator(".up").evaluate(b=>b.click());
     await started;
     await click("#tg");
     await click('[data-cid="22"]');
+    await target.locator(".down").waitFor();
+    if(await target.locator(".down.chosen").count()){
+      await target.locator(".down").evaluate(b=>b.click());
+      await target.locator(".down.chosen").waitFor({state:"detached"});
+    }
     await target.locator(".down").evaluate(b=>b.click());
     await target.locator(".down.chosen").waitFor();
     if(remove){
@@ -250,18 +272,21 @@ async function continuity(browser){
     assert.equal(await page.evaluate(k=>retries.has(k),key),false);
     delayedLike=null;
     await click("#news");
+    await card(11,3).waitFor();
+    if(await page.locator("#moreFeed").count())await page.locator("#moreFeed").evaluate(b=>b.click());
     await target.waitFor();
     assert.equal(await target.evaluate(el=>el.message.label),remove?null:"dislike");
   }
   assert.equal(votes.filter(v=>v.source==="22"&&v.label==="like").length,8);
   await click("#savedPosts");
-  await card(11,3).locator(".votes button").first().click();
+  await card(11,3).locator(".up").click();
   await page.waitForFunction(()=>!pendingWrites.size);
   assert.equal(votes.at(-1).label,"like");
-  assert.equal(votes.at(-1).stamp,undefined);
+  assert.equal(votes.at(-1).stamp,items[2].menuStamp);
+  assert.equal(votes.at(-1).mode,"saved");
   await click("#savedPosts");
-  await card(11,1).waitFor();
-  assert.equal(await card(11,2).count(),1);
+  await card(11,3).waitFor();
+  assert.equal(await card(11,2).count(),0);
   await click("#reloadFeed");
   await card(11,3).waitFor();
   assert.equal(await card(11,1).count(),0);

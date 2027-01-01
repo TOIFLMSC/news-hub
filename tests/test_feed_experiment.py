@@ -1,0 +1,365 @@
+"""No network, real messages, model weights or external actions."""
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from news_hub import experiment, feed_pilot, pilot, store
+from news_hub.api import Decision, create_app
+from news_hub.reader import original
+
+
+def message(mid, text, link=None):
+    entities = (
+        []
+        if not link
+        else [{"offset": 0, "length": 1, "type": {"@type": "textEntityTypeTextUrl", "url": link}}]
+    )
+    return {
+        "chat_id": 17,
+        "id": mid,
+        "date": mid,
+        "is_channel_post": True,
+        "can_be_saved": True,
+        "content": {"@type": "messageText", "text": {"text": text, "entities": entities}},
+    }
+
+
+def publish(db, invert=False):
+    at = int(time.time())
+    db.execute("UPDATE feed_plan SET run_at=?", (at,))
+    db.execute("UPDATE jobs SET pending=1")
+    version = pilot.config(db)["version"]
+    batch = store.claim(db, semantic=True)["items"]
+    experiment.enrich(db, batch)
+    for i, item in enumerate(batch):
+        score = 0.8 if (i % 2 == 0) != invert else 0.2
+        shadow = {
+            "version": experiment.RULES,
+            "profile": "c" * 64,
+            "at": item["shadowAt"],
+            "b": 1 - score,
+            "b0": score,
+            "channel": 0.5,
+            "tfidf": 0.55,
+            "recent": 1 - score,
+            "neighbors": 0.45,
+            "mode": "neighbors",
+            "near": None,
+        }
+        row = SimpleNamespace(
+            lease=item["lease"],
+            score=score,
+            event=item["key"],
+            model="example",
+            category="tech",
+            shadow=shadow,
+            ad=False,
+        )
+        if not pilot.stage(db, row, version):
+            raise AssertionError
+    if not pilot.publish(db, version, "example", 0, 1, 0):
+        raise AssertionError
+
+
+class FeedExperiment(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "test.sqlite"
+        store.migrate(self.path)
+        store.migrate(self.path)
+        with store.transaction(self.path) as db:
+            store.read_to(db, "17", 0)
+            db.execute("UPDATE sources SET active=1 WHERE id='17'")
+            for n in range(1, 21):
+                original(db, [message(n, f"пост {n}")])
+            publish(db)
+        app = create_app(self.path, "synthetic")
+        self.routes = {r.path: r.endpoint for r in app.routes}
+        self.timeline = self.routes["/api/timeline"]
+        self.report = self.routes["/api/feed/report"]
+        self.answer = self.routes["/api/feed/answer"]
+
+    async def test_blind_sample_is_stable_and_weighted_away_from_training(self):
+        page = await self.timeline(mode="review", task="check")
+        self.assertEqual(page["progress"]["total"], 8)
+        m = page["items"][0]
+        self.assertNotIn("score", m)
+        self.assertNotIn("label", m)
+        self.assertEqual(page, await self.timeline(mode="review", task="check"))
+        yes = feed_pilot.Answer(
+            question=m["question"], answer="yes", important=True, stamp=m["menuStamp"]
+        )
+        self.assertEqual(await self.answer(yes), await self.answer(yes))
+        with self.assertRaises(HTTPException):
+            await self.answer(yes.model_copy(update={"important": False}))
+        with store.transaction(self.path) as db:
+            groups = db.execute(
+                "SELECT arm,size,taken,count(*) FROM feed_questions GROUP BY arm"
+            ).fetchall()
+            self.assertEqual([tuple(r) for r in groups], [(0, 10, 4, 4), (1, 10, 4, 4)])
+            self.assertFalse(db.execute("SELECT 1 FROM ratings").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
+            before = [tuple(r) for r in db.execute("SELECT * FROM feed_first")]
+            publish(db, True)
+            self.assertEqual(before, [tuple(r) for r in db.execute("SELECT * FROM feed_first")])
+        self.assertFalse((await self.report())["canStart"])
+
+    async def test_help_preserves_both_lists_and_counts_once(self):
+        before = await self.timeline(mode="selected")
+        m = (await self.timeline(mode="review", task="help"))["items"][0]
+        vote = feed_pilot.Answer(question=m["question"], answer="yes")
+        await self.answer(vote)
+        await self.answer(vote)
+        self.assertEqual(len(before["items"]), len((await self.timeline(mode="selected"))["items"]))
+        all_rows = (await self.timeline())["items"]
+        row = next(r for r in all_rows if r["mid"] == m["mid"])
+        self.assertEqual(row["label"], "like")
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings").fetchone()[0], 1)
+            self.assertFalse(db.execute("SELECT 1 FROM selected_reads").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 20)
+        await self.routes["/api/decision"](
+            Decision(
+                mode="all",
+                source="17",
+                mid=row["mid"],
+                revision=row["revision"],
+                proof=row["proof"],
+                stamp=row["menuStamp"],
+                label="seen",
+            )
+        )
+        self.assertEqual((await self.report())["votes"], {})
+
+    async def test_edited_or_revoked_question_fails_closed(self):
+        for revoke in (False, True):
+            q = (await self.timeline(mode="review", task="check"))["items"][0]
+            with store.transaction(self.path) as db:
+                if revoke:
+                    db.execute("UPDATE sources SET active=0")
+                else:
+                    db.execute("UPDATE posts SET revision=999 WHERE mid=?", (q["mid"],))
+            with self.assertRaises(HTTPException):
+                await self.answer(feed_pilot.Answer(question=q["question"], answer="yes"))
+            with store.transaction(self.path) as db:
+                self.assertFalse(db.execute("SELECT 1 FROM ratings").fetchone())
+
+    async def test_selected_read_independent_and_anchor(self):
+        get = self.routes["/api/feed/anchor"]
+        rows = (await self.timeline(mode="selected"))["items"]
+        m = rows[3]
+        await get(
+            feed_pilot.Anchor(
+                mode="selected", source=m["source"], mid=m["mid"], revision=m["revision"]
+            )
+        )
+        self.assertEqual(
+            (await self.timeline(mode="selected", resume=True))["items"][0]["mid"], m["mid"]
+        )
+        await self.routes["/api/decision"](
+            Decision(
+                mode="selected",
+                source="17",
+                mid=m["mid"],
+                revision=m["revision"],
+                proof=m["proof"],
+                stamp=m["menuStamp"],
+                label="seen",
+            )
+        )
+        self.assertEqual(len((await self.timeline(mode="selected"))["items"]), 9)
+        self.assertEqual(
+            len((await self.timeline(mode="selected", include_read=True))["items"]), 10
+        )
+        self.assertEqual(len((await self.timeline())["items"]), 20)
+        self.assertEqual((await self.report())["votes"], {"neutral": 1})
+
+    async def test_only_exact_duplicates_fold(self):
+        with store.transaction(self.path) as db:
+            for mid, text, url in [
+                (21, "Да  7", "https://example.org/A"),
+                (22, "ДА 7", "https://example.org/A"),
+                (23, "Да 7", "https://example.org/a"),
+                (24, "Да 8", "https://example.org/A"),
+            ]:
+                original(db, [message(mid, text, url)])
+            db.execute("UPDATE jobs SET score=.75 WHERE mid>20")
+            rows = pilot.page(db, "selected", "all", (-1, "", -1), fold=True)[0]
+            self.assertEqual(len(rows), 13)
+            self.assertEqual(len(pilot.page(db, "all", "all", (-1, "", -1), limit=30)[0]), 24)
+        copies = await self.timeline(mode="selected", copies_of=pilot.token("17", 21)[:16])
+        self.assertEqual([m["mid"] for m in copies["items"]], ["22"])
+
+    async def test_rollback_keeps_profile_and_old_messages(self):
+        await self.routes["/api/feed/control"](feed_pilot.Control(action="rollback"))
+        self.assertEqual(len((await self.timeline())["items"]), 20)
+        with store.transaction(self.path) as db:
+            items = [{"lease": "example"}]
+            experiment.enrich(db, items)
+            self.assertNotIn("shadowAt", items[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_first").fetchone()[0], 20)
+
+    def test_bounds(self):
+        rows = [
+            {
+                "familiar": False,
+                "task": "window",
+                "size": 1,
+                "taken": 1,
+                "b": x,
+                "answer": a,
+                "unavailable": False,
+                "important": False,
+            }
+            for x, a in [(1, "yes")] * 4 + [(None, "yes"), (0, None)]
+        ]
+        m = feed_pilot.quality(rows, "b")
+        self.assertAlmostEqual(m["low"], 4 / 6)
+        self.assertAlmostEqual(m["high"], 4 / 5)
+
+    def test_time_unknown_is_not_zero(self):
+        rows = [
+            {
+                "arm": arm,
+                "started": n * 86400,
+                "sources": "a",
+                "total": 12,
+                "media": 1,
+                "finished": 1,
+                "remaining": 0,
+                "invalid": False,
+                "responded": True,
+                "seconds": seconds,
+                "support": 0,
+                "catchup": 0,
+                "external": 0,
+            }
+            for n, (arm, seconds) in enumerate([("all", 1200), ("A", 1140), ("B", 720)])
+        ]
+        rows[-1]["support"] = 120
+        self.assertAlmostEqual(feed_pilot.summarize(rows)["total"], 0.30)
+        rows[-1]["external"] = None
+        m = feed_pilot.summarize(rows)
+        self.assertIsNone(m["total"])
+        self.assertAlmostEqual(m["reading"], 0.40)
+        rows[-1]["external"] = 360
+        self.assertEqual(feed_pilot.summarize(rows)["total"], 0)
+
+    async def test_trial_snapshot_and_mode(self):
+        with patch.object(feed_pilot, "study", return_value={"ready": True}):
+            for expected in ["all", "A", "B"]:
+                with store.transaction(self.path) as db:
+                    feed_pilot.start_trial(db, None, int(time.time()))
+                    t = feed_pilot.latest(db)
+                    self.assertEqual(t["arm"], expected)
+                mode = "all" if expected == "all" else "selected"
+                result = await self.timeline(mode=mode, trial=t["id"])
+                self.assertEqual(len(result["items"]), 20 if mode == "all" else 10)
+                if expected == "B":
+                    self.assertEqual(result["items"][0]["mid"], "2")
+                with self.assertRaises(HTTPException):
+                    await self.timeline(mode="missed", trial=t["id"])
+                with store.transaction(self.path) as db:
+                    db.execute("UPDATE feed_trials SET invalid=1")
+                    db.execute("DELETE FROM feed_cohort")
+
+    async def test_bound_cursor_wrong_filter_and_new_generation(self):
+        page = await self.timeline(mode="selected", batch=4)
+        self.assertTrue(page["next"])
+        nxt = await self.timeline(mode="selected", batch=4, cursor=page["next"])
+        self.assertFalse({m["mid"] for m in nxt["items"]} & {m["mid"] for m in page["items"]})
+        for args in (
+            {"mode": "all"},
+            {"mode": "selected", "category": "tech"},
+            {"mode": "selected", "include_read": True},
+        ):
+            with self.assertRaises(HTTPException):
+                await self.timeline(cursor=page["next"], **args)
+        with store.transaction(self.path) as db:
+            publish(db, True)
+        with self.assertRaises(HTTPException):
+            await self.timeline(mode="selected", cursor=page["next"])
+
+    async def test_pinned_teaching_score_and_immutable_first(self):
+        m = (await self.timeline(mode="review", task="help"))["items"][0]
+        key = ("17", int(m["mid"]))
+
+        def score(db):
+            return db.execute("SELECT score FROM jobs WHERE source=? AND mid=?", key).fetchone()[0]
+
+        with store.transaction(self.path) as db:
+            before = score(db)
+        await self.answer(feed_pilot.Answer(question=m["question"], answer="yes"))
+        with store.transaction(self.path) as db:
+            publish(db, True)
+            self.assertEqual(score(db), before)
+            row = pilot.examples(db, True, 0)[0]
+            info = pilot.identity(row)
+            self.assertEqual(info["feedbackOrigin"], "help")
+            self.assertIn(info["key"], pilot.manifest(db))
+            self.assertTrue(info["ratedAt"])
+            store.rate(db, *key, None, preserve=True)
+            self.assertFalse(experiment.retained(db, key))
+
+    def test_window_registered_at_intake_no_prediction_required(self):
+        now = int(time.time())
+        day = now // 86400 - 1
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_plan SET started=?", ((day - 8) * 86400,))
+            db.execute("UPDATE feed_arrivals SET arrived=?", (day * 86400 + 7 * 3600,))
+            db.execute("DELETE FROM audit WHERE mid=3")
+            db.execute("DELETE FROM posts WHERE mid=4")
+            feed_pilot.reserve(db, day, "window", None, now)
+            feed_pilot.reserve(db, day, "window", None, now)
+            rows = db.execute(
+                "SELECT mid FROM feed_questions WHERE task='window' ORDER BY rowid"
+            ).fetchall()
+            self.assertEqual([x[0] for x in rows], list(range(1, 9)))
+            self.assertEqual(feed_pilot.study(db, now)["windowCount"], 8)
+
+    def test_stratified_denominators(self):
+        rows = [
+            {
+                "answer": "yes",
+                "task": "check",
+                "familiar": 0,
+                "unavailable": 0,
+                "taken": 4,
+                "size": size,
+                "A": int(size == 90),
+                "important": 0,
+            }
+            for size in [90] * 4 + [10] * 4
+        ]
+        result = feed_pilot.quality(rows, "A")
+        self.assertEqual((result["reviewed"], result["selected"]), (100, 90))
+        self.assertAlmostEqual(result["recall"], 0.9)
+        self.assertIsNone(feed_pilot.quality([], "A")["recall"])
+
+    async def test_controlled_time_limit_and_no_early_promotion(self):
+        with self.assertRaises(HTTPException):
+            await self.routes["/api/feed/control"](feed_pilot.Control(action="start"))
+        with store.transaction(self.path) as db:
+            with patch.object(feed_pilot, "study", return_value={"ready": True}):
+                now = int(time.time())
+                feed_pilot.start_trial(db, None, now - 60)
+            t = feed_pilot.latest(db)
+            item = SimpleNamespace(seconds=10, trial=t["id"], mode="all")
+            with patch.object(feed_pilot.time, "time", return_value=now):
+                feed_pilot.timing(db, item)
+                feed_pilot.timing(db, item)
+            self.assertEqual(feed_pilot.latest(db)["seconds"], 10)
+            reply = feed_pilot.Control(action="followup", trial=t["id"], minutes=None)
+            with self.assertRaises(HTTPException):
+                feed_pilot.control(db, reply, None)
+            with patch.object(feed_pilot.time, "time", return_value=now + 86400):
+                feed_pilot.control(db, reply, None)
+            self.assertIsNone(feed_pilot.latest(db)["external"])

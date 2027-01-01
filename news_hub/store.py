@@ -8,7 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import pilot, promotions, source_health, vision_meter
+from . import experiment, feed_state, pilot, promotions, source_health, vision_meter
 
 PHOTO_TTL = 48 * 3600
 
@@ -216,6 +216,7 @@ def compact(db, source):
     """Keep scores/IDs where needed, never archive read material in a linked account."""
     if not db.execute("SELECT 1 FROM owner").fetchone():
         return
+    feed_state.expire(db)
     db.execute(
         """DELETE FROM posts WHERE source=? AND mid<=
         (SELECT read_until FROM sources WHERE id=?)
@@ -227,8 +228,7 @@ def compact(db, source):
     )
     db.execute(
         """UPDATE posts SET body='' WHERE source=? AND body!='' AND
-        (seen OR mid<=(SELECT read_until FROM sources WHERE id=posts.source)
-         OR EXISTS(SELECT 1 FROM ratings r WHERE r.source=posts.source AND r.mid=posts.mid))""",
+        (seen OR mid<=(SELECT read_until FROM sources WHERE id=posts.source))""",
         (source,),
     )
 
@@ -255,7 +255,7 @@ def migrate(path):
         if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
             raise ValueError("unsupported schema")
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + PROMPT_SCHEMA)
+        db.executescript("BEGIN IMMEDIATE;" + SCHEMA + pilot.SCHEMA + PROMPT_SCHEMA + feed_state.SCHEMA)
         source_health.migrate(db)
         # Older writers can replace a correction without firing a DELETE trigger.
         # Legacy snapshots lack a verifiable target or the complete album membership.
@@ -281,34 +281,8 @@ def migrate(path):
         )
         if "retired" not in {r[1] for r in db.execute("PRAGMA table_info(private_posts)")}:
             db.execute("ALTER TABLE private_posts ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
-        if "legacy" not in {r[1] for r in db.execute("PRAGMA table_info(feed_reads)")}:
-            # Earlier queues mixed unstamped client requests with imported views.
-            db.execute("ALTER TABLE feed_reads ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0")
-            db.execute("ALTER TABLE feed_reads ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")
-            db.execute("DELETE FROM feed_reads WHERE stamp IS NULL")
-        # Existing impressions, including stamped ones, only authorize their old prefix.
-        if "jump" not in {r[1] for r in db.execute("PRAGMA table_info(feed_reads)")}:
-            db.execute("ALTER TABLE feed_reads ADD COLUMN jump INTEGER NOT NULL DEFAULT 0")
-        if db.execute("INSERT OR IGNORE INTO feed_read_state(id) VALUES(1)").rowcount:
-            # Import once. An old vote also set seen, so any rating is ambiguous.
-            # A withdrawn vote that left no rating cannot be distinguished from a view.
-            db.execute(
-                """INSERT INTO feed_reads(source,mid,revision,legacy,parts)
-                   SELECT p.source,p.mid,p.revision,1,json_array(p.mid)
-                   FROM posts p JOIN sources s ON s.id=p.source
-                   JOIN audit USING(source,mid,revision)
-                   LEFT JOIN ratings r USING(source,mid)
-                   LEFT JOIN ad_flags f USING(source,mid)
-                   LEFT JOIN ad_audit a USING(source,mid,revision)
-                   LEFT JOIN jobs j USING(source,mid)
-                   WHERE p.seen AND p.body='' AND p.revision>0 AND p.mid>s.read_until
-                   AND s.active AND NOT s.excluded AND r.mid IS NULL AND j.mid IS NULL
-                   AND f.mid IS NULL AND a.mid IS NULL
-                   AND NOT EXISTS(SELECT 1 FROM album_parts b WHERE b.source=p.source
-                                  AND b.mid=p.mid)
-                   AND NOT EXISTS(SELECT 1 FROM audit old WHERE old.source=p.source
-                                  AND old.mid=p.mid AND old.revision!=p.revision)"""
-            )
+        feed_state.migrate(db)
+        experiment.migrate(db)
         db.commit()
 
 
@@ -427,6 +401,7 @@ def suspend_private(db, source):
     if not mids:
         return
     keys = [(source, mid) for mid in mids]
+    feed_state.forget(db, keys)
     # Retain only the proof of a paid dependency before the job trigger clears its cache.
     db.execute(
         """INSERT OR IGNORE INTO private_context(source,mid,parent,stamp)
@@ -621,21 +596,22 @@ def retire_imported(db):
     return retired
 
 
-def _refresh(db):
+def _refresh(db, *, preserve=False):
     # Keep the last published feed available while the desktop is offline.
     pilot.invalidate(db)
     db.execute(
         "UPDATE jobs SET pending=1,lease=NULL,expires=NULL WHERE pending=0 OR lease IS NOT NULL"
     )
-    retire_imported(db)
+    if not preserve:
+        retire_imported(db)
 
 
-def rate(db, source, mid, label, *, analyze=None):
+def rate(db, source, mid, label, *, analyze=None, preserve=False):
     if label != "like":
         invalidate_origin(db, source, mid, keep_paid=True)
     if label is None:
         if db.execute("DELETE FROM ratings WHERE source=? AND mid=?", (source, mid)).rowcount:
-            _refresh(db)
+            _refresh(db, preserve=preserve)
         return
     if label not in LABELS:
         raise ValueError("unknown signal")
@@ -646,8 +622,10 @@ def rate(db, source, mid, label, *, analyze=None):
     state = db.execute("SELECT active,excluded FROM sources WHERE id=?", (source,)).fetchone()
     if state and state["excluded"]:
         raise ValueError("explicitly excluded channel")
-    if not db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid)).rowcount:
+    if not db.execute("SELECT 1 FROM posts WHERE source=? AND mid=?", (source, mid)).fetchone():
         raise KeyError("unknown original")
+    if not preserve:
+        db.execute("UPDATE posts SET seen=1 WHERE source=? AND mid=?", (source, mid))
     if analyze:
         db.execute("INSERT OR IGNORE INTO jobs(source,mid) VALUES(?,?)", (source, mid))
         db.execute("INSERT OR REPLACE INTO origin_work VALUES(?,?,?)", (source, mid, analyze))
@@ -657,9 +635,9 @@ def rate(db, source, mid, label, *, analyze=None):
         )
         for table in ("workset", "staging", "predictions", "deferred_jobs", "cloud_topics"):
             db.execute(f"DELETE FROM {table} WHERE source=? AND mid=?", (source, mid))
-    elif label != "like" or not db.execute(
+    elif not preserve and (label != "like" or not db.execute(
         "SELECT 1 FROM origin_work WHERE source=? AND mid=?", (source, mid)
-    ).fetchone():
+    ).fetchone()):
         db.execute("DELETE FROM jobs WHERE source=? AND mid=?", (source, mid))
     if state and state["active"] and db.execute(
         """SELECT 1 FROM ratings JOIN posts USING(source,mid,revision)
@@ -674,7 +652,7 @@ def rate(db, source, mid, label, *, analyze=None):
     )
     db.execute("UPDATE sources SET active=1 WHERE id=?", (source,))
     compact(db, source)
-    _refresh(db)
+    _refresh(db, preserve=preserve)
     _enqueue(db, source)
 
 
