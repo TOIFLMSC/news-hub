@@ -404,6 +404,41 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                 feed_pilot.control(db, reply, None)
             self.assertIsNone(feed_pilot.latest(db)["external"])
 
+    def test_only_starting_browser_can_certify_measurements(self):
+        now = int(time.time())
+        with store.transaction(self.path) as db:
+            for n, (answer_device, incomplete, expected) in enumerate(
+                [
+                    ("a" * 32, False, 0),
+                    ("b" * 32, False, -1),
+                    (None, False, -1),
+                    ("a" * 32, True, -1),
+                ]
+            ):
+                trial = str(n)
+                db.execute(
+                    """INSERT INTO feed_trials
+                    (id,sequence,arm,started,total,media,sources,finished,seconds,remaining,device)
+                    VALUES(?,?,'B',?,1,0,'same',?,15,0,?)""",
+                    (trial, n, now - 86401, now - 86000, pilot.token(trial, "a" * 32)),
+                )
+                self.assertEqual(feed_pilot.report(db, None)["trial"]["status"], "due")
+                self.assertNotIn("device", feed_pilot.report(db, None)["trial"])
+                feed_pilot.control(db, feed_pilot.Control(action="incomplete", trial=trial), None)
+                self.assertEqual(feed_pilot.latest(db)["remaining"], 0)
+                feed_pilot.control(
+                    db,
+                    feed_pilot.Control(
+                        action="followup",
+                        trial=trial,
+                        device=answer_device,
+                        minutes=0,
+                        incomplete=incomplete,
+                    ),
+                    None,
+                )
+                self.assertEqual(feed_pilot.latest(db)["remaining"], expected)
+
     def test_unseen_boundary_losses(self):
         with store.transaction(self.path) as db:
             db.execute("UPDATE jobs SET score=0.8")
@@ -424,7 +459,7 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
         now = int(time.time())
         day = now // 86400 - 14
         with store.transaction(self.path) as db:
-            for n in range(21, 28):
+            for n in range(21, 33):
                 original(db, [message(n, f"пост {n}")])
             publish(db)
             db.execute("UPDATE feed_plan SET started=?", (day * 86400,))
@@ -476,6 +511,12 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(feed_pilot.study(db, now)["fallback"], 1)
             future = (day + 15) * 86400 + 8 * 3600
             db.execute("UPDATE feed_arrivals SET arrived=? WHERE mid>24", (future - 10,))
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM feed_arrivals WHERE arrived=?", (future - 10,)
+                ).fetchone()[0],
+                8,
+            )
             with patch.object(feed_pilot.time, "time", return_value=future):
                 feed_pilot.take(db, "help", None)
             self.assertEqual(feed_pilot.study(db, future)["windowCount"], 24)

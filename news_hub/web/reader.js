@@ -4642,7 +4642,10 @@ function readingIntent(e){
 }
 for(const event of ["wheel","touchmove","keydown"])sc.addEventListener(event,readingIntent,{passive:true});
 let activeReferences=[];
-const timingRequests=new Map(),lostTimings=new Set();
+const timingRequests=new Map(),lostTimings=new Set(),trialDevices=new Map();
+const deviceKey=id=>"pilot.device."+id;
+const trialDevice=id=>trialDevices.get(id)??preference(deviceKey(id),null);
+const timingOpen=()=>!trial||trial.status!=="due"&&(trial.until==null||Date.now()<trial.until*1000);
 const timingKey=id=>"pilot.incomplete."+id;
 const incompleteTiming=id=>lostTimings.has(id)||preference(timingKey(id),false);
 function markIncomplete(id){
@@ -4661,9 +4664,11 @@ function flushActivity(){
   if(!activeSeconds)return;
   const seconds=activeSeconds;
   activeSeconds=0;
+  if(!timingOpen())return;
   const mode=news?feedMode:"telegram";
   const body={mode,seconds,trial:trial?.id};
   if(!body.trial)return api("/api/pilot/time",body).catch(error);
+  body.device=trialDevice(body.trial);
   body.references=mode==="review"||mode==="telegram"?[]:activeReferences;
   const request=api("/api/pilot/time",body).catch(e=>{
     markIncomplete(body.trial);
@@ -4673,7 +4678,7 @@ function flushActivity(){
   return request;
 }
 setInterval(()=>{
-  if(!controlling&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+  if(!controlling&&timingOpen()&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
     if(trial&&news&&feedMode!=="review"&&!activeReferences.length)return;
     if(++activeSeconds>=15)flushActivity();
   }
@@ -4841,7 +4846,13 @@ function renderReport(box,report){
   if(!active)box.append(create("h3","Версия подборки · "+report.variant));
   if(report.paused&&!report.lines?.some(line=>line.includes("приостановлено")))box.append(create("p","Сравнение приостановлено."));
   for(const line of report.lines||[])box.append(create("p",line));
-  if(report.canStart)box.append(button("Начать измерение",()=>control("start"),"primary"));
+  if(report.canStart){
+    box.append(create("p","Читай и отвечай на вопросы на одном устройстве. При смене устройства порция не войдёт в сравнение."),
+      button("Начать измерение",()=>control("start"),"primary"));
+  }
+  if(active&&(active.otherDevice||!trialDevice(active.id))){
+    box.append(create("p","Измерение начато на другом устройстве. Для зачёта вернись на него."));
+  }
   if(active?.status==="reading"){
     box.append(button("Продолжить чтение",()=>{picker.close();return showMode(active.mode)}));
     box.append(button("Завершить порцию",()=>control("finish")));
@@ -4883,11 +4894,19 @@ async function control(action,data={}){
     if(finalizing)await Promise.allSettled([...timingRequests.keys()]);
     if(view!==epoch)return;
     const payload={action,trial:trial?.id,...data};
-    if(finalizing&&payload.trial&&incompleteTiming(payload.trial))payload.incomplete=true;
+    if(action==="start")payload.device=crypto.randomUUID().replaceAll("-","");
+    if(finalizing){
+      payload.device=trialDevice(payload.trial);
+      if(payload.trial&&incompleteTiming(payload.trial))payload.incomplete=true;
+    }
     const report=await writeFeed("/api/feed/control",payload);
+    if(action==="start"&&report.trial?.id){
+      trialDevices.set(report.trial.id,payload.device);
+      remember(deviceKey(report.trial.id),payload.device);
+    }
     if(view!==epoch)return;
     trial=report.trial;
-    if(finalizing&&payload.incomplete)toast("Замер неполный. Порция исключена из сравнения.");
+    if(finalizing&&(payload.incomplete||!payload.device))toast("Замер неполный. Порция исключена из сравнения.");
     if(action==="confirm"){
       await switchView(true);
       toast("Разбор подтверждён");
@@ -4897,7 +4916,7 @@ async function control(action,data={}){
     }else if(picker.open&&pickerBody.querySelector(".feedPanel"))renderReport(pickerBody.querySelector(".feedPanel"),report);
     else{
       feedNotice();
-      if(!payload.incomplete)toast("Порция завершена");
+      if(!payload.incomplete&&payload.device)toast("Порция завершена");
     }
   }catch(e){if(picker.open)warn(e);else error(e)}
   finally{controlling=false}

@@ -41,6 +41,7 @@ class Control(BaseModel):
         "incomplete",
     ]
     incomplete: bool = False
+    device: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     question: str | None = Field(default=None, max_length=32)
     minutes: int | None = Field(default=None, ge=0, le=1440)
@@ -407,6 +408,12 @@ def timing(db, item):
                 # Attribution of a mixed interval is unknown. Keep reading, exclude the cost.
                 db.execute("UPDATE feed_trials SET remaining=-1 WHERE id=?", (item.trial,))
                 return
+        if (
+            row["device"]
+            and pilot.token(item.trial, getattr(item, "device", None)) != row["device"]
+        ):
+            db.execute("UPDATE feed_trials SET remaining=-1 WHERE id=?", (item.trial,))
+            return
         first = max(row["started"], now - item.seconds)
         n = db.executemany(
             "INSERT OR IGNORE INTO feed_clock VALUES(?,?,?)",
@@ -654,6 +661,7 @@ def report(db, verified):
         status = "due" if now >= t["started"] + DAY else "pending" if t["finished"] else "reading"
         trial = {
             "id": t["id"],
+            "until": t["started"] + DAY,
             "mode": "all" if t["arm"] == "all" else "selected",
             "status": status,
         }
@@ -781,7 +789,7 @@ def report(db, verified):
     }
 
 
-def start_trial(db, verified, now):
+def start_trial(db, verified, now, device=None):
     t = latest(db)
     if not study(db, now)["ready"] or (t and not t["invalid"] and not t["responded"]):
         conflict()
@@ -822,9 +830,19 @@ def start_trial(db, verified, now):
         raise HTTPException(409, "Дождись парного расчёта свежих постов.")
     sources = pilot.token(*sorted({r["source"] for r in rows}))
     db.execute(
-        """INSERT INTO feed_trials(id,sequence,arm,started,total,media,sources,cycle)
-        VALUES(?,?,?,?,?,?,?,?)""",
-        (trial, seq, arm, now, len(rows), sum(bool(r["media"]) for r in rows), sources, p["cycle"]),
+        """INSERT INTO feed_trials(id,sequence,arm,started,total,media,sources,cycle,device)
+        VALUES(?,?,?,?,?,?,?,?,?)""",
+        (
+            trial,
+            seq,
+            arm,
+            now,
+            len(rows),
+            sum(bool(r["media"]) for r in rows),
+            sources,
+            p["cycle"],
+            pilot.token(trial, device) if device else None,
+        ),
     )
     seen = set()
     for r in rows:
@@ -840,15 +858,13 @@ def start_trial(db, verified, now):
 
 def control(db, item, verified):
     now = int(time.time())
-    if item.incomplete or item.action == "incomplete":
-        # A retransmission or another tab may arrive after the follow-up.
+    if item.action == "incomplete":
         db.execute(
             """UPDATE feed_trials SET remaining=-1 WHERE id=?
-            AND cycle=(SELECT cycle FROM feed_plan)""",
-            (item.trial,),
+            AND cycle=(SELECT cycle FROM feed_plan) AND started>?""",
+            (item.trial, now - DAY),
         )
-        if item.action == "incomplete":
-            return
+        return
     if item.action == "confirm":
         try:
             day = (
@@ -871,11 +887,17 @@ def control(db, item, verified):
         db.execute("UPDATE feed_plan SET disabled=1")
         db.execute("UPDATE feed_trials SET invalid=1 WHERE responded IS NULL")
     elif item.action == "start":
-        start_trial(db, verified, now)
+        start_trial(db, verified, now, item.device)
     else:
         t = latest(db)
         if not t or t["id"] != item.trial or t["invalid"] or t["responded"]:
             conflict()
+        # Only the originating browser can confirm that all its local intervals
+        # reached the server. An answer elsewhere is accepted but cannot prove savings.
+        if item.action in ("finish", "followup") and (
+            item.incomplete or not item.device or t["device"] != pilot.token(t["id"], item.device)
+        ):
+            db.execute("UPDATE feed_trials SET remaining=-1 WHERE id=?", (item.trial,))
         if item.action == "cancel":
             db.execute("UPDATE feed_trials SET invalid=1 WHERE id=?", (t["id"],))
         elif item.action == "finish" and not t["finished"] and now < t["started"] + DAY:

@@ -112,6 +112,7 @@ class Reference(BaseModel):
 
 
 class Timing(BaseModel):
+    device: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     references: list[Reference] = Field(default_factory=list, max_length=20)
     trial: str | None = Field(default=None, max_length=64)
     mode: Literal["all", "selected", "missed", "review", "telegram", "saved"]

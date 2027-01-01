@@ -492,6 +492,60 @@ async function interruptedTiming(browser){
     console.log("Reload with outstanding timing");
   }finally{release();await page.close()}
 }
+async function trialDevice(browser){
+  const phone=await fixture(browser,375);
+  const desktop=await fixture(browser,1280);
+  try{
+    await phone.click('[data-mode="review"]');
+    await phone.page.getByRole("button",{name:"Отчёт",exact:true}).click();
+    await phone.page.getByRole("button",{name:"Начать измерение"}).waitFor();
+    assert.match(await phone.page.locator(".feedPanel").innerText(),/одном устройстве/);
+    await phone.page.getByRole("button",{name:"Начать измерение"}).click();
+    await phone.page.getByRole("button",{name:"Завершить порцию"}).waitFor();
+    const start=phone.controls.find(c=>c.action==="start");
+    assert.match(start.device,/^[a-f0-9]{32}$/);
+    await phone.page.reload();
+    await phone.click("#news");
+    await phone.page.getByRole("button",{name:"Завершить порцию"}).waitFor();
+    await phone.page.evaluate(()=>{activeSeconds=5;flushActivity()});
+    await phone.page.getByRole("button",{name:"Завершить порцию"}).click();
+    await phone.page.waitForFunction(()=>!document.querySelector("#feedNotice").textContent.includes("Завершить"));
+    assert.equal(phone.times.at(-1).device,start.device);
+    assert.equal(phone.controls.find(c=>c.action==="finish").device,start.device);
+    phone.report.failNotice=true;
+    phone.timeFailures.push({abort:true});
+    await phone.page.evaluate(()=>{activeSeconds=5;flushActivity()});
+    await phone.page.waitForFunction(()=>localStorage.getItem("hub.pilot.incomplete.trial1")==="true");
+    desktop.report.trial={...phone.report.trial,status:"due"};
+    await desktop.click('[data-mode="review"]');
+    await desktop.page.getByRole("button",{name:"Отчёт",exact:true}).click();
+    await desktop.page.getByRole("button",{name:"Не знаю",exact:true}).waitFor();
+    assert.match(await desktop.page.locator(".feedPanel").innerText(),/другом устройстве/);
+    await desktop.page.getByRole("button",{name:"Не знаю",exact:true}).click();
+    await desktop.page.waitForFunction(()=>document.querySelector(".feedPanel").textContent.includes("Остановить сравнение"));
+    assert.equal(desktop.controls.at(-1).device,null);
+    assert(phone.requests.every(r=>!r.params.has("device")&&!r.params.toString().includes(start.device)));
+    assert(phone.requests.every(r=>!JSON.stringify(r.body)?.includes(start.device)||["/api/pilot/time","/api/feed/control"].includes(r.q)));
+    assert.deepEqual(phone.errors,[]);
+    assert.deepEqual(desktop.errors,[]);
+    console.log("Per-trial device, reload and follow-up on a separate profile");
+  }finally{await phone.page.close();await desktop.page.close()}
+}
+async function expiredTiming(browser,status){
+  const {page,click,report,times,controls,errors}=await fixture(browser,375);
+  try{
+    report.trial={id:"expired",mode:"selected",status,until:Math.floor(Date.now()/1000)-1};
+    await click('[data-mode="all"]');
+    await page.waitForSelector("#feedNotice button");
+    await page.evaluate(()=>{activeSeconds=4;flushActivity()});
+    await page.reload();
+    assert.equal(times.length,0);
+    assert(!controls.some(c=>c.action==="incomplete"));
+    assert.equal(await page.evaluate(()=>localStorage.getItem("hub.pilot.incomplete.expired")),null);
+    assert.deepEqual(errors,[]);
+    console.log("Expired timing",status);
+  }finally{await page.close()}
+}
 async function direct(browser,task){
   const {page,requests,decisions,errors}=await fixture(browser,375,task);
   try{
@@ -517,6 +571,8 @@ async function direct(browser,task){
       await incompleteTime(browser);
       await incompleteTime(browser,true);
       await interruptedTiming(browser);
+      await trialDevice(browser);
+      for(const status of ["due","pending"])await expiredTiming(browser,status);
     }
     for(const task of ["check","help"])await direct(browser,task);
   }

@@ -107,7 +107,7 @@ def migrate(db):
             ("cycle INTEGER DEFAULT 0", "trial_after INTEGER", "opened INTEGER DEFAULT 0"),
         ),
         ("feed_questions", ("cycle INTEGER DEFAULT 0",)),
-        ("feed_trials", ("cycle INTEGER DEFAULT 0",)),
+        ("feed_trials", ("cycle INTEGER DEFAULT 0", "device TEXT")),
     ):
         present = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
         for column in columns:
