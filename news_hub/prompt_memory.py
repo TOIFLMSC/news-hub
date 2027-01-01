@@ -8,7 +8,7 @@ import time
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 
-from . import albums, store, topic_prompt, vision_input, vision_source
+from . import albums, pilot, store, topic_prompt, vision_input, vision_source
 from .channel_access import can_analyze
 from .interactions import message_stamp
 from .reader import combined
@@ -36,11 +36,60 @@ def decrypt(cloud, blob):
         return None
 
 
-def publish(db, cloud, address, key, stamp, data):
+def preserve_origin(db, cloud, address, key, stamp):
+    """Older releases consumed the snapshot on first publication."""
+    row = db.execute(
+        """SELECT o.data,o.parts,o.parent,t.category,a.actual,v.version,c.data AS cache,
+                  b.mid IS NOT NULL AS broad
+           FROM cloud_topics t JOIN posts p USING(source,mid,revision)
+           JOIN prompt_origins o USING(source,mid,revision)
+           JOIN cloud_cache c USING(id,stamp,source,mid)
+           JOIN cloud_attempts x USING(id,stamp) JOIN calls a ON a.id=x.request
+           JOIN prompt_calls v ON v.request=a.id
+           LEFT JOIN broad_topics b USING(source,mid,revision)
+           WHERE t.source=? AND t.mid=? AND t.id=? AND t.stamp=?
+           AND o.parent IS c.parent AND o.created=c.created AND c.created>?
+           AND a.state='ok' AND a.cost IS NOT NULL AND a.kind='feed'
+           AND NOT EXISTS(SELECT 1 FROM prompt_pending WHERE id=t.id AND stamp=t.stamp)""",
+        (*address, key, stamp, time.time() - ORIGIN_TTL),
+    ).fetchone()
+    if not row:
+        return
+    origin = decrypt(cloud, row["data"])
+    if not origin or (
+        origin.get("model") != row["actual"] or origin.get("version") != row["version"]
+        or origin.get("before") != row["category"] or not row["category"]
+        or json.dumps(origin.get("parts")) != row["parts"]
+    ):
+        return
+    cache = cloud.unpack(key, stamp, row["cache"])
+    if cache["category"] != row["category"]:
+        return
+    original = pilot.token(
+        key, origin.get("stamp"), origin.get("parent_stamp") or message_stamp([]),
+        origin.get("reply"), "", bool(row["broad"]),
+    )
+    if original != stamp:
+        # The child was shared alone. Only the parent's verified fingerprint
+        # and membership may survive, never its text or derived features.
+        _, _, _, _, reply, parent = cloud.tg.reader_state.vision_proofs[key]
+        if (
+            not parent or parent["mid"] != row["parent"] or reply != origin.get("reply")
+            or not origin.get("parent_stamp") or origin.get("parent") != []
+            or cache.get("parent") != ""
+            or pilot.token(original, "restricted", True, False) != stamp
+        ):
+            return
+    db.execute("INSERT INTO prompt_pending VALUES(?,?,?)", (key, stamp, row["data"]))
+
+
+def publish(db, cloud, address, key, stamp, data, *, receipt_stamp=None):
     """Retain provenance only for the result actually published to this original."""
     db.execute("DELETE FROM prompt_origins WHERE source=? AND mid=?", address)
+    # A later validation may return to this stamp. The encrypted snapshot is
+    # tied to the cache row and removed by prompt_cache_retired at the same TTL.
     pending = db.execute(
-        "DELETE FROM prompt_pending WHERE id=? AND stamp=? RETURNING data", (key, stamp)
+        "SELECT data FROM prompt_pending WHERE id=? AND stamp=?", (key, stamp)
     ).fetchone()
     if not pending or not data["category"]:
         return
@@ -50,10 +99,10 @@ def publish(db, cloud, address, key, stamp, data):
     row = db.execute(
         """SELECT p.revision,c.parent,c.created,a.actual,v.version
            FROM posts p JOIN cloud_cache c USING(source,mid)
-           JOIN cloud_attempts t USING(id,stamp) JOIN calls a ON a.id=t.request
+           JOIN cloud_attempts t ON t.id=c.id AND t.stamp=? JOIN calls a ON a.id=t.request
            JOIN prompt_calls v ON v.request=a.id
            WHERE c.id=? AND c.stamp=? AND a.state='ok'""",
-        (key, stamp),
+        (receipt_stamp or stamp, key, stamp),
     ).fetchone()
     if row:
         revision, parent, created, model, version = row

@@ -17,7 +17,7 @@ from .channel_access import can_analyze, can_export, can_process, paid_post
 from .interactions import message_stamp
 from .reader import combined, media, original
 from .telegram import TelegramError
-from .vision_meter import Paused
+from .vision_meter import Paused, uncertain_input
 
 
 class Scope(BaseModel, extra="forbid"):
@@ -26,6 +26,9 @@ class Scope(BaseModel, extra="forbid"):
 
 class RevisionAdvanced(Exception):
     """The previous key is retired. Start over with the newly ingested original."""
+
+    def __init__(self, *, local=False):
+        self.local = local
 
 
 class Pick(Scope):
@@ -85,9 +88,15 @@ def candidates(db, scope, reader, address=None):
     return selected
 
 
-def require(ok):
+class Unavailable(HTTPException):
+    def __init__(self, reason):
+        super().__init__(409, "Original unavailable")
+        self.reason = reason
+
+
+def require(ok, reason="unavailable"):
     if not ok:
-        raise HTTPException(409, "Original unavailable")
+        raise Unavailable(reason)
 
 
 @contextmanager
@@ -100,17 +109,17 @@ def reading(path):
 
 
 def check_parts(reader, parts, row):
-    require(0 < len(parts) <= 10 and parts[-1]["id"] == row["mid"])
-    require(max(m.get("edit_date") or m["date"] for m in parts) == row["revision"])
-    require([m["id"] for m in parts] == (row["album"] or [row["mid"]]))
-    require(bool(row["album"]) == bool(albums.key(parts[-1])))
+    require(0 < len(parts) <= 10 and parts[-1]["id"] == row["mid"], "membership")
+    require(max(m.get("edit_date") or m["date"] for m in parts) == row["revision"], "revision")
+    require([m["id"] for m in parts] == (row["album"] or [row["mid"]]), "membership")
+    require(bool(row["album"]) == bool(albums.key(parts[-1])), "membership")
     if row.get("expected_stamp"):
-        require(message_stamp(parts) == row["expected_stamp"])
+        require(message_stamp(parts) == row["expected_stamp"], "selection")
     for part in parts:
         require(
             str(part["chat_id"]) == row["source"]
             and albums.key(part) == albums.key(parts[-1])
-            and can_process(reader, part)
+            and can_process(reader, part), "access"
         )
     # A valid original can still lack supported cloud input. Never grant
     # local-only status to stale, unavailable or partially fetched material.
@@ -191,7 +200,7 @@ def parent_record(path, row, mid, scope, existing=None):
 
 
 def check_original(path, reader, item, row, parts, version, *, local_proof, child=None):
-    """Only a newer, fully eligible original with the same membership may advance."""
+    """A newer original must pass access and membership, even for local-only use."""
     if not local_proof or item.scope != "feed":
         require(parts and can_export(reader, parts))
         return check_parts(reader, parts, row)
@@ -200,34 +209,36 @@ def check_original(path, reader, item, row, parts, version, *, local_proof, chil
     revision = max(p.get("edit_date") or p["date"] for p in parts)
     if revision <= row["revision"]:
         return check_parts(reader, parts, row)
-    require(check_parts(reader, parts, {**row, "revision": revision}))
+    # A false return only denies cloud sharing. Invalid originals raise above.
+    share = check_parts(reader, parts, {**row, "revision": revision})
     cid = int(row["source"])
     with store.transaction(path) as db:
         require(
             reader.tg.state == "ready"
             and getattr(reader.tg, "connection", "Ready") == "Ready"
-            and reader.content_versions.get(cid, 0) == version
+            and reader.content_versions.get(cid, 0) == version, "changed"
         )
         target = (row["source"], row["mid"])
         old_key = pilot.token(*target, row["revision"])
         live = candidates(db, "feed", reader, target).get(old_key)
-        require(live)
+        require(live, "access")
         if child:
             address = (child["source"], child["mid"])
             reply = candidates(db, "feed", reader, address).get(item.key)
-            require(reply and with_album(db, reply) == child)
-            require(parent_record(path, child, row["mid"], "feed", db) == row)
+            require(reply and with_album(db, reply) == child, "changed")
+            require(parent_record(path, child, row["mid"], "feed", db) == row, "changed")
         else:
-            require(with_album(db, live) == row)
+            require(with_album(db, live) == row, "changed")
         require(store.room(db, path))
         original(db, parts, protected=reader.chats[cid].get("protected", False))
     reader.vision_proofs.pop(old_key, None)
     reader.vision_proofs.pop(item.key, None)
-    raise RevisionAdvanced
+    raise RevisionAdvanced(local=not share)
 
 
 async def material(
-    path, reader, item, address, *, can_bill=True, local_proof=False, metadata_only=False
+    path, reader, item, address, *, can_bill=True, local_proof=False, metadata_only=False,
+    inspect_only=False, verify_text=False,
 ):
     row = record(path, reader, item, address)
     cid = int(row["source"])
@@ -253,10 +264,14 @@ async def material(
         if not share or part["content"]["@type"] != "messagePhoto":
             continue
         target = media(part)
-        require(target and target[1] == "image/jpeg")
+        if not target or target[1] != "image/jpeg":
+            share = False
+            break
         f = target[0]
         size = f.get("size") or f.get("expected_size") or 0
-        require(size > 0)
+        if size <= 0:
+            share = False
+            break
         total += size
         if size > 4 * 1024**2 or total > 12 * 1024**2:
             share = False
@@ -277,10 +292,10 @@ async def material(
         stamp = pilot.token(stamp, "restricted", share, share_parent)
 
     def current():
-        require(reader.content_versions.get(cid, 0) == version)
+        require(reader.content_versions.get(cid, 0) == version, "changed")
         require(
             record(path, reader, item, address) == row
-            and parent_record(path, row, parent, item.scope) == prior
+            and parent_record(path, row, parent, item.scope) == prior, "changed"
         )
 
     current()
@@ -291,7 +306,7 @@ async def material(
         if old and old[1] != stamp:
             reader.vision_proofs.pop(item.key, None)
     if item.stamp:
-        require(item.stamp == stamp)
+        require(item.stamp == stamp, "stamp")
         if item.scope == "feed":
             # Short-lived proof for a batch validator. No texts, images or TDLib files.
             proofs = reader.vision_proofs
@@ -300,6 +315,9 @@ async def material(
                 proofs.pop(next(iter(proofs)))
             proofs[item.key] = (time.monotonic() + 900, stamp, version, row, parent, prior)
         return {"valid": True}
+
+    if inspect_only:
+        return {"stamp": stamp}
 
     def local_only():
         require(item.scope == "feed")
@@ -315,7 +333,7 @@ async def material(
 
     if not share:
         return local_only()
-    if not can_bill:
+    if not can_bill and (not verify_text or files):
         raise Paused("budget")
     photos = []
     for file_id, size in files:
@@ -351,6 +369,12 @@ def valid_rows(path, db, tg, stamps):
         expires, expected, version, row, parent, prior = proof
         cid = int(row["source"])
         if now >= expires or expected != stamp or reader.content_versions.get(cid, 0) != version:
+            continue
+        # A pending reservation is legitimate during transport. It must never
+        # authorize an already cached result with an uncertain receipt.
+        if db.execute(
+            "SELECT 1 FROM cloud_cache WHERE id=? AND stamp=?", (key, stamp)
+        ).fetchone() and uncertain_input(db, key):
             continue
         address = (row["source"], row["mid"])
         current = candidates(db, "feed", reader, address).get(key)

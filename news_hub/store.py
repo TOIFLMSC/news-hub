@@ -27,6 +27,9 @@ CREATE INDEX IF NOT EXISTS cloud_by_source ON cloud_cache(source,mid);
 CREATE TABLE IF NOT EXISTS cloud_attempts(
  request TEXT PRIMARY KEY REFERENCES calls(id),id TEXT NOT NULL,stamp TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS cloud_by_key ON cloud_attempts(id,stamp);
+CREATE TABLE IF NOT EXISTS cloud_inputs(
+ request TEXT PRIMARY KEY REFERENCES cloud_attempts(request) ON DELETE CASCADE,
+ digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cloud_topics(
  source TEXT,mid INTEGER,revision INTEGER,id TEXT UNIQUE,stamp TEXT,category TEXT,
  PRIMARY KEY(source,mid), FOREIGN KEY(source,mid) REFERENCES jobs ON DELETE CASCADE);
