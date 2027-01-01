@@ -176,8 +176,6 @@ def comparisons(study):
                     lines.append(
                         f"A на тех же примерах · точность {pct(a['precision'])}, полнота {pct(a['recall'])}"
                     )
-    if study["unpaired"]:
-        lines.append(f"Без своевременной пары прогнозов {study['unpaired']}")
     return lines
 
 
@@ -226,12 +224,15 @@ def reliability(db, plan):
 
 
 def sections(db, plan, study, stats, now):
+    arrivals = reliability(db, plan)
+    if study["unpaired"]:
+        arrivals.append(f"Без своевременной пары прогнозов {study['unpaired']} в сверках")
     groups = [
         ("Полные окна и потери", windows(plan, study, now)),
         ("Пороги за неделю наблюдения", observation(study)),
         ("Модели на проверочной выборке", comparisons(study)),
         ("Время и исключённые замеры", cost(stats)),
-        ("Поступления и прогнозы", reliability(db, plan)),
+        ("Поступления и прогнозы", arrivals),
         ("Обучение и сверка", effort(db, plan, now // DAY)),
     ]
     return [{"title": title, "lines": lines} for title, lines in groups if lines]

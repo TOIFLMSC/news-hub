@@ -522,6 +522,9 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                 "UPDATE feed_questions SET day=? WHERE mid=3", (start // experiment.DAY + 7,)
             )
             db.execute("UPDATE feed_first SET details=NULL WHERE mid=4")
+            sections = {s["title"]: s["lines"] for s in feed_pilot.report(db, None)["sections"]}
+            self.assertNotIn("Модели на проверочной выборке", sections)
+            self.assertIn("Без своевременной пары прогнозов 1", str(sections))
             self.assertEqual(feed_pilot.study(db, start + 9 * experiment.DAY)["sensitivity"], [])
 
     def test_no_old_unpaired_questions_in_new_blind_sample(self):
