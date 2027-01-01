@@ -4,13 +4,18 @@ import hashlib
 import json
 import math
 import re
-from collections import Counter, defaultdict
-from contextlib import nullcontext
+from collections import Counter, defaultdict, deque
+from contextlib import contextmanager
 from itertools import pairwise
 
 import numpy as np
 
-from .ranking import Profile, features, fit_logistic
+from .ranking import Encoder, Profile, features, fit_logistic
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 try:
     from threadpoolctl import ThreadpoolController
@@ -22,13 +27,68 @@ else:
 VERSION = "feed-v2.1"
 WEIGHTS = {"like": 1.0, "dislike": -0.6, "topic": -1.0}
 DAY = 86400
+MIB = 1024**2
+MAX_EXTRA = 512 * MIB
+NEAR_BYTES = 16 * MIB
+NEAR_COUNT = 256
+WORD = re.compile(r"[^\W_]+")
 
 
-def limited_blas():
+@contextmanager
+def limited_blas(encoder):
     """Only the optional comparison runs under a temporary BLAS limit."""
     if blas is None:
-        return nullcontext()
-    return blas.limit(limits=2, user_api="blas")
+        if isinstance(encoder, Encoder):
+            raise RuntimeError("BLAS limit unavailable")
+        yield
+        return
+    with blas.limit(limits=2, user_api="blas"):
+        threads = [lib["num_threads"] for lib in blas.info() if lib["user_api"] == "blas"]
+        if (isinstance(encoder, Encoder) and not threads) or any(n > 2 for n in threads):
+            raise RuntimeError("BLAS limit unavailable")
+        yield
+
+
+def text_cost(text):
+    # Count without materializing tokens. Reserve for both unigram and bigram
+    # dictionaries, postings, temporary counters, and a filtered refit.
+    return 64 * len(text) + 1536 * sum(1 for _ in WORD.finditer(text))
+
+
+class Budget:
+    """Conservative preflight plus sampled process growth, in bytes."""
+
+    def __init__(self, examples, vector):
+        self.process = None
+        if psutil is not None:
+            try:
+                self.process = psutil.Process()
+            except psutil.Error as exc:
+                raise MemoryError("cannot initialize shadow memory monitor") from exc
+        self.start = self.rss()
+        self.peak = 0
+        # Include original row references, Python metadata, cached vectors,
+        # both fitted profiles, filtered copies and temporary feature matrices.
+        matrix_row = (vector.size + 6) * max(vector.itemsize, 4)
+        self.estimate = 8 * MIB + NEAR_BYTES + len(examples) * (4096 + 12 * matrix_row)
+        for row in examples:
+            self.estimate += text_cost(row["body"])
+            if self.estimate > MAX_EXTRA:
+                raise MemoryError("shadow profile exceeds memory budget")
+        self.check()
+
+    def rss(self):
+        if self.process is None:
+            return 0
+        try:
+            return self.process.memory_info().rss
+        except psutil.Error as exc:
+            raise MemoryError("cannot verify shadow memory") from exc
+
+    def check(self, extra=0):
+        self.peak = max(self.peak, self.rss() - self.start)
+        if max(self.estimate, self.peak) + extra > MAX_EXTRA:
+            raise MemoryError("shadow memory limit exceeded")
 
 
 def fact(row):
@@ -61,7 +121,7 @@ def sigmoid(value):
 
 
 def tokens(text):
-    return re.findall(r"[^\W_]+", text.casefold())
+    return WORD.findall(text.casefold())
 
 
 def terms(text):
@@ -202,9 +262,13 @@ class NearDuplicates:
     """Candidates for measurement only. Never merge through an intermediate post."""
 
     def __init__(self):
-        self.anchors = []
+        self.anchors = deque()
+        self.bytes = 0
 
     def add(self, item, vector):
+        size = 4096 + len(item["body"]) * 512 + vector.nbytes
+        if size > NEAR_BYTES:
+            return None
         words = tokens(item["body"])
         if len(words) < 20 or (item.get("media") and not item.get("mediaKey")):
             return None
@@ -218,10 +282,17 @@ class NearDuplicates:
             item.get("mediaKey"),
             bool(item.get("media")),
         )
-        self.anchors = [
-            a for a in self.anchors[-2048:] if abs(item["published"] - a[0]) <= 36 * 3600
-        ]
-        for _, key, group, other_vector, other_triples, other_signature in reversed(self.anchors):
+        while self.anchors and (
+            self.bytes + size > NEAR_BYTES
+            or len(self.anchors) >= NEAR_COUNT
+            or item["published"] - self.anchors[0][0] > 36 * 3600
+        ):
+            self.bytes -= self.anchors.popleft()[-1]
+        for published, key, group, other_vector, other_triples, other_signature, _ in reversed(
+            self.anchors
+        ):
+            if abs(item["published"] - published) > 36 * 3600:
+                continue
             if group == fact(item) or signature != other_signature or triples == other_triples:
                 continue
             if len(triples & other_triples) / len(triples | other_triples) >= 0.85 and (
@@ -229,14 +300,16 @@ class NearDuplicates:
             ):
                 return key
         self.anchors.append(
-            (item["published"], item["key"], fact(item), vector.copy(), triples, signature)
+            (item["published"], item["key"], fact(item), vector.copy(), triples, signature, size)
         )
+        self.bytes += size
         return None
 
 
 class Shadow:
-    def __init__(self, ranker, at):
+    def __init__(self, ranker, at, original):
         self.at = at
+        self.budget = Budget(ranker.examples, original)
         self.near = NearDuplicates()
         self.frozen = any("frozenLabel" in row for row in ranker.examples)
         self.rows = sorted(
@@ -257,10 +330,15 @@ class Shadow:
             row for row in self.rows if row["key"] not in self.vectors and row["body"].strip()
         ]
         if missing:
+            # The production pass must not start another inference for a baseline.
+            if isinstance(ranker.encoder, Encoder):
+                vectors = ranker.cache.vectors(ranker.encoder, missing, cached_only=True)
+            else:
+                vectors = ranker.cache.vectors(ranker.encoder, missing)
             self.vectors.update(
                 zip(
                     (r["key"] for r in missing),
-                    ranker.cache.vectors(ranker.encoder, missing),
+                    vectors,
                     strict=True,
                 )
             )
@@ -276,6 +354,7 @@ class Shadow:
                         row.get("label"),
                         row.get("frozenLabel"),
                         row.get("feedbackOrigin"),
+                        row.get("frozenOrigin"),
                         row.get("ratedAt", 0),
                         format_key(row),
                         row["body"],
@@ -289,20 +368,33 @@ class Shadow:
             if row.get("label") in (*WEIGHTS, "style") and row.get("ratedAt", 0) <= at
         ]
         self.base = Evidence(self.current, self.vectors, at)
+        self.budget.check()
         # The current vote's timestamp says nothing about the earlier frozen label.
         frozen = [
-            dict(row, label=row["frozenLabel"])
+            dict(
+                row,
+                label=row["frozenLabel"],
+                feedbackOrigin=row.get("frozenOrigin", row.get("feedbackOrigin")),
+            )
             for row in self.rows
             if row.get("frozenLabel") in (*WEIGHTS, "style") and row["body"].strip()
         ]
         self.baseline = Profile(frozen, [self.vectors[row["key"]] for row in frozen])
+        self.encoder = ranker.encoder
+        self.budget.check()
 
     def score(self, item, row, vector, original, a):
+        self.budget.check(text_cost(row["body"]) + 8 * original.nbytes)
+        if vector is None:
+            if isinstance(self.encoder, Encoder):
+                raise LookupError("no ready context vector")
+            vector = self.encoder.encode([row["body"]])[0]
         keep = admissible(item, self.current)
         count = len(self.current) - len(keep)
         profile = self.base
         if count:
             profile = Evidence([self.current[i] for i in keep], self.vectors, self.at)
+            self.budget.check()
         frozen = self.baseline
         exclusions = frozen.exclusions(item)
         if exclusions:
@@ -343,4 +435,7 @@ class Shadow:
             )
             if result["a0"] is not None:
                 result["a0"] = a
+        self.budget.check()
+        if self.budget.process is not None:
+            result["evalMib"] = self.budget.peak / MIB
         return result

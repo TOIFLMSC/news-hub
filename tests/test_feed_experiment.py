@@ -50,6 +50,10 @@ def publish(db, invert=False):
             "recent": 1 - score,
             "neighbors": 0.45,
             "mode": "neighbors",
+            "eligible": True,
+            "likes": 4,
+            "dislikes": 4,
+            "facts": 8,
             "near": None,
         }
         row = SimpleNamespace(
@@ -352,14 +356,110 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                 now = int(time.time())
                 feed_pilot.start_trial(db, None, now - 60)
             t = feed_pilot.latest(db)
-            item = SimpleNamespace(seconds=10, trial=t["id"], mode="all")
+            ref = SimpleNamespace(source="17", mid=1, revision=1)
+            item = SimpleNamespace(seconds=10, trial=t["id"], mode="all", references=[ref])
             with patch.object(feed_pilot.time, "time", return_value=now):
                 feed_pilot.timing(db, item)
                 feed_pilot.timing(db, item)
             self.assertEqual(feed_pilot.latest(db)["seconds"], 10)
+            feed_pilot.control(db, feed_pilot.Control(action="finish", trial=t["id"]), None)
+            other = SimpleNamespace(source="18", mid=1, revision=1)
+            with patch.object(feed_pilot.time, "time", return_value=now + 200):
+                item.references = [other]
+                feed_pilot.timing(db, item)
+                self.assertEqual(feed_pilot.latest(db)["catchup"], 0)
+                item.references = [ref]
+                feed_pilot.timing(db, item)
+                self.assertEqual(feed_pilot.latest(db)["catchup"], 10)
+                item.references = [ref, other]
+                feed_pilot.timing(db, item)
+                self.assertEqual(feed_pilot.latest(db)["remaining"], -1)
             reply = feed_pilot.Control(action="followup", trial=t["id"], minutes=None)
             with self.assertRaises(HTTPException):
                 feed_pilot.control(db, reply, None)
             with patch.object(feed_pilot.time, "time", return_value=now + 86400):
                 feed_pilot.control(db, reply, None)
             self.assertIsNone(feed_pilot.latest(db)["external"])
+
+    def test_unseen_boundary_losses(self):
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE jobs SET score=0.8")
+            db.execute("UPDATE jobs SET score=NULL WHERE mid=2")
+            db.execute("""INSERT INTO feed_views(source,mid,revision,mode,confirmed)
+                       VALUES('17',3,3,'selected',1000)""")
+            store.read_to(db, "17", 3)
+            store.read_to(db, "17", 3)
+            self.assertEqual(
+                [tuple(r) for r in db.execute("SELECT mid,score FROM feed_losses ORDER BY mid")],
+                [(1, 0.8), (2, None)],
+            )
+            self.assertIn(
+                "до расчёта 1, после отбора 1", " ".join(feed_pilot.report(db, None)["lines"])
+            )
+
+    def test_validation_to_live_trial_requires_review_and_retains_updates(self):
+        now = int(time.time())
+        day = now // 86400 - 14
+        with store.transaction(self.path) as db:
+            for n in range(21, 28):
+                original(db, [message(n, f"пост {n}")])
+            publish(db)
+            db.execute("UPDATE feed_plan SET started=?", (day * 86400,))
+            db.execute("UPDATE audit SET score=.8,threshold=.5,created=?", ((day + 7) * 86400,))
+            db.execute("""UPDATE feed_first SET details=json_set(details,'$.b',
+                        CASE WHEN (mid-1)%8<6 THEN .9 ELSE .2 END)""")
+            for i, offset in enumerate((8, 10, 13)):
+                d = day + offset
+                db.execute(
+                    "UPDATE feed_arrivals SET arrived=?+mid WHERE mid BETWEEN ? AND ?",
+                    (d * 86400 + experiment.WINDOWS[offset] * 3600, 8 * i + 1, 8 * i + 8),
+                )
+                feed_pilot.reserve(db, d, "window", None, now)
+                for j in range(8):
+                    q, progress = feed_pilot.take(db, "check", None)
+                    self.assertEqual(q["mid"], 8 * i + j + 1)
+                    feed_pilot.presented(db, q, q["stamp"])
+                    if not j:
+                        first = q["id"]
+                    feed_pilot.record(
+                        db,
+                        feed_pilot.Answer(
+                            question=q["id"],
+                            answer="yes" if j < 6 else "no",
+                            important=j == 0,
+                            role="update" if j == 1 else "new",
+                            parent=first if j == 1 else None,
+                        ),
+                        q,
+                    )
+                q, progress = feed_pilot.take(db, "check", None)
+                self.assertIsNone(q)
+                self.assertTrue(progress["needsConfirmation"])
+                self.assertEqual(progress["summary"][1]["parentTitle"], "Публикация №1")
+                self.assertFalse(feed_pilot.study(db, now)["ready"])
+                feed_pilot.control(
+                    db, feed_pilot.Control(action="confirm", day=progress["day"]), None
+                )
+            self.assertTrue(feed_pilot.study(db, now)["ready"])
+            db.execute("UPDATE audit SET score=.1 WHERE mid=2")
+            db.execute("UPDATE feed_first SET details=json_set(details,'$.b',.1) WHERE mid=2")
+            results = feed_pilot.study(db, now)
+            self.assertGreater(results["windows"]["low"], 0.9)
+            self.assertEqual(results["missedUpdates"], 1)
+            self.assertFalse(results["ready"])
+            db.execute("UPDATE audit SET score=.8 WHERE mid=2")
+            db.execute("UPDATE feed_first SET details=json_set(details,'$.eligible',0) WHERE mid=2")
+            self.assertTrue(feed_pilot.study(db, now)["ready"])
+            self.assertEqual(feed_pilot.study(db, now)["fallback"], 1)
+            db.execute("UPDATE jobs SET score=.8 WHERE mid=25")
+            db.execute(
+                "UPDATE feed_scores SET details=json_set(details,'$.eligible',0,'$.b',.1) WHERE mid=25"
+            )
+            with patch.object(feed_pilot, "ARMS", ("B",)):
+                feed_pilot.start_trial(db, None, now)
+            self.assertEqual(
+                tuple(db.execute("SELECT score,chosen FROM feed_cohort WHERE mid=25").fetchone()),
+                (0.8, 1),
+            )
+            db.execute("UPDATE feed_first SET details=json_set(details,'$.eligible',0)")
+            self.assertFalse(feed_pilot.study(db, now)["ready"])

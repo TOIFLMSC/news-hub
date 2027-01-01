@@ -1467,7 +1467,7 @@ class Reader:
         if not published(m, cid) or m["id"] != mid:
             raise TelegramError(403)
         parts = await self.parts(m)
-        if proof != self.content_versions.get(cid, 0) and not impression:
+        if proof != self.content_versions.get(cid, 0) and not (impression and impression.stamp):
             raise TelegramError(409)
         if any(x.get("can_be_saved") is False for x in parts):
             await self.confirm_visibility(cid)
@@ -1475,25 +1475,41 @@ class Reader:
             x["chat_id"] == cid and can_process(self, x) for x in parts
         ):
             raise TelegramError(403)
-        if impression:
+        if impression and impression.stamp:
             from .feed_reads import verify
 
             verify(self, cid, impression, parts, version, epoch)
+        elif (impression and impression.revision is not None
+              and impression.revision != max(p.get("edit_date") or p["date"] for p in parts)):
+            feed_state.conflict()
         with store.transaction(self.path) as db:
             if not store.room(db, self.path):
                 raise TelegramError(507)
             if impression and impression.mode:
                 from .feed_reads import members
 
-                if members(db, str(cid), mid) != [p["id"] for p in parts]:
+                _, row, _, replay = feed_state.validate(db, impression)
+                if replay:
+                    return feed_state.apply(db, impression, self)
+                if row["present"] and members(db, str(cid), mid) != [p["id"] for p in parts]:
                     feed_state.conflict()
-                if impression.mode != "saved" and mid <= (chat.get("last_read_inbox_message_id") or 0):
-                    feed_state.conflict()
+                boundary = self.chats[cid].get("boundary") or 0
+                if mid <= boundary:
+                    if impression.mode != "saved" and label in ("seen", "exposed", "unread"):
+                        feed_state.conflict()
+                    store.read_to(db, str(cid), boundary)
+                if mid <= max(boundary, row["read_until"] or 0) and label in (*store.LABELS, "remove"):
+                    # The inbox may already have compacted the card or its album.
+                    # Rebuild only from the freshly verified original, below the boundary.
+                    original(db, parts, protected=self.chats[cid].get("protected", False))
+                    store.mark(db, str(cid), mid)
                 return feed_state.apply(db, impression, self)
             if chat.get("last_read_inbox_message_id") is not None:
                 store.read_to(db, str(cid), chat["last_read_inbox_message_id"])
             original(db, parts, protected=self.chats[cid].get("protected", False))
-            store.rate(db, str(cid), mid, None if label == "remove" else label, preserve=True)
+            feed_state.manual(db, str(cid), mid, label,
+                              revision=impression.revision if impression else None,
+                              stamp=impression.stamp if impression else None)
         self.active.add(cid)
         self.due[cid] = 0
 

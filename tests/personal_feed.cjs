@@ -2,7 +2,7 @@ const {chromium}=require("playwright");
 const {strict:assert}=require("node:assert"),path=require("node:path");
 const web=path.join(__dirname,"../news_hub/web");
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-async function fixture(browser,width,task=""){
+async function fixture(browser,width,task="",mixed=false){
   const page=await browser.newPage({viewport:{width,height:850},hasTouch:true,serviceWorkers:"block"});
   page.setDefaultTimeout(3500);
   const decisions=[],requests=[],errors=[],answers=[],times=[],controls=[];
@@ -13,6 +13,14 @@ async function fixture(browser,width,task=""){
     feedKey:"key"+i,proof:"proof"+i,picked:i!==2,reasons:["Похожая тема"],copies:i===0?1:0,
     earlier:i===1?1:0,exportable:i!==1,kind:"messageText",rateable:true
   }));
+  if(mixed){
+    const first=rows[0];
+    rows.splice(0,rows.length,...[1,2,3,4,5,6].map(mid=>({
+      ...first,mid:String(mid),body:"Публикация "+mid,story:"event"+mid,feedKey:"key"+mid,
+      picked:mid!==1,earlier:mid===6?1:0
+    })));
+  }
+  let confirmed=false;
   const report={lines:["Проверено 2 из 8"],variant:"B",trial:null,applicable:[],canStart:true};
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",async route=>{
@@ -32,7 +40,11 @@ async function fixture(browser,width,task=""){
     if(q==="/api/feed/report")json=report;
     if(q==="/api/feed/control"){
       controls.push(body);
-      if(body.action==="start")report.trial={id:"trial1",status:"reading",mode:"selected"};
+      if(body.action==="confirm")confirmed=true;
+      if(body.action==="start"){
+        read.clear();
+        report.trial={id:"trial1",status:"reading",mode:"selected"};
+      }
       if(body.action==="finish")report.trial.status="pending";
       if(body.action==="followup")report.trial=null;
       if(body.action==="apply")report.applicable=[];
@@ -48,8 +60,13 @@ async function fixture(browser,width,task=""){
       if(mode==="review"){
         const task=p.get("task"),done=answers.filter(a=>a.question.startsWith(task)).length;
         const full=task==="full",total=full?2:1;
+        const summary=answers.filter(a=>a.question.startsWith(task)).map((a,i)=>({
+          title:"Публикация №"+(i+1),role:a.role,answer:a.answer,parentTitle:a.parent?"Публикация №1":null
+        }));
         json={items:done===total?[]:[{...rows[done],question:task+(done+1)}],
-          progress:{day:"2027-01-01",done,total,window:full,blind:!done,prior:done?[{question:task+"1",title:"Публикация №1"}]:[]},next:null};
+          progress:{day:"2027-01-01",done,total,window:full,blind:!done,
+            prior:done?[{question:task+"1",title:"Публикация №1"}]:[],
+            summary,needsConfirmation:full&&done===total&&!confirmed},next:null};
       }
     }
     if(q==="/api/decision"){
@@ -208,23 +225,51 @@ async function test(browser,width){
       await mode("review");
       await named("Полная сверка");
       await page.waitForSelector(".reviewAnswers");
-      await named("Да",".reviewAnswers");
+      await named("Нет",".reviewAnswers");
       await named("Сохранить ответ");
       await page.waitForSelector('article[data-source="11"]');
+      assert.equal(answers.at(-1).role,"new");
+      assert.equal(answers.at(-1).parent,undefined);
       await named("Да",".reviewAnswers");
       await page.selectOption(".reviewDetails select:first-of-type","update");
       await named("Сохранить ответ");
       await page.waitForSelector(".reviewNext");
       assert.equal(answers.at(-1).parent,"full1");
       assert.equal(answers.at(-1).role,"update");
+      assert.match(await page.locator(".feedEmpty").innerText(),/Существенное продолжение · Публикация №1/);
+      await named("Подтвердить разбор");
+      await page.getByRole("button",{name:"Подтвердить разбор"}).waitFor({state:"detached"});
+      await page.waitForSelector(".reviewNext");
+      assert.equal(controls.at(-1).action,"confirm");
+      assert.equal(controls.at(-1).day,"2027-01-01");
+      assert.equal(await page.getByRole("button",{name:"Подтвердить разбор"}).count(),0);
       await named("Отчёт");
       await named("Начать измерение");
       await page.waitForSelector('#modes [data-mode="selected"][aria-pressed="true"]');
       assert(requests.some(r=>r.params.get("trial")==="trial1"));
-      await click(".up");await wait(1200);
+      await click(".up");
+      await page.waitForFunction(()=>activeSeconds>0);
+      await page.evaluate(()=>{
+        const first=posts.querySelector("article");
+        first.querySelector("p").textContent="Длинная публикация ".repeat(420);
+        sc.scrollTop=0;
+        schedule();
+      });
+      await page.waitForFunction(()=>activeReferences.length===1&&activeReferences[0].source==="10");
+      await page.waitForFunction(()=>activeSeconds>0);
+      await page.evaluate(()=>{sc.scrollTop=sc.scrollHeight});
+      await page.waitForFunction(()=>activeReferences.some(m=>m.source==="11"));
+      await page.waitForFunction(()=>activeSeconds>0);
       await named("Завершить порцию");
       await page.waitForFunction(()=>!document.getElementById("feedNotice").textContent.includes("Завершить"));
-      assert(times.some(t=>t.trial==="trial1"&&t.mode==="selected"));
+      const intervals=times.filter(t=>t.trial==="trial1"&&t.mode==="selected");
+      assert.deepEqual(intervals[0].references,[{source:"10",mid:"22",revision:3},{source:"11",mid:"22",revision:3}]);
+      assert.deepEqual(intervals[1].references,[{source:"10",mid:"22",revision:3}]);
+      assert(intervals.at(-1).references.some(m=>m.source==="11"));
+      assert(intervals.every(t=>t.seconds>=1&&t.seconds<=15));
+      await mode("review");
+      await named("Полная сверка");
+      await page.waitForSelector(".reviewNext");
       report.trial.status="due";
       await mode("review");
       await named("Отчёт");
@@ -286,6 +331,53 @@ async function failures(browser){
     console.log("Retries, stale vote, ad undo, hide hints, wheel");
   }finally{await page.close()}
 }
+async function earlierRecommendations(browser){
+  const {page,click,errors}=await fixture(browser,375,"",true);
+  const open=()=>click('article[data-mid="6"] .why');
+  const link=page.locator(".feedPanel button").filter({hasText:"Ранее в канале"});
+  try{
+    await page.evaluate(()=>{
+      const cards=[...posts.querySelectorAll("article")];
+      for(const card of cards)card.scrollIntoView=()=>window.jumped=card.dataset.mid;
+      pilotStatus.access={through:{"10":"2"}};
+      marked.add("10/3");
+      cards[3].hidden=true;
+    });
+    await open();
+    await link.click();
+    assert.equal(await page.evaluate(()=>window.jumped),"5");
+    await open();
+    await page.evaluate(()=>{pilotStatus.access.through["10"]="5";window.jumped=null});
+    await link.click();
+    assert.equal(await page.evaluate(()=>window.jumped),null);
+    await open();
+    assert.equal(await link.count(),0);
+    await page.keyboard.press("Escape");
+    await page.evaluate(()=>{
+      pilotStatus.access.through["10"]="2";
+      posts.querySelector('article[data-mid="5"]').remove();
+    });
+    await open();
+    assert.equal(await link.count(),0);
+    assert.deepEqual(errors,[]);
+    console.log("Earlier recommendations: rejected, read, hidden, boundary and removed");
+  }finally{await page.close()}
+}
+async function reviewTime(browser){
+  const {page,click,report,times,errors}=await fixture(browser,375);
+  try{
+    report.trial={id:"trial2",mode:"selected",status:"pending"};
+    await click('[data-mode="review"]');
+    await page.waitForSelector(".reviewAnswers");
+    await click('[data-answer="yes"]');
+    await page.waitForFunction(()=>activeSeconds>0);
+    await click('[data-mode="all"]');
+    await page.waitForSelector("#feedNotice .primary");
+    assert(times.some(t=>t.mode==="review"&&t.trial==="trial2"&&t.references.length===0));
+    assert.deepEqual(errors,[]);
+    console.log("Review timing without references");
+  }finally{await page.close()}
+}
 async function direct(browser,task){
   const {page,requests,decisions,errors}=await fixture(browser,375,task);
   try{
@@ -303,7 +395,11 @@ async function direct(browser,task){
   try{
     const widths=process.argv[2]?[+process.argv[2]]:[320,375,390,480,768,1280];
     for(const width of widths)await test(browser,width);
-    if(widths.includes(375))await failures(browser);
+    if(widths.includes(375)){
+      await failures(browser);
+      await earlierRecommendations(browser);
+      await reviewTime(browser);
+    }
     for(const task of ["check","help"])await direct(browser,task);
   }
   finally{await browser.close()}

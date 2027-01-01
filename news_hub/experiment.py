@@ -7,6 +7,7 @@ from . import pilot
 
 DAY = 86400
 WINDOWS = {8: 7, 10: 12, 13: 17}
+WINDOWS.update({15 + 2 * i: (7, 12, 17)[i % 3] for i in range(23)})
 RULES = "feed-v2.1"
 
 
@@ -31,7 +32,7 @@ def migrate(db):
         DELETE FROM feed_guard WHERE (example,target)=(OLD.source,OLD.mid);
         END""",
         """CREATE TABLE IF NOT EXISTS feed_baseline(
-        source TEXT,mid INTEGER,revision INTEGER,label TEXT,PRIMARY KEY(source,mid),
+        source TEXT,mid INTEGER,revision INTEGER,label TEXT,origin TEXT,PRIMARY KEY(source,mid),
         FOREIGN KEY(source,mid) REFERENCES posts ON DELETE CASCADE)""",
         """CREATE TABLE IF NOT EXISTS feed_plan(
         id INTEGER PRIMARY KEY CHECK(id=1),started INTEGER,threshold REAL,disabled INTEGER DEFAULT 0,
@@ -69,6 +70,22 @@ def migrate(db):
         answer TEXT,reason TEXT,important INTEGER,answered INTEGER,applied INTEGER,role TEXT,parent TEXT,
         familiar INTEGER DEFAULT 0,unavailable INTEGER DEFAULT 0,UNIQUE(source,mid,revision))""",
         "CREATE INDEX IF NOT EXISTS feed_questions_day ON feed_questions(day,task)",
+        "CREATE TABLE IF NOT EXISTS feed_confirmed(day INTEGER PRIMARY KEY,confirmed INTEGER)",
+        """CREATE TABLE IF NOT EXISTS feed_losses(
+        source TEXT,mid INTEGER,revision INTEGER,created INTEGER,score REAL,threshold REAL,
+        PRIMARY KEY(source,mid,revision))""",
+        """CREATE TRIGGER IF NOT EXISTS feed_lost_before_read BEFORE UPDATE OF read_until ON sources
+        WHEN OLD.active AND NOT OLD.excluded AND NEW.read_until>OLD.read_until BEGIN
+        INSERT OR IGNORE INTO feed_losses
+        SELECT p.source,p.mid,p.revision,unixepoch(),j.score,threshold
+        FROM posts p JOIN jobs j USING(source,mid) CROSS JOIN pilot
+        LEFT JOIN ad_flags a USING(source,mid)
+        WHERE p.source=OLD.id AND p.mid>OLD.read_until AND p.mid<=NEW.read_until
+        AND NOT p.seen AND a.mid IS NULL
+        AND NOT EXISTS(SELECT 1 FROM feed_views v WHERE
+          (v.source,v.mid,v.revision)=(p.source,p.mid,p.revision)
+          AND mode IN ('all','selected') AND v.confirmed IS NOT NULL);
+        END""",
         """CREATE TABLE IF NOT EXISTS feed_trials(
         id TEXT PRIMARY KEY,sequence INTEGER UNIQUE,arm TEXT,started INTEGER,finished INTEGER,
         total INTEGER,media INTEGER,sources TEXT,seconds INTEGER DEFAULT 0,
@@ -82,6 +99,8 @@ def migrate(db):
         PRIMARY KEY(trial,second))""",
     ):
         db.execute(sql)
+    if "origin" not in {r[1] for r in db.execute("PRAGMA table_info(feed_baseline)")}:
+        db.execute("ALTER TABLE feed_baseline ADD COLUMN origin TEXT")
 
 
 def identify(db, parts):
@@ -166,7 +185,9 @@ def prepare(db):
     """Freeze only labels, never duplicate the inputs. Revocation always wins."""
     if db.execute("UPDATE feed_plan SET frozen=1 WHERE frozen=0").rowcount:
         db.execute(
-            "INSERT OR IGNORE INTO feed_baseline SELECT source,mid,revision,label FROM ratings"
+            """INSERT OR IGNORE INTO feed_baseline
+            SELECT r.source,r.mid,r.revision,r.label,v.origin FROM ratings r
+            LEFT JOIN feed_votes v USING(source,mid,revision)"""
         )
 
 
@@ -261,12 +282,19 @@ def stage(db, address, shadow):
         "similarity",
         "excluded",
         "formatLikes",
+        "evalMs",
+        "evalMib",
     ):
         value = shadow.get(key)
         if isinstance(value, (bool, float, int)) and -1e8 < value < 1e8:
             valid[key] = value
     if shadow.get("mode") in ("neighbors", "logistic", "cold"):
         valid["mode"] = shadow["mode"]
+    valid["eligible"] = bool(
+        shadow.get("eligible") is True
+        and not valid.get("insufficient")
+        and min(valid.get("likes", 0), valid.get("dislikes", 0)) >= 4
+    )
     valid["near"] = bool(shadow.get("near"))
     db.execute("INSERT INTO feed_pending VALUES(?,?,?)", (*address, json.dumps(valid)))
 
@@ -278,7 +306,8 @@ def publish(db, now):
                 FROM staging JOIN feed_pending USING(source,mid)""")
     db.execute(
         """UPDATE feed_plan SET started=?,threshold=(SELECT threshold FROM pilot),rules=?
-        WHERE started IS NULL AND EXISTS(SELECT 1 FROM feed_pending)""",
+        WHERE started IS NULL AND NOT disabled AND EXISTS(SELECT 1 FROM feed_pending
+            WHERE json_extract(details,'$.eligible')=1)""",
         (now, RULES),
     )
     db.execute(
@@ -294,6 +323,8 @@ def publish(db, now):
         ("feed_first", "created"),
         ("feed_arrivals", "arrived"),
         ("feed_questions", "day"),
+        ("feed_confirmed", "day"),
+        ("feed_losses", "created"),
         ("feed_trials", "started"),
     ):
         db.execute(
@@ -309,7 +340,7 @@ def reasons(row, threshold, variant):
         return ["Расчёт ещё не завершён."]
     details = json.loads(row["details"] or "{}")
     reasons = []
-    if variant == "B" and details:
+    if variant == "B" and details.get("eligible"):
         b0 = details["b0"]
         recent = details["recent"]
         if recent >= threshold > score:

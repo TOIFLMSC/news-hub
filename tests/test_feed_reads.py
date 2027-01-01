@@ -446,6 +446,74 @@ class FeedReads(unittest.IsolatedAsyncioTestCase):
             )], [(20, "like"), (40, "like")])
             self.assertEqual(db.execute("SELECT body FROM posts WHERE source='17' AND mid=20").fetchone()[0], "")
 
+    async def test_open_card_can_vote_undo_and_vote_again_after_ack(self):
+        self.add_channel(18, [post(20, 18, "6"), post(40, 18, "6")])
+        with store.transaction(self.path) as db:
+            store.bind_owner(db, 1)
+        view = self.decision(40, 18)
+        await self.decide(view)
+        await flush(self.r, 18)
+        self.ack(18, 40)
+        like = view.model_copy(update={"label": "like", "actionId": "late"})
+        await self.decide(like)
+        await self.decide(like)
+        with store.transaction(self.path) as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT p.seen,p.body,r.label FROM posts p JOIN ratings r USING(source,mid,revision)"
+            ).fetchone()), (1, "", "like"))
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE source='18'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_actions").fetchone()[0], 2)
+        undo = like.model_copy(update={"label": "remove", "actionId": "undo"})
+        await self.decide(undo)
+        await self.decide(undo)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE source='18'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM ratings").fetchone())
+        await self.decide(like.model_copy(update={"actionId": "new"}))
+        await flush(self.r, 18)
+        self.assertEqual([v["message_ids"] for v in self.views], [[20, 40]])
+
+    async def test_late_vote_requires_fresh_content_and_access(self):
+        with store.transaction(self.path) as db:
+            store.bind_owner(db, 1)
+        like = self.decision(40, label="like")
+        self.ack(17, 40)
+        self.history[17][1]["content"]["text"]["text"] = "changed"
+        with self.assertRaises(HTTPException) as changed:
+            await self.decide(like)
+        self.assertEqual(changed.exception.status_code, 409)
+        self.history[17][1] = post(40)
+        await self.exclude("17")
+        with self.assertRaises(HTTPException):
+            await self.decide(like)
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE mid=40").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM ratings").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
+
+    async def test_chat_replaces_teaching_vote_and_its_provenance(self):
+        with store.transaction(self.path) as db:
+            self.assertTrue(feed_state.teach(db, "17", 40, 40, "like", "help"))
+            previous = db.execute("SELECT action FROM feed_votes").fetchone()[0]
+        vote = Decision(source="17", mid=40, label="topic")
+        await self.decide(vote)
+        await self.decide(vote)
+        with store.transaction(self.path) as db:
+            row = db.execute("""SELECT r.label,v.origin,v.created,v.stamp,a.previous,p.seen
+                FROM feed_votes v JOIN ratings r USING(source,mid,revision)
+                JOIN posts p USING(source,mid,revision) JOIN feed_actions a ON a.id=v.action""").fetchone()
+            self.assertEqual(tuple(row), ("topic", "chat", row["created"], message_stamp([post(40)]),
+                                          previous, 0))
+            self.assertGreater(row["created"], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_actions").fetchone()[0], 2)
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
+        await self.decide(vote.model_copy(update={"label": "remove"}))
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM ratings").fetchone())
+            self.assertEqual(tuple(db.execute("SELECT origin,created FROM feed_votes").fetchone()),
+                             ("chat", None))
+
     async def test_feed_status_distinguishes_read_deleted_and_unavailable(self):
         self.add_channel(18, [post(20, 18), post(40, 18)])
         before = await self.timeline(check=True)

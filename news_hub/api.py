@@ -254,13 +254,12 @@ def create_app(path, revision, telegram=None):
                 feed_state.conflict()
             if tg:
                 await tg.reader_state.decide(
-                    int(item.source), item.mid, item.label, impression=item if item.stamp else None
+                    int(item.source), item.mid, item.label, impression=item
                 )
                 return status()
             with store.transaction(path) as db:
-                store.rate(
-                    db, item.source, item.mid, None if item.label == "remove" else item.label
-                )
+                feed_state.manual(db, item.source, item.mid, item.label,
+                                  revision=item.revision, stamp=item.stamp)
                 return store.status(db)
         except KeyError:
             raise HTTPException(404, "original unavailable") from None

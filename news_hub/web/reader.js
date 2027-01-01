@@ -449,6 +449,7 @@ function reset(){
   readThrough=0;
   posts.inert=false;scrollIntent=0;lastScroll=0;
   flushActivity();
+  activeReferences=[];
   lastInput=0;
   replyIntent++;
   cancelHold();endSelection(false);
@@ -1618,14 +1619,19 @@ function feedActions(footer,m){
       }
     }
     if(!hideHints&&mode==="all"&&m.earlier>0){
-      const earlier=[...posts.querySelectorAll("article:not(.replyContext)")].filter(el=>
-        !el.closest("[hidden]")&&el.message.source===m.source&&BigInt(el.message.mid)<BigInt(m.mid)&&!marked.has(feedKey(el.message)));
-      const note="Ранее в канале · ещё "+m.earlier;
-      if(earlier.length)box.append(button(note,()=>{
+      const eligible=el=>{
+        const candidate=el.message,key=feedKey(candidate);
+        return el.isConnected&&!el.closest("[hidden]")&&candidate.source===m.source&&
+          BigInt(candidate.mid)<BigInt(m.mid)&&candidate.picked===true&&candidate.proof&&
+          !candidate.ad&&!candidate.pendingAd&&candidate.label!=="ad"&&!candidate.selectedRead&&
+          !marked.has(key)&&!sentViews.has(key)&&!coveredByBoundary(candidate);
+      };
+      const earlier=[...posts.querySelectorAll("article:not(.replyContext)")].find(eligible);
+      if(earlier)box.append(button("Ранее в канале · ещё "+m.earlier,()=>{
         picker.close();
-        earlier[0].scrollIntoView({block:"center"});
+        if(eligible(earlier))earlier.scrollIntoView({block:"center"});
+        else toast("Рекомендация больше недоступна. Обнови ленту.");
       }));
-      else box.append(create("p",note));
     }
   };
   const up=button("",()=>vote(m.label==="like"?null:"like"),"up");
@@ -2003,6 +2009,7 @@ function recordFeed(){
   const area=sc.getBoundingClientRect(),now=performance.now(),top=area.top+(groupTopics()?38:0);
   const h=area.bottom-top;
   let delay=Infinity,lastVisible;
+  const references=[];
   for(const el of new Set([...onScreen,...exposures.keys()])){
     const m=el.message,started=exposures.get(el);
     exposures.delete(el);
@@ -2011,6 +2018,7 @@ function recordFeed(){
     if(!rect.height)continue;
     const visible=Math.min(rect.bottom,area.bottom)-Math.max(rect.top,top);
     if(visible<=0)continue;
+    if(trial&&references.length<20)references.push({source:m.source,mid:m.mid,revision:m.revision});
     if(feedMode==="selected"&&visible>=.5*Math.min(h,rect.height)&&
         (!lastVisible||rect.top>lastVisible.getBoundingClientRect().top))lastVisible=el;
     if(!m.exposed){
@@ -2028,6 +2036,7 @@ function recordFeed(){
     sentViews.add(feedKey(m));
     decide(el,"seen").catch(error);
   }
+  if(trial)updateReferences(references);
   if(lastVisible&&!copiesOf&&!includeRead){
     const {source,mid,revision}=lastVisible.message;
     if(anchor?.source!==source||anchor?.mid!==mid||anchor?.revision!==revision){
@@ -4629,14 +4638,25 @@ function readingIntent(e){
   startReading();
 }
 for(const event of ["wheel","touchmove","keydown"])sc.addEventListener(event,readingIntent,{passive:true});
+let activeReferences=[];
+function updateReferences(references){
+  if(activeReferences.length===references.length&&activeReferences.every((m,i)=>
+    m.source===references[i].source&&m.mid===references[i].mid&&m.revision===references[i].revision))return;
+  flushActivity();
+  activeReferences=references;
+}
 function flushActivity(){
   if(!activeSeconds)return;
   const seconds=activeSeconds;
   activeSeconds=0;
-  api("/api/pilot/time",{mode:news?feedMode:"telegram",seconds,trial:trial?.id}).catch(error);
+  const mode=news?feedMode:"telegram";
+  const body={mode,seconds,trial:trial?.id};
+  if(trial)body.references=mode==="review"||mode==="telegram"?[]:activeReferences;
+  return api("/api/pilot/time",body).catch(error);
 }
 setInterval(()=>{
   if((news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+    if(trial&&news&&feedMode!=="review"&&!activeReferences.length)return;
     if(++activeSeconds>=15)flushActivity();
   }
 },1000);
@@ -4698,6 +4718,14 @@ function renderReview(page){
     const end=create("section",null,"feedEmpty");
     end.append(create("h2",done?help?"Спасибо за помощь":"Сверка завершена":"Пока нет вопросов"));
     if(progress.day)end.append(create("p",progress.day+" · UTC · "+progress.done+" из "+progress.total));
+    if(progress.window&&progress.summary?.length){
+      const roles={new:"Новое событие",copy:"Повтор",update:"Существенное продолжение"};
+      const answers={yes:"Да",no:"Нет",skip:"Не могу оценить"};
+      for(const {title,role,parentTitle,answer} of progress.summary){
+        end.append(create("p",[title,answers[answer],roles[role],parentTitle].filter(Boolean).join(" · ")));
+      }
+      if(progress.needsConfirmation)end.append(button("Подтвердить разбор",()=>control("confirm",{day:progress.day}),"primary"));
+    }
     const next=create("div",null,"reviewNext");
     if(!help)next.append(button("Помочь подборке",()=>showMode("review","help")));
     next.append(button("К подборке",()=>showMode("selected")),button("Читать всё",()=>showMode("all")));
@@ -4741,29 +4769,29 @@ function renderReview(page){
       const label=create("label","Важно не пропустить"),check=create("input");
       check.type="checkbox";check.onchange=()=>data.important=check.checked;
       label.prepend(check);details.append(label);
-      if(progress.window){
-        const role=create("select"),parent=create("select");
-        role.ariaLabel="Роль публикации";parent.ariaLabel="Ранее отмеченная публикация";
-        data.role="new";
-        role.add(new Option("Новое событие","new"));
-        if(progress.prior?.length){
-          role.add(new Option("Повтор","copy"));role.add(new Option("Существенное продолжение","update"));
-          for(const item of progress.prior)parent.add(new Option(item.title,item.question));
-          parent.hidden=true;
-          parent.onchange=()=>data.parent=parent.value;
-          role.onchange=()=>{
-            data.role=role.value;parent.hidden=role.value==="new";
-            data.parent=parent.hidden?undefined:parent.value;
-          };
-          details.append(role,parent);
-        }
-      }
     }else{
       const reason=create("select");reason.ariaLabel="Причина";
       reason.add(new Option("Без уточнения",""));
       for(const [key,name] of feedReasons)reason.add(new Option(name,key));
       reason.onchange=()=>data.reason=reason.value||undefined;
       details.append(reason);
+    }
+    if(progress.window){
+      const role=create("select"),parent=create("select");
+      role.ariaLabel="Роль публикации";parent.ariaLabel="Ранее отмеченная публикация";
+      data.role="new";
+      role.add(new Option("Новое событие","new"));
+      if(progress.prior?.length){
+        role.add(new Option("Повтор","copy"));role.add(new Option("Существенное продолжение","update"));
+        for(const item of progress.prior)parent.add(new Option(item.title,item.question));
+        parent.hidden=true;
+        parent.onchange=()=>data.parent=parent.value;
+        role.onchange=()=>{
+          data.role=role.value;parent.hidden=role.value==="new";
+          data.parent=parent.hidden?undefined:parent.value;
+        };
+        details.append(role,parent);
+      }
     }
     const save=button("Сохранить ответ",()=>submit(data),"primary");
     details.append(save);save.focus({preventScroll:true});
@@ -4826,13 +4854,17 @@ let controlling=false;
 async function control(action,data={}){
   if(controlling)return;
   controlling=true;
-  flushActivity();
   const view=epoch;
   try{
+    await flushActivity();
+    if(view!==epoch)return;
     const report=await writeFeed("/api/feed/control",{action,trial:trial?.id,...data});
     if(view!==epoch)return;
     trial=report.trial;
-    if(action==="start"&&trial?.mode){
+    if(action==="confirm"){
+      await switchView(true);
+      toast("Разбор подтверждён");
+    }else if(action==="start"&&trial?.mode){
       picker.close();
       await showMode(trial.mode);
     }else if(picker.open&&pickerBody.querySelector(".feedPanel"))renderReport(pickerBody.querySelector(".feedPanel"),report);

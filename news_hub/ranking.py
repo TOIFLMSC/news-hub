@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -137,7 +138,7 @@ class Cache:
         self.db.execute("DROP TABLE valid")
         self.db.commit()
 
-    def vectors(self, encoder, rows):
+    def vectors(self, encoder, rows, *, cached_only=False):
         found = {}
         missing = {}
         for row in rows:
@@ -149,6 +150,8 @@ class Cache:
                 found[key] = np.frombuffer(hit[0], np.float32)
             else:
                 missing[key] = row["body"].strip() or "Вложение без подписи"
+        if missing and cached_only:
+            raise LookupError("comparison needs a cached vector")
         for i in range(0, len(missing), 64):
             keys = list(missing)[i : i + 64]
             vectors = encoder.encode([missing[k] for k in keys])
@@ -176,6 +179,18 @@ def form(row):
 
 def features(rows, vectors):
     return np.column_stack((vectors, np.array([form(r) for r in rows], np.float32) * 0.20))
+
+
+def with_context(item):
+    context = item.get("context")
+    if not context:
+        return item
+    text = item["body"].strip()
+    for label, field in (("В ответ на", "parent"), ("На фото", "summary")):
+        extra = context.get(field, "").strip()
+        if extra and extra.casefold() not in text.casefold():
+            text += f"\n{label}: {extra}"
+    return dict(item, body=text.strip()) if text != item["body"].strip() else item
 
 
 def fit_logistic(x, y, weights):
@@ -314,6 +329,7 @@ class Ranker:
         self.stories = Stories()
         self.examples = examples
         self.shadow = None
+        self.deferred_at = None
         self.topic_evidence = {}
         self.categories = encoder.encode([text for group in SEEDS.values() for text in group])
         interest = [r for r in examples if r.get("label") in INTEREST_LABELS]
@@ -409,21 +425,40 @@ class Ranker:
                 own[tuple(SEEDS).index("military")] += 0.19
         return tuple(SEEDS)[own.argmax()]
 
-    def compare(self, item, row, vector, original, score):
+    def compare(self, item, row, vector, original, score, cached_vectors):
         at = item["shadowAt"]
-        if type(at) is not int or at <= 0:
+        if type(at) is not int or at <= 0 or at == self.deferred_at:
             return None
+        started = time.perf_counter()
         try:
             from .ranking_v2 import Shadow, limited_blas
 
-            with limited_blas():
+            with limited_blas(self.encoder):
                 if self.shadow is None or self.shadow.at != at:
-                    self.shadow = Shadow(self, at)
-                return self.shadow.score(item, row, vector, original, score)
+                    self.shadow = None
+                    self.shadow = Shadow(self, at, original)
+                if cached_vectors is not None:
+                    context = item.get("context") or {}
+                    chars = (
+                        len(item["body"])
+                        + len(context.get("parent", ""))
+                        + len(context.get("summary", ""))
+                    )
+                    self.shadow.budget.check(chars * 64)
+                    row = with_context(item)
+                    if row is not item:
+                        vector = cached_vectors.get(row["body"])
+                result = self.shadow.score(item, row, vector, original, score)
+            result["evalMs"] = max(0.0, (time.perf_counter() - started) * 1000)
+            return result
+        except MemoryError:
+            self.shadow = None
+            self.deferred_at = at
+            return None
         except (
             ArithmeticError,
             LookupError,
-            MemoryError,
+            OSError,
             RuntimeError,
             TypeError,
             ValueError,
@@ -439,7 +474,7 @@ class Ranker:
         # Keep moderation, clustering, feedback and persistent embeddings based on
         # the original. Only the interest profile gets transient visual evidence.
         positions = []
-        cached = {}
+        cached = set()
         fresh = []
         protected = {}
         scores = np.empty(len(items))
@@ -457,41 +492,20 @@ class Ranker:
                 and not self.identity_dependent
             ):
                 scores[i] = previous[1]
-                if "shadowAt" not in item:
-                    continue
-            else:
-                fresh.append(i)
-            if not context:
+                if "shadowAt" in item:
+                    cached.add(i)
                 continue
-            text = item["body"].strip()
-            for label, field in (("В ответ на", "parent"), ("На фото", "summary")):
-                extra = context.get(field, "").strip()
-                if extra and extra.casefold() not in text.casefold():
-                    text += f"\n{label}: {extra}"
-            if text != item["body"].strip():
-                scoring_rows[i] = dict(item, body=text.strip())
-                if i in fresh:
-                    positions.append(i)
-                else:
-                    cached[i] = text.strip()
-        missing_context = set()
-        if positions or cached:
+            fresh.append(i)
+            scoring_rows[i] = with_context(item)
+            if scoring_rows[i] is not item:
+                positions.append(i)
+        if positions:
             scoring_vectors = v.copy()
             texts = [scoring_rows[pos]["body"] for pos in positions]
+            scoring_vectors[positions] = self.encoder.encode(texts)
+            vectors = dict(zip(texts, scoring_vectors[positions], strict=True))
+        else:
             vectors = {}
-            if positions:
-                scoring_vectors[positions] = self.encoder.encode(texts)
-                vectors.update(zip(texts, scoring_vectors[positions], strict=True))
-            # Only optional comparisons need new vectors for already scored items.
-            extra = list(dict.fromkeys(text for text in cached.values() if text not in vectors))
-            if extra:
-                try:
-                    vectors.update(zip(extra, self.encoder.encode(extra), strict=True))
-                except (MemoryError, RuntimeError, ValueError):
-                    missing_context.update(pos for pos, text in cached.items() if text in extra)
-            for pos, text in cached.items():
-                if text in vectors:
-                    scoring_vectors[pos] = vectors[text]
         ordinary = [i for i in fresh if i not in protected]
         if ordinary:
             scores[ordinary] = self.profile.score(
@@ -540,9 +554,14 @@ class Ranker:
                 "event": r["key"] if ad else self.stories.add(r, v[i]),
                 "model": self.model,
             }
-            if "shadowAt" in r and i not in missing_context:
+            if "shadowAt" in r:
                 comparison = self.compare(
-                    r, scoring_rows[i], scoring_vectors[i], v[i], result["score"]
+                    r,
+                    scoring_rows[i],
+                    scoring_vectors[i],
+                    v[i],
+                    result["score"],
+                    vectors if i in cached else None,
                 )
                 if comparison is not None:
                     result["shadow"] = comparison

@@ -125,7 +125,8 @@ def identity(row):
         if row["vote_stamp"]:
             result["key"] = token(row["source"], row["mid"], row["revision"], row["vote_stamp"])
         result.update(metadata(row), ratedAt=(row["vote_time"] or 0)//1000,
-                      frozenLabel=row["frozen_label"], feedbackOrigin=row["feedback_origin"])
+                      frozenLabel=row["frozen_label"], frozenOrigin=row["frozen_origin"],
+                      feedbackOrigin=row["feedback_origin"])
     return result
 
 
@@ -355,7 +356,7 @@ def examples(db, topics, offset, ads=False):
     return db.execute(
         """SELECT p.*,r.label,t.media,s.active,s.excluded,c.category topic,
       CASE WHEN v.created IS NOT NULL THEN v.stamp END vote_stamp,v.created vote_time,
-      v.origin feedback_origin,
+      v.origin feedback_origin,base.origin frozen_origin,
       CASE WHEN r.label IS NOT NULL THEN base.label END frozen_label,
       facts.fact,facts.length original_length,facts.links links_key,facts.media media_key,
       x.stamp AS context_stamp,x.data AS context_data,

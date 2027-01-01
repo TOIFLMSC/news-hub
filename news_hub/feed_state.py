@@ -156,15 +156,22 @@ def current(db, source, mid, revision, stamp, *, body=None):
 
 
 def state(db, key):
-    return db.execute("""SELECT r.label,v.action,x.mid IS NOT NULL AS selected,
-        f.stamp,p.seen,s.read_until,s.active,s.excluded,priv.suspended,priv.retired
-        FROM posts p JOIN sources s ON s.id=p.source
+    source, mid, revision = key
+    return db.execute("""SELECT r.label,coalesce(v.action,(
+        SELECT a.id FROM feed_actions a WHERE (a.source,a.mid,a.revision)=(:source,:mid,:revision)
+        AND a.label='remove' ORDER BY a.rowid DESC LIMIT 1)) AS action,
+        x.mid IS NOT NULL AS selected,
+        f.stamp,p.seen,s.read_until,s.active,s.excluded,priv.suspended,priv.retired,
+        p.mid IS NOT NULL AS present
+        FROM sources s LEFT JOIN posts p ON p.source=s.id AND p.mid=:mid
         LEFT JOIN ratings r USING(source,mid,revision)
         LEFT JOIN feed_votes v USING(source,mid,revision)
         LEFT JOIN selected_reads x USING(source,mid,revision)
         LEFT JOIN feed_facts f USING(source,mid,revision)
         LEFT JOIN private_posts priv USING(source,mid)
-        WHERE (p.source,p.mid,p.revision)=(?,?,?)""", key).fetchone()
+        WHERE s.id=:source AND (p.revision=:revision OR
+          (p.mid IS NULL AND :mid<=s.read_until))""",
+        {"source": source, "mid": mid, "revision": revision}).fetchone()
 
 
 def decorate(db, msg, mode):
@@ -176,7 +183,7 @@ def decorate(db, msg, mode):
     key = (source, mid, msg["revision"])
     row = state(db, key)
     msg.update(label=row[0] if row else None, selectedRead=bool(row and row[2]), proof="")
-    if not row or mode not in ("all", "selected", "missed", "saved"):
+    if not row or not row["present"] or mode not in ("all", "selected", "missed", "saved"):
         return
     stamp = msg.get("menuStamp") or row[3] or pilot.token(*key)
     if row[3] and row[3] != stamp:
@@ -221,14 +228,16 @@ def validate(db, item):
         "SELECT 1 FROM bookmarks WHERE (source,mid)=(?,?)", card.key[:2]
     ).fetchone():
         conflict()
-    if item.mode != "saved" and item.mid <= (row[5] or 0):
-        conflict()
     action = pilot.token(item.proof, item.actionId or item.label)
     prior = db.execute("SELECT label FROM feed_actions WHERE id=?", (action,)).fetchone()
     if prior and prior[0] != item.label:
         conflict()
-    if not prior and item.label not in ("seen", "exposed", "unread") and card.vote != tuple(row[:2]):
-        conflict()
+    if not prior:
+        if item.label in ("seen", "exposed", "unread"):
+            if not row["present"] or (item.mode != "saved" and item.mid <= (row[5] or 0)):
+                conflict()
+        elif card.vote != tuple(row[:2]):
+            conflict()
     return card, row, action, bool(prior)
 
 
@@ -238,12 +247,37 @@ def vote(db, key, stamp, label, origin, action, instant):
     store.rate(db, *key[:2], None if label == "remove" else label, preserve=True)
 
 
+def manual(db, source, mid, label, *, revision=None, stamp=None):
+    """An ordinary channel vote has feedback provenance but no feed read authority."""
+    guard = authorized.get()
+    if guard and not guard():
+        raise HTTPException(401, "Сессия закрыта.")
+    post = db.execute("SELECT revision FROM posts WHERE (source,mid)=(?,?)", (source, mid)).fetchone()
+    if not post:
+        raise KeyError("unknown original")
+    key = (source, mid, post[0])
+    row = state(db, key)
+    if row["excluded"] or row["suspended"] or row["retired"]:
+        conflict()
+    if revision not in (None, key[2]) or stamp not in (None, row["stamp"] or pilot.token(*key)):
+        conflict()
+    if row[0] == (None if label == "remove" else label):
+        return
+    action, instant = secrets.token_hex(32), now()
+    db.execute("INSERT INTO feed_actions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (action, *key, row[3], "chat", label, instant, row[1], None, None))
+    vote(db, key, row[3], label, "chat", action, instant)
+    if mid <= (row[5] or 0):
+        store.compact(db, source)
+
+
 def teach(db, source, mid, revision, label, origin, *, stamp=None):
     if origin not in ("review", "help") or label not in (None, "remove", *store.LABELS) or label == "ad":
         return False
     key = (source, mid, revision)
     row = state(db, key)
-    if not row or not row[6] or row[7] or row[8] or row[9] or (stamp and row[3] != stamp):
+    if (not row or not row["present"] or not row[6] or row[7] or row[8] or row[9]
+            or (stamp and row[3] != stamp)):
         return False
     label = label or "remove"
     if row[0] == (None if label == "remove" else label):
@@ -265,7 +299,10 @@ def apply(db, item, reader):
         instant = now()
         reading = label in ("seen", "exposed")
         rating = label in store.LABELS or label == "remove"
-        if mode == "all" and label in ("seen", "like") and row[0] != "ad":
+        if not row["present"]:
+            conflict()
+        if (mode == "all" and label in ("seen", "like") and row["label"] != "ad"
+                and item.mid > (row["read_until"] or 0)):
             if reader:
                 feed_reads.record(db, reader, item)
             store.mark(db, *key[:2])
@@ -292,5 +329,7 @@ def apply(db, item, reader):
         if rating:
             vote(db, key, card.stamp, label, mode, action, instant)
             card.vote = (None if label == "remove" else label, action)
+            if item.mid <= (row[5] or 0):
+                store.compact(db, item.source)
     row = state(db, key)
     return dict(store.status(db), ok=True, label=row[0], selectedRead=bool(row[2]), proof=item.proof)

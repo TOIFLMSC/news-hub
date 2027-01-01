@@ -3,12 +3,14 @@ import json
 import math
 import sqlite3
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if importlib.util.find_spec("numpy"):
     import numpy as np
 
+    from news_hub import ranking_v2
     from news_hub.ranking import Cache, Ranker
+    from news_hub.ranking import Encoder as ModelEncoder
     from news_hub.ranking_v2 import Shadow
 
 NOW = 1_800_000_000
@@ -184,7 +186,7 @@ class RankingV2Tests(unittest.TestCase):
         self.assertEqual(result["score"], control["score"])
         shadow = result["shadow"]
         self.assertEqual(shadow["excluded"], 3)
-        for key in shadow.keys() - {"profile", "excluded"}:
+        for key in shadow.keys() - {"profile", "excluded", "evalMs", "evalMib"}:
             self.assertEqual(shadow[key], control["shadow"][key], key)
         self.assertNotEqual(shadow["profile"], control["shadow"]["profile"])
         other = self.score(rows + blocked, key="other", author="source")
@@ -285,7 +287,133 @@ class RankingV2Tests(unittest.TestCase):
         for prior in ([], rows):
             previous = next(self.ranker(prior).predict([item]))
             result = next(self.ranker(prior + views).predict([item]))
+            for scored in (previous, result):
+                scored["shadow"].pop("evalMs")
+                scored["shadow"].pop("evalMib", None)
             self.assertEqual(result, previous)
+
+    def test_shadow_monitoring_when_optional_packages_are_missing(self):
+        worker = self.ranker(balanced(12))
+        with (
+            patch.object(ranking_v2, "psutil", None),
+            patch.object(ranking_v2, "blas", None),
+            patch("news_hub.ranking.time.perf_counter", side_effect=[1.0, 1.025, 1.1, 1.102]),
+        ):
+            first, second = worker.predict([candidate(), candidate("other")])
+        self.assertAlmostEqual(first["shadow"]["evalMs"], 25)
+        self.assertAlmostEqual(second["shadow"]["evalMs"], 2)
+        self.assertNotIn("evalMib", first["shadow"])
+        self.assertNotIn("evalMib", second["shadow"])
+
+    def test_budget_rejects_before_fit_and_preserves_a(self):
+        worker = self.ranker(balanced(12))
+        item = candidate()
+        plain = dict(item)
+        del plain["shadowAt"]
+        expected = next(worker.predict([plain]))
+        with (
+            patch.object(ranking_v2, "MAX_EXTRA", 1),
+            patch.object(ranking_v2.Evidence, "__init__", side_effect=AssertionError),
+        ):
+            self.assertEqual(next(worker.predict([item])), expected)
+        self.assertEqual(next(worker.predict([item])), expected)
+        retry = next(worker.predict([candidate(shadowAt=NOW + 1)]))
+        self.assertIn("shadow", retry)
+
+    def test_memory_forecast_accounts_for_matrices_words_and_candidates(self):
+        rows = balanced(12)
+        for dim, text in [(4096, "a"), (2, "x " * 3000)]:
+            with self.subTest(dim=dim), patch.object(ranking_v2, "MAX_EXTRA", 25 * 1024**2):
+                rows[0]["body"] = text
+                with self.assertRaises(MemoryError):
+                    ranking_v2.Budget(rows, np.ones(dim, dtype=np.float32))
+        worker = self.ranker([])
+        large = candidate(body="x " * 3000)
+        with (
+            patch.object(ranking_v2, "MAX_EXTRA", 25 * 1024**2),
+            patch.object(ranking_v2.Tfidf, "similarities", side_effect=AssertionError),
+        ):
+            result = next(worker.predict([large]))
+        self.assertNotIn("shadow", result)
+        self.assertEqual(result["score"], 0.5)
+
+    def test_actual_rss_limit_and_unavailable_monitor_preserve_a(self):
+        for measurements in ([640, 640, 640 + 513 * 1024**2], [640, OSError("monitor refused")]):
+            worker = self.ranker(balanced(12))
+            item = candidate()
+            plain = dict(item)
+            del plain["shadowAt"]
+            expected = next(worker.predict([plain]))
+            with patch.object(ranking_v2.Budget, "rss", side_effect=measurements):
+                self.assertEqual(next(worker.predict([item])), expected)
+            self.assertIsNone(worker.shadow)
+
+    def test_rss_measurement_uses_peak_and_never_negative(self):
+        worker = self.ranker([])
+        base = 1024**2
+        with (
+            patch.object(ranking_v2, "psutil", Mock()),
+            patch.object(ranking_v2.Budget, "rss", side_effect=[base, 0, base, 3 * base, 0, base]),
+        ):
+            result = next(worker.predict([candidate()]))
+        self.assertEqual(result["shadow"]["evalMib"], 2)
+
+    def test_blas_refusal_preserves_a_and_does_not_start_comparison(self):
+        worker = self.ranker(balanced(12))
+        item = candidate()
+        plain = dict(item)
+        del plain["shadowAt"]
+        expected = next(worker.predict([plain]))
+        controller = Mock()
+        controller.info.return_value = [{"user_api": "blas", "num_threads": 4}]
+        controller.limit.return_value = unittest.mock.MagicMock()
+        with patch.object(ranking_v2, "blas", controller):
+            self.assertEqual(next(worker.predict([item])), expected)
+        controller.limit.assert_called_once_with(limits=2, user_api="blas")
+        controller.limit.return_value.__exit__.assert_called_once()
+        self.assertIsNone(worker.shadow)
+
+    def test_missing_model_vectors_do_not_trigger_extra_inference(self):
+        worker = self.ranker([example("old", None, "target", frozenLabel="like")])
+        item = candidate()
+        plain = dict(item)
+        del plain["shadowAt"]
+        expected = next(worker.predict([plain]))
+        # No real encoder is constructed, even for the desktop-only branch.
+        encoder = Mock(spec=ModelEncoder, version=worker.encoder.version)
+        worker.encoder = encoder
+        controller = Mock()
+        controller.info.return_value = [{"user_api": "blas", "num_threads": 2}]
+        controller.limit.return_value = unittest.mock.MagicMock()
+        with patch.object(ranking_v2, "blas", controller):
+            self.assertEqual(next(worker.predict([item])), expected)
+            encoder.encode.assert_not_called()
+            worker.cache.vectors(Encoder(), [example("old", body="target")])
+            result = next(worker.predict([item]))
+            encoder.encode.assert_not_called()
+        self.assertGreater(result["shadow"]["a0"], 0.5)
+
+    def test_near_anchors_bounded_by_size_and_count(self):
+        near = ranking_v2.NearDuplicates()
+        body = " ".join(f"word{i}" for i in range(40))
+        v = np.array([1.0, 0.0], dtype=np.float32)
+        with patch.object(ranking_v2, "NEAR_COUNT", 2):
+            for i in range(5):
+                near.add(candidate(str(i), body=body), v)
+            self.assertEqual(len(near.anchors), 2)
+        size = near.bytes // 2
+        with patch.object(ranking_v2, "NEAR_BYTES", size):
+            near.add(candidate("last", body=body), v)
+            self.assertEqual(len(near.anchors), 1)
+            self.assertLessEqual(near.bytes, size)
+            self.assertIsNone(near.add(candidate("huge", body=body * 2), v))
+            self.assertEqual(near.bytes, size)
+
+    def test_frozen_origin_overrides_current_origin(self):
+        row = example("old", "topic", "target", fact="f", frozenLabel="like")
+        for origin, frozen, expected in [("all", "help", 0.5), ("help", "all", 0.95257413)]:
+            s = self.score([{**row, "feedbackOrigin": origin, "frozenOrigin": frozen}], fact="f")
+            self.assertAlmostEqual(s["a0"], expected)
 
     def test_frozen_uses_old_label_despite_later_vote(self):
         before = example("old", "like", "target", frozenLabel="like", ratedAt=NOW - 1)

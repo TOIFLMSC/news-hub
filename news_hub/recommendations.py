@@ -105,7 +105,14 @@ class Pulse(BaseModel):
     state: Literal["idle", "running", "deferred", "failed"] = "idle"
 
 
+class Reference(BaseModel):
+    source: str = Field(min_length=1, max_length=80)
+    mid: int = Field(gt=0, lt=2**63)
+    revision: int = Field(ge=0, lt=2**63)
+
+
 class Timing(BaseModel):
+    references: list[Reference] = Field(default_factory=list, max_length=20)
     trial: str | None = Field(default=None, max_length=64)
     mode: Literal["all", "selected", "missed", "review", "telegram", "saved"]
     seconds: int = Field(ge=1, le=60)
@@ -1141,8 +1148,15 @@ def register(app, path, tg):
                 msg.update(score=row["score"], model=row["model"])
                 variant=feed_pilot.trial_mode(db,trial,mode)
                 earlier=db.execute(f"""SELECT count(*) FROM posts p JOIN sources s ON s.id=p.source
-                    JOIN jobs j USING(source,mid) WHERE p.source=? AND p.mid<? AND p.mid>{pilot.FEED_BOUNDARY}
-                    AND NOT p.seen""",(row["source"],row["mid"])).fetchone()[0]
+                    JOIN jobs j USING(source,mid) LEFT JOIN ad_flags af USING(source,mid)
+                    LEFT JOIN ratings r USING(source,mid,revision)
+                    LEFT JOIN private_posts priv USING(source,mid)
+                    WHERE p.source=? AND p.mid<? AND p.mid>{pilot.FEED_BOUNDARY}
+                    AND NOT p.seen AND af.mid IS NULL AND r.label IS NOT 'ad'
+                    AND priv.suspended IS NOT 1 AND j.score>=?
+                    AND NOT EXISTS(SELECT 1 FROM feed_views v WHERE
+                        (v.source,v.mid,v.revision)=(p.source,p.mid,p.revision)
+                        AND v.confirmed IS NOT NULL)""",(row["source"],row["mid"],current["threshold"])).fetchone()[0]
                 msg.update(earlier=earlier,picked=None if row["picked"] is None else bool(row["picked"]),
                     reasons=experiment.reasons(row,current["threshold"],variant),
                     copies=max(0,row["members"]-1) if row["copyRank"]==1 and row["picked"] else 0,
