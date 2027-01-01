@@ -909,3 +909,14 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
 #posts .reviewTask button{min-height:44px}
 #posts .reviewTask .primary{color:var(--bg)}
 .feedPanel button:focus-visible,.feedActions button:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
+.feedPanel details{flex:none;border-top:1px solid var(--line)}
+.feedPanel summary{padding:12px 8px;min-height:44px;cursor:pointer;color:var(--blue);overflow-wrap:anywhere}
+.feedEmpty:has(+.reviewSummary){margin:0 auto;padding:8px}
+.reviewSummary{margin-bottom:12px}
+.reviewSummary .reviewTask{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.reviewSummary .reviewTask h3{flex-basis:100%;margin:0}
+.reviewSummary select{min-width:0}
+#posts .windowActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#posts .windowActions button{min-height:44px;margin:0}
+#posts .windowActions .primary{color:var(--bg)}
+.windowActions p{flex-basis:100%;margin:0}

@@ -20,8 +20,9 @@ async function fixture(browser,width,task="",mixed=false){
       picked:mid!==1,earlier:mid===6?1:0
     })));
   }
-  let confirmed=false;
-  const report={lines:["Проверено 2 из 8"],variant:"B",trial:null,applicable:[],canStart:true};
+  let confirmed=false,skipped=false;
+  const report={lines:["Проверено 2 из 8"],variant:"B",trial:null,applicable:[],canStart:true,
+    sections:[{title:"Полные окна",lines:["Разобрано 2 события"]}]};
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",async route=>{
     const r=route.request(),url=new URL(r.url()),q=url.pathname,p=url.searchParams;
@@ -42,7 +43,14 @@ async function fixture(browser,width,task="",mixed=false){
     if(q==="/api/feed/control"){
       controls.push(body);
       if(body.action==="incomplete"&&report.failNotice)return route.fulfill({status:500,json:{}});
-      if(body.action==="confirm")confirmed=true;
+      if(body.action==="skip_window"){
+        if(report.rejectConfirmation)return route.fulfill({status:409,json:{}});
+        skipped=true;
+      }
+      if(body.action==="confirm"){
+        if(report.rejectConfirmation)return route.fulfill({status:409,json:{}});
+        confirmed=true;
+      }
       if(body.action==="start"){
         read.clear();
         report.trial={id:"trial1",status:"reading",mode:"selected"};
@@ -61,7 +69,7 @@ async function fixture(browser,width,task="",mixed=false){
       json={items,threshold:.5,next:null,sources:3,queued:0};
       if(mode==="review"){
         const task=p.get("task"),done=answers.filter(a=>a.question.startsWith(task)).length;
-        const full=task==="full",total=full?2:1;
+        const full=task==="full"&&!report.plainFull,total=full?2:1;
         const summary=answers.filter(a=>a.question.startsWith(task)).map((a,i)=>({
           title:"Публикация №"+(i+1),role:a.role,answer:a.answer,parentTitle:a.parent?"Публикация №1":null
         }));
@@ -69,6 +77,20 @@ async function fixture(browser,width,task="",mixed=false){
           progress:{day:"2027-01-01",done,total,window:full,blind:!done,
             prior:done?[{question:task+"1",title:"Публикация №1"}]:[],
             summary,needsConfirmation:full&&done===total&&!confirmed},next:null};
+        if(task==="check"&&report.window){
+          const summary=[
+            {question:"q1",title:"Публикация №1",answer:"no",role:"new",parent:null,original:rows[0]},
+            {question:"q2",title:"Публикация №2",answer:"yes",role:"copy",parent:"q1",original:null},
+            {question:"q3",title:"Публикация №3",answer:"skip",role:null,parent:null,original:rows[2]},
+            {question:"q4",title:"Публикация №4",answer:"yes",role:"update",parent:"q1",original:rows[1]},
+            {question:"q5",title:"Публикация №5",answer:"no",role:"new",parent:null,original:{...rows[0],mid:"33"}}
+          ];
+          const progress={day:"2027-01-02",done:5,total:5,window:true,needsConfirmation:!confirmed&&!skipped};
+          if(progress.needsConfirmation)progress.summary=summary;
+          else if(skipped)progress.skipped=true;
+          else if(report.legacySummary)progress.summary=summary.map(item=>({...item,original:null}));
+          json={items:[],next:null,progress};
+        }
       }
     }
     if(q==="/api/decision"){
@@ -421,15 +443,119 @@ async function reviewTime(browser){
   const {page,click,report,times,errors}=await fixture(browser,375);
   try{
     report.trial={id:"trial2",mode:"selected",status:"pending"};
+    report.plainFull=true;
     await click('[data-mode="review"]');
     await page.waitForSelector(".reviewAnswers");
     await click('[data-answer="yes"]');
     await page.waitForFunction(()=>activeSeconds>0);
+    await page.getByRole("button",{name:"Помочь подборке",exact:true}).click();
+    await page.waitForFunction(()=>reviewTimingTask==="help");
+    await click('[data-answer="no"]');
+    await page.waitForFunction(()=>activeSeconds>0);
+    await page.getByRole("button",{name:"Полная сверка",exact:true}).click();
+    await page.waitForFunction(()=>reviewTimingTask==="full");
+    await click('[data-answer="no"]');
+    await page.waitForFunction(()=>activeSeconds>0);
     await click('[data-mode="all"]');
     await page.waitForSelector("#feedNotice .primary");
-    assert(times.some(t=>t.mode==="review"&&t.trial==="trial2"&&t.references.length===0));
+    const intervals=times.filter(t=>t.mode==="review");
+    assert.deepEqual(intervals.map(t=>t.task),["check","help","full"]);
+    assert(intervals.slice(0,2).every(t=>t.trial==="trial2"&&t.references.length===0));
+    assert.deepEqual(intervals.at(-1),{mode:"review",task:"full",seconds:intervals.at(-1).seconds});
     assert.deepEqual(errors,[]);
     console.log("Review timing without references");
+  }finally{await page.close()}
+}
+async function windowSummary(browser,width){
+  const {page,click,report,decisions,controls,errors,times,timeFailures}=await fixture(browser,width);
+  try{
+    report.window=true;
+    report.legacySummary=width===375;
+    report.trial={id:"window-test",mode:"selected",status:"pending"};
+    await click('[data-mode="review"]');
+    const summary=page.locator(".reviewSummary");
+    await summary.waitFor();
+    const start=decisions.length;
+    assert.deepEqual(await summary.locator("article").evaluateAll(cards=>cards.map(c=>c.dataset.source+"/"+c.dataset.mid)),
+      ["10/22","12/22","11/22","10/33"]);
+    assert.match(await summary.innerText(),/Публикация №2 · Недоступно/);
+    assert.doesNotMatch(await summary.innerText(),/Похожая тема|В подборке|Ниже порога|Балл|Порог/);
+    assert.equal(await summary.locator(".savePost,.feedActions,.originalLink,.interactions,.reviewAnswers").count(),0);
+    assert.equal(await summary.locator("article").nth(1).locator("select").count(),0);
+    const last=summary.locator("article").last(),role=last.getByLabel("Роль публикации"),parent=last.getByLabel("Ранее отмеченная публикация");
+    assert.deepEqual(await parent.locator("option").evaluateAll(options=>options.map(o=>o.value)),["q1","q4"]);
+    await role.selectOption("copy");
+    await parent.selectOption("q4");
+    await summary.locator("article").nth(2).getByLabel("Роль публикации").selectOption("new");
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth&&posts.scrollWidth<=posts.clientWidth));
+    await page.waitForFunction(()=>activeSeconds>0);
+    timeFailures.push({status:500});
+    if(width===375){
+      report.rejectConfirmation=true;
+      await click(".reviewSummary .primary");
+      await page.getByRole("button",{name:"Обновить",exact:true}).waitFor();
+      assert.equal(await page.locator("#posts article").count(),0);
+      report.rejectConfirmation=false;
+      await page.getByRole("button",{name:"Обновить",exact:true}).click();
+      await summary.waitFor();
+      await role.selectOption("copy");
+      await parent.selectOption("q4");
+      await summary.locator("article").nth(2).getByLabel("Роль публикации").selectOption("new");
+    }
+    await click(".reviewSummary .primary");
+    await summary.waitFor({state:"detached"});
+    await page.waitForSelector(".reviewNext");
+    assert.deepEqual(controls.at(-1).links,[
+      {question:"q1",role:"new",parent:null},
+      {question:"q4",role:"new",parent:null},
+      {question:"q5",role:"copy",parent:"q4"}
+    ]);
+    assert.equal(controls.at(-1).day,"2027-01-02");
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    await click("#reloadFeed");
+    await page.waitForSelector(".reviewNext");
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    assert.equal(await page.locator(".reviewSummary").count(),0);
+    assert(times.some(t=>t.task==="window"&&t.mode==="review"&&!t.trial&&!t.device&&!t.references));
+    assert(!controls.some(c=>c.action==="incomplete"));
+    assert.equal(decisions.length,start);
+    await page.getByRole("button",{name:"Отчёт",exact:true}).click();
+    const section=page.locator(".feedPanel details").first();
+    await section.locator("summary").click();
+    assert.match(await section.innerText(),/Разобрано 2 события/);
+    assert.deepEqual(errors,[]);
+    console.log("Window summary and report",width);
+  }finally{await page.close()}
+}
+async function skipWindow(browser){
+  const {page,click,report,controls,errors,answers,decisions}=await fixture(browser,375);
+  try{
+    report.window=true;
+    await click('[data-mode="review"]');
+    await page.waitForSelector(".reviewSummary");
+    const start=decisions.length;
+    const skip=page.getByRole("button",{name:"Пропустить разбор",exact:true});
+    assert.match(await page.locator(".reviewSummary").innerText(),/Оценки сохранятся/);
+    report.rejectConfirmation=true;
+    await skip.click();
+    await page.getByRole("button",{name:"Обновить",exact:true}).waitFor();
+    assert.equal(await page.locator("#posts article").count(),0);
+    report.rejectConfirmation=false;
+    await page.getByRole("button",{name:"Обновить",exact:true}).click();
+    await skip.click();
+    await skip.waitFor({state:"detached"});
+    await page.waitForSelector(".reviewNext");
+    assert.deepEqual(controls.at(-1),{action:"skip_window",day:"2027-01-02"});
+    assert.match(await page.locator("#posts").innerText(),/Разбор пропущен/);
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    await click("#reloadFeed");
+    await page.waitForSelector(".reviewNext");
+    assert.match(await page.locator("#posts").innerText(),/Разбор пропущен/);
+    assert.equal(await skip.count(),0);
+    assert.deepEqual(answers,[]);
+    assert.equal(decisions.length,start);
+    assert.deepEqual(errors,[]);
+    console.log("Skip window, 409 and reopen");
   }finally{await page.close()}
 }
 async function incompleteTime(browser,abort=false){
@@ -596,12 +722,16 @@ async function direct(browser,task){
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try{
     const widths=process.argv[2]?[+process.argv[2]]:[320,375,390,480,768,1280];
-    for(const width of widths)await test(browser,width);
+    for(const width of widths){
+      await test(browser,width);
+      await windowSummary(browser,width);
+    }
     if(widths.includes(375)){
       await failures(browser);
       for(const label of ["seen","exposed"])await lateReadConflict(browser,label);
       await earlierRecommendations(browser);
       await reviewTime(browser);
+      await skipWindow(browser);
       await incompleteTime(browser);
       await incompleteTime(browser,true);
       await interruptedTiming(browser);

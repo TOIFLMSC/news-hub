@@ -450,6 +450,7 @@ function reset(){
   posts.inert=false;scrollIntent=0;lastScroll=0;
   flushActivity();
   activeReferences=[];
+  reviewTimingTask=null;
   lastInput=0;
   replyIntent++;
   cancelHold();endSelection(false);
@@ -2822,7 +2823,7 @@ function lightbox(item,post){
     viewer.showModal();showMedia(item);return;
   }
   const context=new Map(),items=new Map();
-  let contextOnly=false;
+  let contextOnly=news&&feedMode==="review";
   for(const node of posts.querySelectorAll("article[data-mid]")){
     const m=node.message;
     if(m?.source!==item.source||news&&m!==post)continue;
@@ -2925,7 +2926,7 @@ function showMedia(item){
   }
   ui("caption").replaceChildren(...captions);
   const save=ui("saveMedia");
-  const allowed=canExport(m)&&canExport(item);
+  const allowed=!(news&&feedMode==="review")&&canExport(m)&&canExport(item);
   save.hidden=!allowed||!item.saveable||item.block!=null;
   if(save.hidden)save.removeAttribute("href");
   else save.href=portal.media("/media/download/"+item.source+"/"+item.mid,g.tid);
@@ -4641,11 +4642,12 @@ function readingIntent(e){
   startReading();
 }
 for(const event of ["wheel","touchmove","keydown"])sc.addEventListener(event,readingIntent,{passive:true});
-let activeReferences=[];
+let activeReferences=[],reviewTimingTask=null;
 const timingRequests=new Map(),lostTimings=new Set(),trialDevices=new Map();
 const deviceKey=id=>"pilot.device."+id;
 const trialDevice=id=>trialDevices.get(id)??preference(deviceKey(id),null);
-const timingOpen=()=>news&&feedMode!=="saved"&&trial&&trial.status!=="due"&&(trial.until==null||Date.now()<trial.until*1000);
+const timingOpen=()=>news&&feedMode!=="saved"&&reviewTimingTask!=="window"&&reviewTimingTask!=="full"&&
+  trial&&trial.status!=="due"&&(trial.until==null||Date.now()<trial.until*1000);
 const timingKey=id=>"pilot.incomplete."+id;
 const incompleteTiming=id=>lostTimings.has(id)||preference(timingKey(id),false);
 function markIncomplete(id){
@@ -4666,6 +4668,7 @@ function flushActivity(){
   activeSeconds=0;
   const mode=news?feedMode:"telegram";
   const body={mode,seconds};
+  if(mode==="review")body.task=reviewTimingTask||reviewTask;
   if(!timingOpen())return api("/api/pilot/time",body).catch(error);
   body.trial=trial.id;
   body.device=trialDevice(body.trial);
@@ -4678,7 +4681,7 @@ function flushActivity(){
   return request;
 }
 setInterval(()=>{
-  if(!controlling&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+  if(!controlling&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article,.reviewSummary")){
     if(timingOpen()&&feedMode!=="review"&&!activeReferences.length)return;
     if(++activeSeconds>=15)flushActivity();
   }
@@ -4730,8 +4733,65 @@ function feedNotice(){
   }
   if(trial?.status==="reading"&&trial.mode===feedMode)hint.append(button("Завершить порцию",()=>control("finish")));
 }
+const reviewRoles={new:"Новое событие",copy:"Повтор",update:"Существенное продолжение"};
+const reviewAnswers={yes:"Да",no:"Нет",skip:"Не могу оценить"};
+function roleEditor(host,data,prior){
+  const role=create("select"),parent=create("select");
+  role.ariaLabel="Роль публикации";parent.ariaLabel="Ранее отмеченная публикация";
+  role.add(new Option(reviewRoles.new,"new"));
+  if(prior.length){
+    role.add(new Option(reviewRoles.copy,"copy"));
+    role.add(new Option(reviewRoles.update,"update"));
+    for(const item of prior)parent.add(new Option(item.title,item.question));
+    if(prior.some(item=>item.question===data.parent)){
+      parent.value=data.parent;
+      role.value=data.role;
+    }
+    host.append(role,parent);
+  }else host.append(create("small",reviewRoles.new));
+  const update=()=>{
+    data.role=role.value;
+    parent.hidden=role.value==="new";
+    data.parent=parent.hidden?undefined:parent.value;
+  };
+  parent.onchange=role.onchange=()=>{touchActivity();update()};
+  update();
+}
+function renderWindowSummary(progress){
+  const summary=create("section",null,"reviewSummary"),links=[],prior=[];
+  for(const item of progress.summary){
+    const {question,title,original,answer}=item;
+    if(!original){
+      summary.append(create("p",title+" · Недоступно","feedHint"));
+      continue;
+    }
+    const card=article(original),details=create("section",null,"reviewTask");
+    details.append(create("h3",title+" · "+(reviewAnswers[answer]||"Не могу оценить")));
+    if(["yes","no"].includes(answer)){
+      const link={question,role:item.role||"new",parent:item.parent||null};
+      roleEditor(details,link,prior);
+      links.push(link);
+      prior.push({question,title});
+    }
+    card.append(details);
+    summary.append(card);
+  }
+  windowActions(summary,progress.day,links);
+  posts.append(summary);
+  schedule();
+}
+function windowActions(host,day,links){
+  const actions=create("div",null,"windowActions");
+  actions.append(button("Подтвердить разбор",()=>control("confirm",{
+    day,links:links?.map(link=>({...link,parent:link.parent??null}))
+  }),"primary"),
+    button("Пропустить разбор",()=>control("skip_window",{day})),
+    create("p","Оценки сохранятся. Без разбора связи между событиями останутся неизвестными.","feedHint"));
+  host.append(actions);
+}
 function renderReview(page){
   const help=reviewTask==="help",progress=page.progress||{},m=page.items?.[0];
+  reviewTimingTask=progress.window?"window":reviewTask;
   const nav=create("div",null,"reviewNav");
   for(const [key,name] of [["check","Проверить отбор"],["help","Помочь подборке"],["full","Полная сверка"]]){
     const b=button(name,()=>showMode("review",key));
@@ -4745,18 +4805,27 @@ function renderReview(page){
     const end=create("section",null,"feedEmpty");
     end.append(create("h2",done?help?"Спасибо за помощь":"Сверка завершена":"Пока нет вопросов"));
     if(progress.day)end.append(create("p",progress.day+" · UTC · "+progress.done+" из "+progress.total));
-    if(progress.window&&progress.summary?.length){
-      const roles={new:"Новое событие",copy:"Повтор",update:"Существенное продолжение"};
-      const answers={yes:"Да",no:"Нет",skip:"Не могу оценить"};
-      for(const {title,role,parentTitle,answer} of progress.summary){
-        end.append(create("p",[title,answers[answer],roles[role],parentTitle].filter(Boolean).join(" · ")));
+    if(progress.window&&progress.skipped){
+      end.append(create("p","Разбор пропущен. Оценки сохранены."));
+    }else if(progress.window&&progress.needsConfirmation===false){
+      end.append(create("p","Разбор подтверждён."));
+    }else if(progress.window&&progress.summary?.length){
+      if(progress.needsConfirmation&&progress.summary.some(item=>Object.hasOwn(item,"original"))){
+        posts.append(end);
+        renderWindowSummary(progress);
+      }else{
+        for(const {title,role,parentTitle,answer,original} of progress.summary){
+          const text=original===null?title+" · Недоступно":[title,reviewAnswers[answer],reviewRoles[role],parentTitle].filter(Boolean).join(" · ");
+          end.append(create("p",text));
+        }
+        if(progress.needsConfirmation)windowActions(end,progress.day);
       }
-      if(progress.needsConfirmation)end.append(button("Подтвердить разбор",()=>control("confirm",{day:progress.day}),"primary"));
     }
     const next=create("div",null,"reviewNext");
     if(!help)next.append(button("Помочь подборке",()=>showMode("review","help")));
     next.append(button("К подборке",()=>showMode("selected")),button("Читать всё",()=>showMode("all")));
-    end.append(next);posts.append(end);
+    if(end.isConnected)posts.append(next);
+    else{end.append(next);posts.append(end)}
     return;
   }
   const card=article(m),task=create("section",null,"reviewTask");
@@ -4803,23 +4872,7 @@ function renderReview(page){
       reason.onchange=()=>data.reason=reason.value||undefined;
       details.append(reason);
     }
-    if(progress.window){
-      const role=create("select"),parent=create("select");
-      role.ariaLabel="Роль публикации";parent.ariaLabel="Ранее отмеченная публикация";
-      data.role="new";
-      role.add(new Option("Новое событие","new"));
-      if(progress.prior?.length){
-        role.add(new Option("Повтор","copy"));role.add(new Option("Существенное продолжение","update"));
-        for(const item of progress.prior)parent.add(new Option(item.title,item.question));
-        parent.hidden=true;
-        parent.onchange=()=>data.parent=parent.value;
-        role.onchange=()=>{
-          data.role=role.value;parent.hidden=role.value==="new";
-          data.parent=parent.hidden?undefined:parent.value;
-        };
-        details.append(role,parent);
-      }
-    }
+    if(progress.window)roleEditor(details,data,progress.prior||[]);
     const save=button("Сохранить ответ",()=>submit(data),"primary");
     details.append(save);save.focus({preventScroll:true});
     details.scrollIntoView({block:"nearest"});
@@ -4846,6 +4899,12 @@ function renderReport(box,report){
   if(!active)box.append(create("h3","Версия подборки · "+report.variant));
   if(report.paused&&!report.lines?.some(line=>line.includes("приостановлено")))box.append(create("p","Сравнение приостановлено."));
   for(const line of report.lines||[])box.append(create("p",line));
+  for(const section of report.sections||[]){
+    const details=create("details");
+    details.append(create("summary",section.title));
+    for(const line of section.lines)details.append(create("p",line));
+    box.append(details);
+  }
   if(report.canStart){
     box.append(create("p","Читай и отвечай на вопросы на одном устройстве. При смене устройства порция не войдёт в сравнение."),
       button("Начать измерение",()=>control("start"),"primary"));
@@ -4893,7 +4952,8 @@ async function control(action,data={}){
     const finalizing=action==="finish"||action==="followup";
     if(finalizing)await Promise.allSettled([...timingRequests.keys()]);
     if(view!==epoch)return;
-    const payload={action,trial:trial?.id,...data};
+    const windowAction=action==="confirm"||action==="skip_window";
+    const payload=windowAction?{action,...data}:{action,trial:trial?.id,...data};
     if(action==="start")payload.device=crypto.randomUUID().replaceAll("-","");
     if(finalizing){
       payload.device=trialDevice(payload.trial);
@@ -4907,9 +4967,9 @@ async function control(action,data={}){
     if(view!==epoch)return;
     trial=report.trial;
     if(finalizing&&(payload.incomplete||!payload.device))toast("Замер неполный. Порция исключена из сравнения.");
-    if(action==="confirm"){
+    if(windowAction){
       await switchView(true);
-      toast("Разбор подтверждён");
+      toast(action==="confirm"?"Разбор подтверждён":"Разбор пропущен. Оценки сохранены.");
     }else if(action==="start"&&trial?.mode){
       picker.close();
       await showMode(trial.mode);
@@ -4918,7 +4978,12 @@ async function control(action,data={}){
       feedNotice();
       if(!payload.incomplete&&payload.device)toast("Порция завершена");
     }
-  }catch(e){if(picker.open)warn(e);else error(e)}
+  }catch(e){
+    if((action==="confirm"||action==="skip_window")&&view===epoch&&[403,404,409].includes(e.status)){
+      posts.replaceChildren();
+      pilotEmpty("Разбор изменился","Получить доступные публикации заново.","Обновить",()=>switchView(true));
+    }else if(picker.open)warn(e);else error(e);
+  }
   finally{controlling=false}
 }
 function pilotEmpty(title,description,label,action){

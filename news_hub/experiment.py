@@ -71,6 +71,9 @@ def migrate(db):
         familiar INTEGER DEFAULT 0,unavailable INTEGER DEFAULT 0,UNIQUE(source,mid,revision))""",
         "CREATE INDEX IF NOT EXISTS feed_questions_day ON feed_questions(day,task)",
         "CREATE TABLE IF NOT EXISTS feed_confirmed(day INTEGER PRIMARY KEY,confirmed INTEGER)",
+        """CREATE TABLE IF NOT EXISTS feed_effort(
+        cycle INTEGER,day INTEGER,task TEXT,seconds INTEGER,
+        PRIMARY KEY(cycle,day,task))""",
         """CREATE TABLE IF NOT EXISTS feed_losses(
         source TEXT,mid INTEGER,revision INTEGER,created INTEGER,score REAL,threshold REAL,
         PRIMARY KEY(source,mid,revision))""",
@@ -327,8 +330,10 @@ def publish(db, now):
     )
     db.execute(
         """INSERT OR IGNORE INTO feed_first
-        SELECT s.source,s.mid,s.revision,?,x.details,f.fact,f.stamp FROM staging s
+        SELECT s.source,s.mid,s.revision,?,x.details,
+        CASE WHEN sep.event IS NULL THEN f.fact END,f.stamp FROM staging s
         LEFT JOIN feed_pending x USING(source,mid) LEFT JOIN feed_facts f USING(source,mid,revision)
+        LEFT JOIN separated sep ON sep.event=s.event
         WHERE NOT EXISTS(SELECT 1 FROM audit a WHERE
         (a.source,a.mid,a.revision)=(s.source,s.mid,s.revision))""",
         (now,),
@@ -339,6 +344,7 @@ def publish(db, now):
         ("feed_arrivals", "arrived"),
         ("feed_questions", "day"),
         ("feed_confirmed", "day"),
+        ("feed_effort", "day"),
         ("feed_losses", "created"),
         ("feed_trials", "started"),
     ):

@@ -112,6 +112,7 @@ class Reference(BaseModel):
 
 
 class Timing(BaseModel):
+    task: Literal["check","window","full","help"] | None = None
     device: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     references: list[Reference] = Field(default_factory=list, max_length=20)
     trial: str | None = Field(default=None, max_length=64)
@@ -772,6 +773,58 @@ def register(app, path, tg):
         msg["name"]=reader.chats[cid]["name"]
         return msg,parts
 
+    async def window_originals(summary, *, confirming=False):
+        # No saved text or media in the experiment. Revalidate each original at
+        # display time, then check the whole set again after the last await.
+        slots = asyncio.Semaphore(3)
+        versions = {}
+        pending = []
+        with store.transaction(path) as db:
+            verified = checked()
+            for entry in summary:
+                question = db.execute(
+                    """SELECT * FROM feed_questions WHERE id=? AND task='window'
+                    AND cycle=(SELECT cycle FROM feed_plan) AND NOT unavailable
+                    AND shown IS NOT NULL AND answer IS NOT NULL""",
+                    (entry["question"],),
+                ).fetchone()
+                if not question:
+                    if confirming:
+                        feed_pilot.conflict()
+                    continue
+                cid = int(question["source"])
+                if not feed_pilot.permitted(db,question["source"],question["mid"],verified):
+                    feed_pilot.conflict()
+                if tg:
+                    reader = tg.reader_state
+                    versions[cid] = (reader.content_versions.get(cid,0),reader.access_epoch.get(cid,0))
+                pending.append((entry,question))
+
+        async def fetch(question):
+            async with slots:
+                msg,_ = await question_original(question)
+                return msg
+
+        messages = await asyncio.gather(*(fetch(q) for _,q in pending))
+        authorized()
+        if tg and any((reader.content_versions.get(cid,0),reader.access_epoch.get(cid,0))!=v
+                      for cid,v in versions.items()):
+            feed_pilot.conflict()
+        with store.transaction(path) as db:
+            verified = checked()
+            for (entry,q),msg in zip(pending,messages,strict=True):
+                if (not msg or not q["stamp"] or msg["menuStamp"]!=q["stamp"]
+                    or not feed_pilot.permitted(db,q["source"],q["mid"],verified)
+                    or not db.execute("SELECT 1 FROM feed_questions WHERE id=? AND NOT unavailable",
+                                      (q["id"],)).fetchone()):
+                    if confirming:
+                        feed_pilot.conflict()
+                    db.execute("UPDATE feed_questions SET unavailable=1 WHERE id=?",(q["id"],))
+                    continue
+                if not confirming:
+                    filter_quote(db,msg)
+                    entry["original"]=dict(msg,question=q["id"])
+
     async def get_question(task):
         for _ in range(20):
             with store.transaction(path) as db:
@@ -779,6 +832,8 @@ def register(app, path, tg):
                 q,progress=feed_pilot.take(db,task,checked())
             out={"items":[],"progress":progress,"next":None,"topicCounts":{},"warming":False}
             if not q:
+                if progress.get("needsConfirmation"):
+                    await window_originals(progress["summary"])
                 return out
             msg,_=await question_original(q)
             authorized()
@@ -838,6 +893,11 @@ def register(app, path, tg):
     async def control(item: feed_pilot.Control):
         if item.action=="apply":
             return await submit(item,True)
+        if item.action=="confirm":
+            with store.transaction(path) as db:
+                rows=feed_pilot.window_rows(db,feed_pilot.window_day(item))
+                summary=[{"question":q["id"]} for q in rows if not q["unavailable"]]
+            await window_originals(summary,confirming=True)
         with store.transaction(path) as db:
             feed_pilot.control(db,item,checked())
             return feed_pilot.report(db,checked())
