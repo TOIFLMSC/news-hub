@@ -494,6 +494,9 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             values = report["study"]["sensitivity"]
             self.assertEqual([x["threshold"] for x in values], [0.45, 0.50, 0.55])
             self.assertIn("Порог 0,50 (текущий)", str(report["sections"]))
+            groups = {s["title"]: s["lines"] for s in report["sections"]}
+            self.assertIn("5 из 27.5 полезных", str(groups["Пороги за неделю наблюдения"]))
+            self.assertNotIn("Модели на проверочной выборке", groups)
             self.assertEqual([x["b"]["selected"] for x in values], [30, 5, 2.5])
             self.assertEqual([x["A"]["selected"] for x in values], [30, 30, 0])
             self.assertEqual(values[0]["b"]["hit"], 27.5)

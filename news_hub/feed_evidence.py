@@ -133,7 +133,7 @@ def windows(plan, study, now):
     return lines
 
 
-def comparisons(study):
+def observation(study):
     lines = []
     cuts = study["sensitivity"]
     if cuts:
@@ -151,8 +151,14 @@ def comparisons(study):
                 x = row[key]
                 lines.append(
                     f"{key.upper()} · с учётом весов отобрано {x['selected']:g} из {x['reviewed']:g}. "
-                    f"Точность {pct(x['precision'])}, полнота {pct(x['recall'])}"
+                    f"Точность {pct(x['precision'])}, полнота {pct(x['recall'])} "
+                    f"({x['hit']:g} из {x['useful']:g} полезных)"
                 )
+    return lines
+
+
+def comparisons(study):
+    lines = []
     if study["checkedCount"]:
         lines.append(
             "Проверочная часть коротких сверок. Вес ответа равен размеру группы, делённому на число вопросов в ней."
@@ -222,6 +228,7 @@ def reliability(db, plan):
 def sections(db, plan, study, stats, now):
     groups = [
         ("Полные окна и потери", windows(plan, study, now)),
+        ("Пороги за неделю наблюдения", observation(study)),
         ("Модели на проверочной выборке", comparisons(study)),
         ("Время и исключённые замеры", cost(stats)),
         ("Поступления и прогнозы", reliability(db, plan)),
