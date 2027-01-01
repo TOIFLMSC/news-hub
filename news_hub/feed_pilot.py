@@ -5,14 +5,16 @@ import json
 import secrets
 import statistics
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import experiment, feed_state, pilot
+from . import experiment, feed_evidence, feed_state, pilot
 from .experiment import DAY, WINDOWS
+from .feed_evidence import pct
 
 RAND = secrets.SystemRandom()
 ARMS = tuple(itertools.chain.from_iterable(itertools.permutations(("all", "A", "B"))))
@@ -28,7 +30,14 @@ class Answer(BaseModel):
     stamp: str | None = Field(default=None, max_length=64)
 
 
+class EventLink(BaseModel):
+    question: str = Field(pattern="^[a-f0-9]{32}$")
+    role: Literal["new", "copy", "update"]
+    parent: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+
+
 class Control(BaseModel):
+    links: list[EventLink] | None = Field(default=None, max_length=8)
     action: Literal[
         "start",
         "finish",
@@ -137,13 +146,14 @@ def reserve(db, day, task, verified, now):
           AND NOT EXISTS(SELECT 1 FROM feed_cohort c
             WHERE (a.source,a.mid,a.revision)=(c.source,c.mid,c.revision))
           AND NOT EXISTS(SELECT 1 FROM private_posts p WHERE (p.source,p.mid)=(a.source,a.mid) AND p.suspended)
+          AND (?!='check' OR (x.details IS NOT NULL AND x.created>=(SELECT opened FROM feed_plan)))
           AND (?='full' OR (a.created>=? AND a.created<? AND EXISTS(
              SELECT 1 FROM jobs j JOIN posts p USING(source,mid)
              WHERE (j.source,j.mid,p.revision)=(a.source,a.mid,a.revision) AND NOT p.seen)
              AND NOT EXISTS (SELECT 1 FROM feed_views v
                 WHERE (a.source,a.mid,a.revision)=(v.source,v.mid,v.revision))))
           ORDER BY a.created,a.source,a.mid""",
-            (verified, verified, task, (day - 1) * DAY, (day + 1) * DAY),
+            (verified, verified, task, task, (day - 1) * DAY, (day + 1) * DAY),
         ).fetchall()
         selected = []
         # A full window is reserved before *any* optional question, including
@@ -267,6 +277,9 @@ def take(db, task, verified):
         progress["summary"] = [
             {
                 "title": titles.get(q["id"], f"Публикация №{i + 1}"),
+                "question": q["id"],
+                "parent": q["parent"] if q["parent"] in titles else None,
+                "original": None,
                 "answer": q["answer"],
                 "role": q["role"],
                 "parentTitle": titles.get(q["parent"]),
@@ -374,6 +387,16 @@ def trial_mode(db, trial, mode):
 
 
 def timing(db, item):
+    if item.mode == "review":
+        task = getattr(item, "task", None) or "unknown"
+        db.execute(
+            """INSERT INTO feed_effort SELECT cycle,unixepoch()/86400,?,?
+            FROM feed_plan WHERE id=1 ON CONFLICT(cycle,day,task)
+            DO UPDATE SET seconds=seconds+excluded.seconds""",
+            (task, item.seconds),
+        )
+        if task in ("window", "full"):
+            return
     if not item.trial:
         return
     row = db.execute("SELECT * FROM feed_trials WHERE id=?", (item.trial,)).fetchone()
@@ -425,7 +448,8 @@ def timing(db, item):
 def summarize(rows):
     full = []
     reading = []
-    failed = 0
+    reasons = Counter()
+    costs = []
     for i in range(0, len(rows), 3):
         chunk = rows[i : i + 3]
         if len(chunk) < 3:
@@ -444,27 +468,43 @@ def summarize(rows):
                 statistics.mean(values) if metric == "total" else 1
             )
         by = {r["arm"]: r for r in chunk}
-        if (
-            not comparable
-            or set(by) != {"all", "A", "B"}
-            or any(
-                not r["finished"] or r["invalid"] or r["remaining"] or not r["seconds"]
-                for r in chunk
-            )
-        ):
-            failed += 1
+        # One primary reason per excluded triple, so denominators reconcile.
+        if any(r["invalid"] for r in chunk):
+            reasons["cancelled"] += 1
+            continue
+        if not comparable or set(by) != {"all", "A", "B"}:
+            reasons["mismatch"] += 1
+            continue
+        if any(not r["finished"] for r in chunk):
+            reasons["unfinished"] += 1
+            continue
+        if any(r["remaining"] == -1 or not r["seconds"] for r in chunk):
+            reasons["interval"] += 1
+            continue
+        if any(r["remaining"] != 0 for r in chunk):
+            reasons["unread"] += 1
             continue
         reading.append(1 - by["B"]["seconds"] / by["all"]["seconds"])
         if any(r["external"] is None or not r["responded"] for r in chunk):
-            failed += 1
+            reasons["pending" if any(not r["responded"] for r in chunk) else "external"] += 1
             continue
+        costs.append(by)
         cost = {
             k: v["seconds"] + v["catchup"] + v["support"] + v["external"] for k, v in by.items()
         }
         full.append((1 - cost["B"] / cost["all"], 1 - cost["B"] / cost["A"]))
     return {
         "count": len(full),
-        "excluded": failed,
+        "excluded": sum(reasons.values()),
+        "reasons": dict(reasons),
+        "partial": len(rows) % 3,
+        "seconds": {
+            k: {
+                m: sum(group[k][m] for group in costs)
+                for m in ("seconds", "support", "catchup", "external")
+            }
+            for k in ("all", "A", "B")
+        },
         "reading": statistics.median(reading) if reading else None,
         "total": statistics.median(x[0] for x in full) if full else None,
         "vsA": statistics.median(x[1] for x in full) if full else None,
@@ -473,10 +513,6 @@ def summarize(rows):
 
 def ratio(n, d):
     return n / d if d else None
-
-
-def pct(x):
-    return "нет данных" if x is None else f"{x:.1%}"
 
 
 def quality(rows, variant):
@@ -524,7 +560,8 @@ def study(db, now):
     after = (start // DAY + 7) * DAY if start else now + 1
     rows = []
     for r in db.execute(
-        """SELECT q.*,a.score,a.threshold,a.created,f.details,ad.mid IS NOT NULL ad,f.stamp decision_stamp,
+        """SELECT q.*,a.score,a.threshold,a.created,a.published,f.details,f.fact,
+        ad.mid IS NOT NULL ad,f.stamp decision_stamp,
         l.mid IS NOT NULL lost,c.confirmed checked
         FROM feed_questions q LEFT JOIN audit a USING(source,mid,revision)
         LEFT JOIN feed_first f USING(source,mid,revision)
@@ -558,10 +595,41 @@ def study(db, now):
     random = [r for r in rows if r["task"] == "check" and r["b"] is not None]
     confirmed = [r for r in random if r["day"] >= after // DAY and r["created"] >= after]
     full = [r for r in rows if r["task"] == "window" and r["day"] >= after // DAY]
-    comparisons = {
-        v: quality(confirmed, v)
-        for v in ("A", "b", "b0", "recent", "channel", "tfidf", "neighbors", "a0")
-    }
+    # Compare each baseline to A on exactly the rows where both were scored.
+    comparisons = {k: quality(confirmed, k) for k in ("A", "b")}
+    for v in ("b0", "recent", "channel", "tfidf", "neighbors", "a0"):
+        paired = [x for x in confirmed if x[v] is not None]
+        comparisons[v] = quality(paired, v)
+        comparisons[v]["reference"] = quality(paired, "A")
+    # Reconstruct a trial on the window's own snapshot. Keep raw threshold
+    # decisions separate from the list a reader would get after folding.
+    facts = set()
+    losses = Counter()
+    for r in sorted(full, key=lambda x: (x["day"], x["published"] or 0, x["source"], x["mid"])):
+        fact = (r["day"], r["fact"])
+        folded = bool(r["b"] and r["fact"] and fact in facts)
+        if r["b"] and r["fact"]:
+            facts.add(fact)
+        r["card"] = int(bool(r["b"]) and not folded)
+        r["b_served"] = int(r["card"] and not r["lost"])
+        if (
+            r["answer"] == "yes"
+            and not r["familiar"]
+            and not r["unavailable"]
+            and not r["b_served"]
+        ):
+            reason = (
+                "missing"
+                if r["b"] is None
+                else "ad"
+                if r["ad"]
+                else "score"
+                if not r["b"]
+                else "copy"
+                if folded
+                else "boundary"
+            )
+            losses[reason] += 1
     bounds = quality(full, "b_served")
     forecasted = [r for r in full if r["b"] is not None and r["A"] is not None]
     # Compare equal volume independently per complete window. Stable input order
@@ -577,7 +645,7 @@ def study(db, now):
     missed_updates = 0
     for x in full:
         roots[x["id"]] = roots.get(x["parent"], x["id"])
-        if x["answer"] != "yes" or x["familiar"] or x["unavailable"]:
+        if not x["checked"] or x["answer"] != "yes" or x["familiar"] or x["unavailable"]:
             continue
         key = roots[x["id"]]
         state = events.setdefault(key, [False, False, False])
@@ -587,10 +655,16 @@ def study(db, now):
         missed_updates += int(x["role"] == "update" and not x["b_served"])
     new_loss = sum(a and not b for a, b, _ in events.values())
     a_count = sum(bool(r["A"]) for r in full)
-    b_count = sum(bool(r["b"]) for r in full)
+    b_count = sum(r["card"] for r in full)
     gain = sum(b - a for a, b, _ in events.values())
     # With one ambiguous answer, do not promote based on a single borderline win.
     benefit = (b_count < a_count and gain >= 0) or (b_count == a_count and gain >= 2)
+    disputed_loss = any(
+        x["A_served"]
+        and not x["b_served"]
+        and (x["answer"] not in ("yes", "no") or x["unavailable"] or x["familiar"])
+        for x in full
+    )
     completed = sum(
         len(group) == 8 and all(r["checked"] for r in group)
         for _, group in (
@@ -616,6 +690,7 @@ def study(db, now):
         and all(r["b"] is not None for r in full if r["A"] is not None)
         and sum(important for _, _, important in events.values()) >= 2
         and not new_loss
+        and not disputed_loss
         and not bounds["lost"]
         and benefit
         and (bounds["low"] or 0) >= 0.9
@@ -632,7 +707,20 @@ def study(db, now):
         "scored": quality(forecasted, "b"),
         "sameVolume": quality(forecasted, "equal"),
         "windowCount": len(full),
+        "cards": {"A": a_count, "b": b_count},
+        "lossReasons": dict(losses),
+        "events": {
+            "total": len(events),
+            "A": sum(a for a, _, _ in events.values()),
+            "b": sum(b for _, b, _ in events.values()),
+            "important": sum(i for _, _, i in events.values()),
+        }
+        if full and all(x["checked"] for x in full)
+        else None,
+        "pairCount": len(forecasted),
+        "checkedCount": len(confirmed),
         "newLoss": new_loss,
+        "uncertainLoss": disputed_loss,
         "fullA": quality(full, "A_served"),
         "completed": completed,
         "missedUpdates": missed_updates,
@@ -754,9 +842,12 @@ def report(db, verified):
     if results["windowCount"] and not trial:
         lines.append(
             f"Полнота среди рассчитанных {pct(results['scored']['recall'])} · "
-            f"при равном объёме {pct(results['sameVolume']['recall'])} · "
-            f"новых потерь событий {results['newLoss']}, пропущенных продолжений {results['missedUpdates']}"
+            f"при равном объёме {pct(results['sameVolume']['recall'])}"
         )
+        if results["events"]:
+            lines.append(
+                f"Новых потерь событий {results['newLoss']}, пропущенных продолжений {results['missedUpdates']}"
+            )
     if timing_stats["count"] >= 6:
         lines.append(
             "Цель 30% по времени достигнута."
@@ -774,6 +865,7 @@ def report(db, verified):
         JOIN posts p USING(source,mid,revision) JOIN jobs j USING(source,mid) WHERE NOT p.seen""").fetchone()
     return {
         "lines": lines,
+        "sections": [] if trial else feed_evidence.sections(db, p, results, timing_stats, now),
         "applicable": applicable,
         "trial": trial,
         "variant": "A",
@@ -856,6 +948,40 @@ def start_trial(db, verified, now, device=None):
         )
 
 
+def confirm_window(db, day, links, verified):
+    rows = db.execute(
+        """SELECT * FROM feed_questions WHERE day=? AND task='window'
+        AND cycle=(SELECT cycle FROM feed_plan) ORDER BY rowid""",
+        (day,),
+    ).fetchall()
+    if not rows or any(not r["answer"] and not r["unavailable"] for r in rows):
+        conflict()
+    if links is not None:
+        previous = set()
+        updates = []
+        proposed = {x.question: x for x in links}
+        if len(proposed) != len(links):
+            conflict()
+        for r in rows:
+            if r["unavailable"] or r["answer"] not in ("yes", "no"):
+                continue
+            link = proposed.get(r["id"])
+            if not link or not permitted(db, r["source"], r["mid"], verified):
+                conflict()
+            if link.role == "new" and link.parent is not None:
+                conflict()
+            if link.role != "new" and link.parent not in previous:
+                conflict()
+            if (link.role, link.parent) != (r["role"], r["parent"]):
+                updates.append((link.role, link.parent, r["id"]))
+            previous.add(r["id"])
+        if previous != set(proposed):
+            conflict()
+        if updates and db.execute("SELECT 1 FROM feed_confirmed WHERE day=?", (day,)).fetchone():
+            conflict()
+        db.executemany("UPDATE feed_questions SET role=?,parent=? WHERE id=?", updates)
+
+
 def control(db, item, verified):
     now = int(time.time())
     if item.action == "incomplete":
@@ -873,13 +999,7 @@ def control(db, item, verified):
             )
         except (ValueError, OverflowError, OSError):
             conflict()
-        total, unanswered = db.execute(
-            """SELECT count(*),sum(answer IS NULL AND NOT unavailable)
-            FROM feed_questions WHERE day=? AND task='window'""",
-            (day,),
-        ).fetchone()
-        if not total or unanswered:
-            conflict()
+        confirm_window(db, day, item.links, verified)
         db.execute("INSERT OR IGNORE INTO feed_confirmed VALUES(?,?)", (day, now))
     elif item.action == "resume":
         db.execute("UPDATE feed_plan SET disabled=0")

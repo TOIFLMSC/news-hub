@@ -271,9 +271,39 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
         rows[-1]["external"] = None
         m = feed_pilot.summarize(rows)
         self.assertIsNone(m["total"])
+        self.assertEqual(m["reasons"], {"external": 1})
         self.assertAlmostEqual(m["reading"], 0.40)
         rows[-1]["external"] = 360
         self.assertEqual(feed_pilot.summarize(rows)["total"], 0)
+        self.assertEqual(feed_pilot.summarize(rows)["seconds"]["B"]["catchup"], 0)
+        for field, value, reason in (
+            ("remaining", 1, "unread"),
+            ("remaining", -1, "interval"),
+            ("invalid", True, "cancelled"),
+            ("finished", None, "unfinished"),
+            ("sources", "b", "mismatch"),
+            ("responded", False, "pending"),
+        ):
+            sample = [*rows[:2], dict(rows[-1], **{field: value})]
+            self.assertEqual(feed_pilot.summarize(sample)["reasons"], {reason: 1})
+
+    async def test_window_effort_excluded_from_regular_support(self):
+        from news_hub.recommendations import Timing
+
+        with store.transaction(self.path) as db:
+            db.execute("""INSERT INTO feed_trials(id,sequence,arm,started,total)
+                VALUES('trial',0,'B',unixepoch()-500,4)""")
+            for task in ("window", "full"):
+                feed_pilot.timing(db, Timing(task=task, mode="review", trial="trial", seconds=30))
+            self.assertEqual(feed_pilot.latest(db)["support"], 0)
+            feed_pilot.timing(db, Timing(task="help", mode="review", trial="trial", seconds=15))
+            self.assertEqual(feed_pilot.latest(db)["support"], 15)
+            self.assertEqual(feed_pilot.report(db, None)["sections"], [])
+            db.execute("UPDATE feed_trials SET invalid=1")
+        sections = (await self.report())["sections"]
+        self.assertIn("разбор окон 30 с", str(sections))
+        self.assertIn("помощь 15 с", str(sections))
+        self.assertNotIn("trial", str(sections))
 
     async def test_trial_snapshot_and_mode(self):
         with patch.object(feed_pilot, "study", return_value={"ready": True}):
@@ -349,6 +379,78 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             ).fetchall()
             self.assertEqual([x[0] for x in rows], list(range(1, 9)))
             self.assertEqual(feed_pilot.study(db, now)["windowCount"], 8)
+
+    def window_fixture(self, db):
+        now = int(time.time())
+        day = now // 86400 - 1
+        db.execute("UPDATE feed_plan SET started=?", ((day - 8) * 86400,))
+        db.execute("UPDATE feed_arrivals SET arrived=?", (day * 86400 + 7 * 3600,))
+        db.execute("UPDATE audit SET score=.8,created=?", (day * 86400 + 8 * 3600,))
+        db.execute("UPDATE feed_first SET details=json_set(details,'$.b',.9)")
+        feed_pilot.reserve(db, day, "window", None, now)
+        db.execute("""UPDATE feed_questions SET answer='yes',role='new',important=0,
+                      shown=unixepoch(),answered=unixepoch() WHERE task='window'""")
+        return feed_pilot.take(db, "check", None)[1]
+
+    def test_card_coverage_after_exact_folding(self):
+        with store.transaction(self.path) as db:
+            p = self.window_fixture(db)
+            db.execute("UPDATE feed_first SET fact='copy' WHERE mid IN (1,2)")
+            db.execute("""UPDATE feed_questions SET role='update',
+                parent=(SELECT id FROM feed_questions WHERE mid=1) WHERE mid=2""")
+            feed_pilot.control(db, feed_pilot.Control(action="confirm", day=p["day"]), None)
+            result = feed_pilot.study(db, int(time.time()))
+            self.assertEqual(result["scored"]["hit"], 8)
+            self.assertEqual(result["windows"]["hit"], 7)
+            self.assertEqual(result["fullA"]["hit"], 8)
+            self.assertEqual(result["missedUpdates"], 1)
+            self.assertEqual(result["lossReasons"], {"copy": 1})
+            self.assertEqual(result["events"]["b"], 7)
+            self.assertEqual(result["events"]["total"], 7)
+
+    def test_no_old_unpaired_questions_in_new_blind_sample(self):
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_first SET details=NULL WHERE mid<=16")
+            _, progress = feed_pilot.take(db, "check", None)
+            self.assertEqual(progress["total"], 4)
+            self.assertFalse(db.execute("SELECT 1 FROM feed_questions WHERE mid<=16").fetchone())
+
+    async def test_final_window_originals_and_atomic_link_correction(self):
+        with store.transaction(self.path) as db:
+            p = self.window_fixture(db)
+            db.execute("DELETE FROM posts WHERE mid=8")
+        result = await self.timeline(mode="review", task="check")
+        summary = result["progress"]["summary"]
+        self.assertEqual(summary[0]["original"]["body"], "пост 1")
+        self.assertIsNone(summary[-1]["original"])
+        self.assertNotIn("score", summary[0]["original"])
+        links = [{"question": x["question"], "role": "new"} for x in summary[:-1]]
+        links[1].update(role="copy", parent=links[0]["question"])
+
+        async def submit(rows):
+            await self.routes["/api/feed/control"](
+                feed_pilot.Control(action="confirm", day=p["day"], links=rows)
+            )
+
+        with self.assertRaises(HTTPException):
+            await submit(
+                [*links[:-1], dict(links[-1], role="copy", parent=summary[-1]["question"])]
+            )
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM feed_confirmed").fetchone())
+            self.assertFalse(
+                db.execute("SELECT 1 FROM feed_questions WHERE role='copy'").fetchone()
+            )
+        await submit(links)
+        await submit(links)
+        with self.assertRaises(HTTPException):
+            await submit([links[0], dict(links[1], role="new", parent=None), *links[2:]])
+        with store.transaction(self.path) as db:
+            self.assertEqual(
+                db.execute("SELECT role FROM feed_questions WHERE mid=2").fetchone()[0], "copy"
+            )
+            for table in ("feed_reads", "selected_reads", "feed_views", "ratings"):
+                self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone())
 
     def test_stratified_denominators(self):
         rows = [
@@ -499,6 +601,10 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                     db, feed_pilot.Control(action="confirm", day=progress["day"]), None
                 )
             self.assertTrue(feed_pilot.study(db, now)["ready"])
+            db.execute("UPDATE feed_questions SET answer='skip' WHERE mid=8")
+            self.assertTrue(feed_pilot.study(db, now)["uncertainLoss"])
+            self.assertFalse(feed_pilot.study(db, now)["ready"])
+            db.execute("UPDATE feed_questions SET answer='no' WHERE mid=8")
             db.execute("UPDATE audit SET score=.1 WHERE mid=2")
             db.execute("UPDATE feed_first SET details=json_set(details,'$.b',.1) WHERE mid=2")
             results = feed_pilot.study(db, now)
