@@ -133,6 +133,30 @@ def windows(plan, study, now):
     return lines
 
 
+def observation(study):
+    lines = []
+    cuts = study["sensitivity"]
+    if cuts:
+        lines.append(
+            f"Первая неделя · ответов {cuts[0]['count']}, из них возвратов B к A {cuts[0]['fallback']}. "
+            "Одинаковые посты и веса выборки, до объединения копий. Рабочий порог не меняется."
+        )
+        for row in cuts:
+            mark = " (текущий)" if row["current"] else ""
+            value = str(row["threshold"]).replace(".", ",")
+            if len(value) == 3:
+                value += "0"
+            lines.append(f"Порог {value}{mark}")
+            for key in ("A", "b"):
+                x = row[key]
+                lines.append(
+                    f"{key.upper()} · с учётом весов отобрано {x['selected']:g} из {x['reviewed']:g}. "
+                    f"Точность {pct(x['precision'])}, полнота {pct(x['recall'])} "
+                    f"({x['hit']:g} из {x['useful']:g} полезных)"
+                )
+    return lines
+
+
 def comparisons(study):
     lines = []
     if study["checkedCount"]:
@@ -152,8 +176,6 @@ def comparisons(study):
                     lines.append(
                         f"A на тех же примерах · точность {pct(a['precision'])}, полнота {pct(a['recall'])}"
                     )
-    if study["unpaired"]:
-        lines.append(f"Без своевременной пары прогнозов {study['unpaired']}")
     return lines
 
 
@@ -202,11 +224,15 @@ def reliability(db, plan):
 
 
 def sections(db, plan, study, stats, now):
+    arrivals = reliability(db, plan)
+    if study["unpaired"]:
+        arrivals.append(f"Без своевременной пары прогнозов {study['unpaired']} в сверках")
     groups = [
         ("Полные окна и потери", windows(plan, study, now)),
+        ("Пороги за неделю наблюдения", observation(study)),
         ("Модели на проверочной выборке", comparisons(study)),
         ("Время и исключённые замеры", cost(stats)),
-        ("Поступления и прогнозы", reliability(db, plan)),
+        ("Поступления и прогнозы", arrivals),
         ("Обучение и сверка", effort(db, plan, now // DAY)),
     ]
     return [{"title": title, "lines": lines} for title, lines in groups if lines]
