@@ -893,8 +893,11 @@ def register(app, path, tg):
     async def control(item: feed_pilot.Control):
         if item.action=="apply":
             return await submit(item,True)
-        if item.action=="confirm" and item.links:
-            await window_originals([{"question":link.question} for link in item.links],confirming=True)
+        if item.action=="confirm":
+            with store.transaction(path) as db:
+                rows=feed_pilot.window_rows(db,feed_pilot.window_day(item))
+                summary=[{"question":q["id"]} for q in rows if not q["unavailable"]]
+            await window_originals(summary,confirming=True)
         with store.transaction(path) as db:
             feed_pilot.control(db,item,checked())
             return feed_pilot.report(db,checked())

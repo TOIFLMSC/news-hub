@@ -106,13 +106,17 @@ def windows(plan, study, now):
             f"{m['hit']:g} из {m['useful']:g}, неизвестно {m['unknown']:g}. "
             f"Сквозная полнота {pct(m['low'])} – {pct(m['high'])}"
         )
+    if study["skippedWindows"]:
+        lines.append(
+            f"Пропущено разборов: {study['skippedWindows']}. Для них учтены только посты. События и продолжения неизвестны."
+        )
     events = study["events"]
     if events:
         lines.append(
             f"Полезных событий {events['total']}, из них важных или с продолжением {events['important']}. "
             f"Сохранил A {events['A']}, B {events['b']}"
         )
-    else:
+    elif not study["skippedWindows"]:
         lines.append("Оценка событий появится после подтверждения связей в окнах.")
     if study["lossReasons"]:
         lines.append("Причины потери полезных постов в B")

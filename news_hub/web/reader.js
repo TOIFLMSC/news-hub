@@ -4776,11 +4776,18 @@ function renderWindowSummary(progress){
     card.append(details);
     summary.append(card);
   }
-  summary.append(button("Подтвердить разбор",()=>control("confirm",{
-    day:progress.day,links:links.map(link=>({...link,parent:link.parent??null}))
-  }),"primary"));
+  windowActions(summary,progress.day,links);
   posts.append(summary);
   schedule();
+}
+function windowActions(host,day,links){
+  const actions=create("div",null,"windowActions");
+  actions.append(button("Подтвердить разбор",()=>control("confirm",{
+    day,links:links?.map(link=>({...link,parent:link.parent??null}))
+  }),"primary"),
+    button("Пропустить разбор",()=>control("skip_window",{day})),
+    create("p","Оценки сохранятся. Без разбора связи между событиями останутся неизвестными.","feedHint"));
+  host.append(actions);
 }
 function renderReview(page){
   const help=reviewTask==="help",progress=page.progress||{},m=page.items?.[0];
@@ -4798,7 +4805,11 @@ function renderReview(page){
     const end=create("section",null,"feedEmpty");
     end.append(create("h2",done?help?"Спасибо за помощь":"Сверка завершена":"Пока нет вопросов"));
     if(progress.day)end.append(create("p",progress.day+" · UTC · "+progress.done+" из "+progress.total));
-    if(progress.window&&progress.summary?.length){
+    if(progress.window&&progress.skipped){
+      end.append(create("p","Разбор пропущен. Оценки сохранены."));
+    }else if(progress.window&&progress.needsConfirmation===false){
+      end.append(create("p","Разбор подтверждён."));
+    }else if(progress.window&&progress.summary?.length){
       if(progress.needsConfirmation&&progress.summary.some(item=>Object.hasOwn(item,"original"))){
         posts.append(end);
         renderWindowSummary(progress);
@@ -4807,7 +4818,7 @@ function renderReview(page){
           const text=original===null?title+" · Недоступно":[title,reviewAnswers[answer],reviewRoles[role],parentTitle].filter(Boolean).join(" · ");
           end.append(create("p",text));
         }
-        if(progress.needsConfirmation)end.append(button("Подтвердить разбор",()=>control("confirm",{day:progress.day}),"primary"));
+        if(progress.needsConfirmation)windowActions(end,progress.day);
       }
     }
     const next=create("div",null,"reviewNext");
@@ -4941,7 +4952,8 @@ async function control(action,data={}){
     const finalizing=action==="finish"||action==="followup";
     if(finalizing)await Promise.allSettled([...timingRequests.keys()]);
     if(view!==epoch)return;
-    const payload={action,trial:trial?.id,...data};
+    const windowAction=action==="confirm"||action==="skip_window";
+    const payload=windowAction?{action,...data}:{action,trial:trial?.id,...data};
     if(action==="start")payload.device=crypto.randomUUID().replaceAll("-","");
     if(finalizing){
       payload.device=trialDevice(payload.trial);
@@ -4955,9 +4967,9 @@ async function control(action,data={}){
     if(view!==epoch)return;
     trial=report.trial;
     if(finalizing&&(payload.incomplete||!payload.device))toast("Замер неполный. Порция исключена из сравнения.");
-    if(action==="confirm"){
+    if(windowAction){
       await switchView(true);
-      toast("Разбор подтверждён");
+      toast(action==="confirm"?"Разбор подтверждён":"Разбор пропущен. Оценки сохранены.");
     }else if(action==="start"&&trial?.mode){
       picker.close();
       await showMode(trial.mode);
@@ -4967,7 +4979,7 @@ async function control(action,data={}){
       if(!payload.incomplete&&payload.device)toast("Порция завершена");
     }
   }catch(e){
-    if(action==="confirm"&&view===epoch&&[403,404,409].includes(e.status)){
+    if((action==="confirm"||action==="skip_window")&&view===epoch&&[403,404,409].includes(e.status)){
       posts.replaceChildren();
       pilotEmpty("Разбор изменился","Получить доступные публикации заново.","Обновить",()=>switchView(true));
     }else if(picker.open)warn(e);else error(e);

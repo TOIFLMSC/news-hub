@@ -20,7 +20,7 @@ async function fixture(browser,width,task="",mixed=false){
       picked:mid!==1,earlier:mid===6?1:0
     })));
   }
-  let confirmed=false;
+  let confirmed=false,skipped=false;
   const report={lines:["Проверено 2 из 8"],variant:"B",trial:null,applicable:[],canStart:true,
     sections:[{title:"Полные окна",lines:["Разобрано 2 события"]}]};
   page.on("pageerror",e=>errors.push(e.message));
@@ -43,6 +43,10 @@ async function fixture(browser,width,task="",mixed=false){
     if(q==="/api/feed/control"){
       controls.push(body);
       if(body.action==="incomplete"&&report.failNotice)return route.fulfill({status:500,json:{}});
+      if(body.action==="skip_window"){
+        if(report.rejectConfirmation)return route.fulfill({status:409,json:{}});
+        skipped=true;
+      }
       if(body.action==="confirm"){
         if(report.rejectConfirmation)return route.fulfill({status:409,json:{}});
         confirmed=true;
@@ -81,8 +85,11 @@ async function fixture(browser,width,task="",mixed=false){
             {question:"q4",title:"Публикация №4",answer:"yes",role:"update",parent:"q1",original:rows[1]},
             {question:"q5",title:"Публикация №5",answer:"no",role:"new",parent:null,original:{...rows[0],mid:"33"}}
           ];
-          if(confirmed)for(const link of controls.at(-1).links)Object.assign(summary.find(item=>item.question===link.question),link);
-          json={items:[],next:null,progress:{day:"2027-01-02",done:5,total:5,window:true,summary,needsConfirmation:!confirmed}};
+          const progress={day:"2027-01-02",done:5,total:5,window:true,needsConfirmation:!confirmed&&!skipped};
+          if(progress.needsConfirmation)progress.summary=summary;
+          else if(skipped)progress.skipped=true;
+          else if(report.legacySummary)progress.summary=summary.map(item=>({...item,original:null}));
+          json={items:[],next:null,progress};
         }
       }
     }
@@ -463,6 +470,7 @@ async function windowSummary(browser,width){
   const {page,click,report,decisions,controls,errors,times,timeFailures}=await fixture(browser,width);
   try{
     report.window=true;
+    report.legacySummary=width===375;
     report.trial={id:"window-test",mode:"selected",status:"pending"};
     await click('[data-mode="review"]');
     const summary=page.locator(".reviewSummary");
@@ -503,6 +511,11 @@ async function windowSummary(browser,width){
       {question:"q5",role:"copy",parent:"q4"}
     ]);
     assert.equal(controls.at(-1).day,"2027-01-02");
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    await click("#reloadFeed");
+    await page.waitForSelector(".reviewNext");
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    assert.equal(await page.locator(".reviewSummary").count(),0);
     assert(times.some(t=>t.task==="window"&&t.mode==="review"&&!t.trial&&!t.device&&!t.references));
     assert(!controls.some(c=>c.action==="incomplete"));
     assert.equal(decisions.length,start);
@@ -512,6 +525,37 @@ async function windowSummary(browser,width){
     assert.match(await section.innerText(),/Разобрано 2 события/);
     assert.deepEqual(errors,[]);
     console.log("Window summary and report",width);
+  }finally{await page.close()}
+}
+async function skipWindow(browser){
+  const {page,click,report,controls,errors,answers,decisions}=await fixture(browser,375);
+  try{
+    report.window=true;
+    await click('[data-mode="review"]');
+    await page.waitForSelector(".reviewSummary");
+    const start=decisions.length;
+    const skip=page.getByRole("button",{name:"Пропустить разбор",exact:true});
+    assert.match(await page.locator(".reviewSummary").innerText(),/Оценки сохранятся/);
+    report.rejectConfirmation=true;
+    await skip.click();
+    await page.getByRole("button",{name:"Обновить",exact:true}).waitFor();
+    assert.equal(await page.locator("#posts article").count(),0);
+    report.rejectConfirmation=false;
+    await page.getByRole("button",{name:"Обновить",exact:true}).click();
+    await skip.click();
+    await skip.waitFor({state:"detached"});
+    await page.waitForSelector(".reviewNext");
+    assert.deepEqual(controls.at(-1),{action:"skip_window",day:"2027-01-02"});
+    assert.match(await page.locator("#posts").innerText(),/Разбор пропущен/);
+    assert.doesNotMatch(await page.locator("#posts").innerText(),/Недоступно/);
+    await click("#reloadFeed");
+    await page.waitForSelector(".reviewNext");
+    assert.match(await page.locator("#posts").innerText(),/Разбор пропущен/);
+    assert.equal(await skip.count(),0);
+    assert.deepEqual(answers,[]);
+    assert.equal(decisions.length,start);
+    assert.deepEqual(errors,[]);
+    console.log("Skip window, 409 and reopen");
   }finally{await page.close()}
 }
 async function incompleteTime(browser,abort=false){
@@ -687,6 +731,7 @@ async function direct(browser,task){
       for(const label of ["seen","exposed"])await lateReadConflict(browser,label);
       await earlierRecommendations(browser);
       await reviewTime(browser);
+      await skipWindow(browser);
       await incompleteTime(browser);
       await incompleteTime(browser,true);
       await interruptedTiming(browser);

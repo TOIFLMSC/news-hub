@@ -47,6 +47,7 @@ class Control(BaseModel):
         "rollback",
         "resume",
         "confirm",
+        "skip_window",
         "incomplete",
     ]
     incomplete: bool = False
@@ -273,6 +274,11 @@ def take(db, task, verified):
         elif not candidate:
             candidate = dict(q)
     if task == "window" and rows and not candidate:
+        final = db.execute("SELECT confirmed FROM feed_confirmed WHERE day=?", (day,)).fetchone()
+        progress["needsConfirmation"] = final is None
+        if final is not None:
+            progress["skipped"] = not final[0]
+            return None, progress
         titles = {r["question"]: r["title"] for r in progress["prior"]}
         progress["summary"] = [
             {
@@ -286,9 +292,6 @@ def take(db, task, verified):
             }
             for i, q in enumerate(rows)
         ]
-        progress["needsConfirmation"] = not db.execute(
-            "SELECT 1 FROM feed_confirmed WHERE day=?", (day,)
-        ).fetchone()
     return candidate, progress
 
 
@@ -559,6 +562,7 @@ def study(db, now):
     start = plan(db)["started"]
     after = (start // DAY + 7) * DAY if start else now + 1
     rows = []
+    pending = False
     for r in db.execute(
         """SELECT q.*,a.score,a.threshold,a.created,a.published,f.details,f.fact,
         ad.mid IS NOT NULL ad,f.stamp decision_stamp,
@@ -572,6 +576,13 @@ def study(db, now):
         ORDER BY q.day,q.rowid""",
         (now // DAY - 60,),
     ):
+        # No aggregate, including counts, may reveal the model's decision
+        # before the user has finished independent labelling.
+        if r["task"] == "window" and r["checked"] is None:
+            pending = True
+            continue
+        if r["task"] == "check" and not r["answer"] and not r["unavailable"]:
+            continue
         d = dict(r)
         if r["stamp"] and r["decision_stamp"] and r["stamp"] != r["decision_stamp"]:
             d["unavailable"] = 1
@@ -638,8 +649,21 @@ def study(db, now):
         group = [r for r in forecasted if r["day"] == day]
         n = sum(r["A"] for r in group)
         ranked = sorted((r for r in group if not r["ad"]), key=lambda r: -r["effective"])
+        seen = set()
+        chosen = set()
+        for r in ranked:
+            if len(chosen) >= n:
+                break
+            if r["fact"] and r["fact"] in seen:
+                continue
+            seen.add(r["fact"])
+            chosen.add(r["id"])
+        # If folding leaves fewer distinct originals, shorten A to match B.
+        reference = sorted((r for r in group if r["A"]), key=lambda r: -r["score"])
+        equal_a = {r["id"] for r in reference[: len(chosen)]}
         for r in group:
-            r["equal"] = int(r in ranked[:n])
+            r["equal"] = int(r["id"] in chosen)
+            r["equal_a"] = int(r["id"] in equal_a)
     events = {}
     roots = {}
     missed_updates = 0
@@ -658,7 +682,8 @@ def study(db, now):
     b_count = sum(r["card"] for r in full)
     gain = sum(b - a for a, b, _ in events.values())
     # With one ambiguous answer, do not promote based on a single borderline win.
-    benefit = (b_count < a_count and gain >= 0) or (b_count == a_count and gain >= 2)
+    saved = sum((r["A"] or 0) - r["card"] for r in full if r["checked"])
+    benefit = (saved > 0 and gain >= 0) or (saved == 0 and gain >= 2)
     disputed_loss = any(
         x["A_served"]
         and not x["b_served"]
@@ -676,7 +701,7 @@ def study(db, now):
         and now >= after + 7 * DAY
         and not plan(db)["disabled"]
         and completed >= 3
-        and all(r["checked"] for r in full)
+        and not pending
         and all(r["role"] for r in full if r["answer"] in ("yes", "no"))
         and sum(
             r["eligible"]
@@ -706,6 +731,7 @@ def study(db, now):
         "windows": bounds,
         "scored": quality(forecasted, "b"),
         "sameVolume": quality(forecasted, "equal"),
+        "sameVolumeA": quality(forecasted, "equal_a"),
         "windowCount": len(full),
         "cards": {"A": a_count, "b": b_count},
         "lossReasons": dict(losses),
@@ -715,15 +741,16 @@ def study(db, now):
             "b": sum(b for _, b, _ in events.values()),
             "important": sum(i for _, _, i in events.values()),
         }
-        if full and all(x["checked"] for x in full)
+        if any(x["checked"] for x in full)
         else None,
         "pairCount": len(forecasted),
         "checkedCount": len(confirmed),
-        "newLoss": new_loss,
+        "skippedWindows": len({r["day"] for r in full if not r["checked"]}),
+        "newLoss": new_loss if any(x["checked"] for x in full) else None,
         "uncertainLoss": disputed_loss,
         "fullA": quality(full, "A_served"),
         "completed": completed,
-        "missedUpdates": missed_updates,
+        "missedUpdates": missed_updates if any(x["checked"] for x in full) else None,
         "fallback": sum(not r["eligible"] for r in forecasted),
         "unpaired": sum(r["b"] is None for r in rows),
     }
@@ -842,7 +869,7 @@ def report(db, verified):
     if results["windowCount"] and not trial:
         lines.append(
             f"Полнота среди рассчитанных {pct(results['scored']['recall'])} · "
-            f"при равном объёме {pct(results['sameVolume']['recall'])}"
+            f"при равном объёме A {pct(results['sameVolumeA']['recall'])}, B {pct(results['sameVolume']['recall'])}"
         )
         if results["events"]:
             lines.append(
@@ -948,7 +975,17 @@ def start_trial(db, verified, now, device=None):
         )
 
 
-def confirm_window(db, day, links, verified):
+def window_day(item):
+    try:
+        return (
+            int(datetime.strptime(item.day or "", "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+            // DAY
+        )
+    except (ValueError, OverflowError, OSError):
+        conflict()
+
+
+def window_rows(db, day):
     rows = db.execute(
         """SELECT * FROM feed_questions WHERE day=? AND task='window'
         AND cycle=(SELECT cycle FROM feed_plan) ORDER BY rowid""",
@@ -956,30 +993,44 @@ def confirm_window(db, day, links, verified):
     ).fetchall()
     if not rows or any(not r["answer"] and not r["unavailable"] for r in rows):
         conflict()
-    if links is not None:
-        previous = set()
-        updates = []
-        proposed = {x.question: x for x in links}
-        if len(proposed) != len(links):
+    return rows
+
+
+def confirm_window(db, day, links, verified):
+    rows = window_rows(db, day)
+    if any(
+        not r["unavailable"] and not permitted(db, r["source"], r["mid"], verified) for r in rows
+    ):
+        conflict()
+    if links is None:
+        links = [
+            EventLink(question=r["id"], role=r["role"] or "new", parent=r["parent"])
+            for r in rows
+            if not r["unavailable"] and r["answer"] in ("yes", "no")
+        ]
+    previous = set()
+    updates = []
+    proposed = {x.question: x for x in links}
+    if len(proposed) != len(links):
+        conflict()
+    for r in rows:
+        if r["unavailable"] or r["answer"] not in ("yes", "no"):
+            continue
+        link = proposed.get(r["id"])
+        if not link:
             conflict()
-        for r in rows:
-            if r["unavailable"] or r["answer"] not in ("yes", "no"):
-                continue
-            link = proposed.get(r["id"])
-            if not link or not permitted(db, r["source"], r["mid"], verified):
-                conflict()
-            if link.role == "new" and link.parent is not None:
-                conflict()
-            if link.role != "new" and link.parent not in previous:
-                conflict()
-            if (link.role, link.parent) != (r["role"], r["parent"]):
-                updates.append((link.role, link.parent, r["id"]))
-            previous.add(r["id"])
-        if previous != set(proposed):
+        if link.role == "new" and link.parent is not None:
             conflict()
-        if updates and db.execute("SELECT 1 FROM feed_confirmed WHERE day=?", (day,)).fetchone():
+        if link.role != "new" and link.parent not in previous:
             conflict()
-        db.executemany("UPDATE feed_questions SET role=?,parent=? WHERE id=?", updates)
+        if (link.role, link.parent) != (r["role"], r["parent"]):
+            updates.append((link.role, link.parent, r["id"]))
+        previous.add(r["id"])
+    if previous != set(proposed):
+        conflict()
+    if updates and db.execute("SELECT 1 FROM feed_confirmed WHERE day=?", (day,)).fetchone():
+        conflict()
+    db.executemany("UPDATE feed_questions SET role=?,parent=? WHERE id=?", updates)
 
 
 def control(db, item, verified):
@@ -991,16 +1042,18 @@ def control(db, item, verified):
             (item.trial, now - DAY),
         )
         return
-    if item.action == "confirm":
-        try:
-            day = (
-                int(datetime.strptime(item.day or "", "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
-                // DAY
-            )
-        except (ValueError, OverflowError, OSError):
+    if item.action in ("confirm", "skip_window"):
+        day = window_day(item)
+        final = db.execute("SELECT confirmed FROM feed_confirmed WHERE day=?", (day,)).fetchone()
+        confirm = item.action == "confirm"
+        if final is not None and bool(final[0]) != confirm:
             conflict()
-        confirm_window(db, day, item.links, verified)
-        db.execute("INSERT OR IGNORE INTO feed_confirmed VALUES(?,?)", (day, now))
+        if confirm:
+            confirm_window(db, day, item.links, verified)
+        else:
+            window_rows(db, day)
+        # Zero closes the window for post metrics only, never for event metrics.
+        db.execute("INSERT OR IGNORE INTO feed_confirmed VALUES(?,?)", (day, now if confirm else 0))
     elif item.action == "resume":
         db.execute("UPDATE feed_plan SET disabled=0")
     elif item.action == "rollback":

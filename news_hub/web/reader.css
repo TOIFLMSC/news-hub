@@ -916,4 +916,7 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
 .reviewSummary .reviewTask{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .reviewSummary .reviewTask h3{flex-basis:100%;margin:0}
 .reviewSummary select{min-width:0}
-#posts .reviewSummary>.primary{width:100%;min-height:44px;margin:0;color:var(--bg)}
+#posts .windowActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#posts .windowActions button{min-height:44px;margin:0}
+#posts .windowActions .primary{color:var(--bg)}
+.windowActions p{flex-basis:100%;margin:0}
