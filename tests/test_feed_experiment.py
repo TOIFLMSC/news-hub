@@ -143,6 +143,24 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.report())["votes"], {})
 
+    async def test_old_worker_cannot_start_cycle_with_guarded_vote(self):
+        m = (await self.timeline(mode="review", task="help"))["items"][0]
+        await self.answer(feed_pilot.Answer(question=m["question"], answer="yes"))
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_plan SET started=unixepoch()-15*86400")
+            self.assertTrue(
+                db.execute("SELECT 1 FROM feed_guard WHERE details IS NOT NULL").fetchone()
+            )
+            feed_pilot.control(db, feed_pilot.Control(action="rollback"), None)
+            feed_pilot.threshold(db, 0.6)
+            feed_pilot.control(db, feed_pilot.Control(action="resume"), None)
+            with patch.object(experiment, "stage", return_value=None):
+                publish(db)
+            self.assertIsNone(feed_pilot.plan(db)["started"])
+            self.assertFalse(db.execute("SELECT 1 FROM feed_scores").fetchone())
+            publish(db)
+            self.assertTrue(feed_pilot.plan(db)["started"])
+
     async def test_edited_or_revoked_question_fails_closed(self):
         for revoke in (False, True):
             q = (await self.timeline(mode="review", task="check"))["items"][0]
@@ -456,6 +474,12 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE feed_first SET details=json_set(details,'$.eligible',0) WHERE mid=2")
             self.assertTrue(feed_pilot.study(db, now)["ready"])
             self.assertEqual(feed_pilot.study(db, now)["fallback"], 1)
+            future = (day + 15) * 86400 + 8 * 3600
+            db.execute("UPDATE feed_arrivals SET arrived=? WHERE mid>24", (future - 10,))
+            with patch.object(feed_pilot.time, "time", return_value=future):
+                feed_pilot.take(db, "help", None)
+            self.assertEqual(feed_pilot.study(db, future)["windowCount"], 24)
+            self.assertTrue(feed_pilot.study(db, future)["ready"])
             self.assertTrue(feed_pilot.report(db, None)["canStart"])
             admitted = feed_pilot.plan(db)["trial_after"]
             db.execute("DELETE FROM feed_scores WHERE mid=27")
@@ -492,6 +516,10 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
                     (str(n), n, arm, 50 if arm == "B" else 100),
                 )
             self.assertEqual(feed_pilot.report(db, None)["timing"]["count"], 6)
+            lost = feed_pilot.Control(action="incomplete", trial="2")
+            feed_pilot.control(db, lost, None)
+            feed_pilot.control(db, lost, None)
+            self.assertEqual(feed_pilot.report(db, None)["timing"]["count"], 5)
             with self.assertRaises(HTTPException):
                 feed_pilot.threshold(db, 0.6)
             feed_pilot.control(db, feed_pilot.Control(action="rollback"), None)

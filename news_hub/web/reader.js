@@ -33,7 +33,7 @@ async function api(path,body,image=false){
   const headers={};
   if(session)headers.Authorization="Bearer "+session;
   const options={headers,cache:"no-store"};
-  if(path==="/api/decision"||path==="/api/pilot/time")options.keepalive=true;
+  if(path==="/api/decision"||path==="/api/pilot/time"||path==="/api/feed/control"&&body?.action==="incomplete")options.keepalive=true;
   const recheck=portal.enabled&&portal.authorize(options,path);
   if(body!==undefined){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body)}
   const resp=await fetch(path,options);
@@ -4642,6 +4642,15 @@ function readingIntent(e){
 }
 for(const event of ["wheel","touchmove","keydown"])sc.addEventListener(event,readingIntent,{passive:true});
 let activeReferences=[];
+const timingRequests=new Map(),lostTimings=new Set();
+const timingKey=id=>"pilot.incomplete."+id;
+const incompleteTiming=id=>lostTimings.has(id)||preference(timingKey(id),false);
+function markIncomplete(id){
+  if(!id||lostTimings.has(id))return;
+  lostTimings.add(id);
+  remember(timingKey(id),true);
+  api("/api/feed/control",{action:"incomplete",trial:id}).catch(()=>{});
+}
 function updateReferences(references){
   if(activeReferences.length===references.length&&activeReferences.every((m,i)=>
     m.source===references[i].source&&m.mid===references[i].mid&&m.revision===references[i].revision))return;
@@ -4654,16 +4663,26 @@ function flushActivity(){
   activeSeconds=0;
   const mode=news?feedMode:"telegram";
   const body={mode,seconds,trial:trial?.id};
-  if(trial)body.references=mode==="review"||mode==="telegram"?[]:activeReferences;
-  return api("/api/pilot/time",body).catch(error);
+  if(!body.trial)return api("/api/pilot/time",body).catch(error);
+  body.references=mode==="review"||mode==="telegram"?[]:activeReferences;
+  const request=api("/api/pilot/time",body).catch(e=>{
+    markIncomplete(body.trial);
+    error(e);
+  }).finally(()=>timingRequests.delete(request));
+  timingRequests.set(request,body.trial);
+  return request;
 }
 setInterval(()=>{
-  if((news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
+  if(!controlling&&(news||chat?.active)&&canRead()&&document.hasFocus()&&Date.now()-lastInput<30000&&posts.querySelector("article")){
     if(trial&&news&&feedMode!=="review"&&!activeReferences.length)return;
     if(++activeSeconds>=15)flushActivity();
   }
 },1000);
 document.addEventListener("visibilitychange",()=>{if(document.hidden)flushActivity()});
+window.addEventListener("pagehide",()=>{
+  flushActivity();
+  for(const id of timingRequests.values())markIncomplete(id);
+});
 window.addEventListener("hubresume",()=>{
   retryPending();
   flushActivity();
@@ -4860,10 +4879,15 @@ async function control(action,data={}){
   const view=epoch;
   try{
     await flushActivity();
+    const finalizing=action==="finish"||action==="followup";
+    if(finalizing)await Promise.allSettled([...timingRequests.keys()]);
     if(view!==epoch)return;
-    const report=await writeFeed("/api/feed/control",{action,trial:trial?.id,...data});
+    const payload={action,trial:trial?.id,...data};
+    if(finalizing&&payload.trial&&incompleteTiming(payload.trial))payload.incomplete=true;
+    const report=await writeFeed("/api/feed/control",payload);
     if(view!==epoch)return;
     trial=report.trial;
+    if(finalizing&&payload.incomplete)toast("Замер неполный. Порция исключена из сравнения.");
     if(action==="confirm"){
       await switchView(true);
       toast("Разбор подтверждён");
@@ -4873,7 +4897,7 @@ async function control(action,data={}){
     }else if(picker.open&&pickerBody.querySelector(".feedPanel"))renderReport(pickerBody.querySelector(".feedPanel"),report);
     else{
       feedNotice();
-      toast("Порция завершена");
+      if(!payload.incomplete)toast("Порция завершена");
     }
   }catch(e){if(picker.open)warn(e);else error(e)}
   finally{controlling=false}

@@ -6,7 +6,7 @@ async function fixture(browser,width,task="",mixed=false){
   const page=await browser.newPage({viewport:{width,height:850},hasTouch:true,serviceWorkers:"block"});
   page.setDefaultTimeout(3500);
   const decisions=[],requests=[],errors=[],answers=[],times=[],controls=[];
-  const read=new Set(),votes=new Map(),failures=[];
+  const read=new Set(),votes=new Map(),failures=[],timeFailures=[];
   const rows=["Измерения","Проверка","Новости"].map((name,i)=>({
     name,source:String(i+10),mid:"22",body:"Синтетический оригинал "+i,published:1798110000+i,
     revision:3,menuStamp:"stamp"+i,category:"tech",score:i===2?.3:.8,story:"event"+i,
@@ -40,6 +40,7 @@ async function fixture(browser,width,task="",mixed=false){
     if(q==="/api/feed/report")json=report;
     if(q==="/api/feed/control"){
       controls.push(body);
+      if(body.action==="incomplete"&&report.failNotice)return route.fulfill({status:500,json:{}});
       if(body.action==="confirm")confirmed=true;
       if(body.action==="start"){
         read.clear();
@@ -82,7 +83,13 @@ async function fixture(browser,width,task="",mixed=false){
       json={sources:3,proof:"renewed"+body.source,selectedRead:read.has(body.source),label:votes.get(body.source)||null};
     }
     if(q==="/api/feed/answer"){answers.push(body);json={ok:true}}
-    if(q==="/api/pilot/time")times.push(body);
+    if(q==="/api/pilot/time"){
+      times.push(body);
+      const failure=timeFailures.shift();
+      if(failure?.wait)await failure.wait;
+      if(failure?.abort)return route.abort();
+      if(failure?.status)return route.fulfill({status:failure.status,json:{}});
+    }
     if(q==="/api/pilot/bookmark"){
       json={saved:p.get("save")==="true"};
       rows.find(m=>m.source===p.get("source")).savedPost=json.saved;
@@ -93,7 +100,7 @@ async function fixture(browser,width,task="",mixed=false){
   const click=selector=>page.locator(selector).first().click();
   if(!task)await click("#news");
   await page.waitForSelector("#posts article");
-  return {page,click,decisions,requests,errors,answers,times,report,read,votes,controls,failures};
+  return {page,click,decisions,requests,errors,answers,times,report,read,votes,controls,failures,timeFailures};
 }
 async function test(browser,width){
   const {page,click,decisions,errors,answers,times,report,requests,controls,read,votes}=await fixture(browser,width);
@@ -424,6 +431,67 @@ async function reviewTime(browser){
     console.log("Review timing without references");
   }finally{await page.close()}
 }
+async function incompleteTime(browser,abort=false){
+  const {page,click,report,times,controls,timeFailures,errors}=await fixture(browser,375);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  try{
+    report.trial={id:"timing-test",mode:"selected",status:"reading"};
+    report.failNotice=abort;
+    await click('[data-mode="selected"]');
+    await page.waitForSelector("#feedNotice button");
+    const interval=seconds=>page.evaluate(n=>{activeSeconds=n;flushActivity()},seconds);
+    const first=page.waitForResponse(r=>r.url().endsWith("/api/pilot/time"));
+    await interval(15);
+    assert.equal((await first).status(),200);
+    timeFailures.push({wait:gate,status:500,abort});
+    const second=page.waitForRequest(r=>r.url().endsWith("/api/pilot/time"));
+    await interval(7);
+    await second;
+    await page.getByRole("button",{name:"Завершить порцию"}).click();
+    await wait(150);
+    assert(!controls.some(c=>c.action==="finish"),"finish must wait for the outstanding interval");
+    release();
+    await page.waitForFunction(()=>!document.querySelector("#feedNotice").textContent.includes("Завершить"));
+    assert.deepEqual(times.map(t=>t.seconds),[15,7]);
+    assert(controls.some(c=>c.action==="incomplete"&&c.trial==="timing-test"));
+    assert(controls.some(c=>c.action==="finish"&&c.incomplete===true));
+    assert.equal(await page.evaluate(()=>localStorage.getItem("hub.pilot.incomplete.timing-test")),"true");
+    report.trial.status="due";
+    await page.reload();
+    await click("#news");
+    await click('[data-mode="review"]');
+    await page.getByRole("button",{name:"Отчёт",exact:true}).click();
+    await page.getByRole("button",{name:"Не знаю",exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector(".feedPanel").textContent.includes("Остановить сравнение"));
+    assert(controls.some(c=>c.action==="followup"&&c.incomplete===true&&c.minutes===null));
+    assert.deepEqual(errors,[]);
+    console.log("Incomplete timing",abort?"abort":"500");
+  }finally{release();await page.close()}
+}
+async function interruptedTiming(browser){
+  const {page,click,report,controls,timeFailures,errors}=await fixture(browser,375);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  try{
+    report.trial={id:"reloaded-trial",mode:"selected",status:"reading"};
+    report.failNotice=true;
+    await click('[data-mode="selected"]');
+    await page.waitForSelector("#feedNotice button");
+    timeFailures.push({wait:gate});
+    const pending=page.waitForRequest(r=>r.url().endsWith("/api/pilot/time"));
+    await page.evaluate(()=>{activeSeconds=5;flushActivity()});
+    await pending;
+    await page.reload();
+    release();
+    await click("#news");
+    await page.getByRole("button",{name:"Завершить порцию"}).click();
+    await page.waitForFunction(()=>!document.querySelector("#feedNotice").textContent.includes("Завершить"));
+    assert(controls.some(c=>c.action==="finish"&&c.trial==="reloaded-trial"&&c.incomplete===true));
+    assert.deepEqual(errors,[]);
+    console.log("Reload with outstanding timing");
+  }finally{release();await page.close()}
+}
 async function direct(browser,task){
   const {page,requests,decisions,errors}=await fixture(browser,375,task);
   try{
@@ -446,6 +514,9 @@ async function direct(browser,task){
       for(const label of ["seen","exposed"])await lateReadConflict(browser,label);
       await earlierRecommendations(browser);
       await reviewTime(browser);
+      await incompleteTime(browser);
+      await incompleteTime(browser,true);
+      await interruptedTiming(browser);
     }
     for(const task of ["check","help"])await direct(browser,task);
   }

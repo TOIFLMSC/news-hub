@@ -319,7 +319,10 @@ def publish(db, now):
     db.execute(
         """UPDATE feed_plan SET started=?,threshold=(SELECT threshold FROM pilot),rules=?
         WHERE started IS NULL AND NOT disabled AND EXISTS(SELECT 1 FROM feed_pending
-            WHERE json_extract(details,'$.eligible')=1)""",
+            WHERE json_extract(details,'$.eligible')=1
+            AND json_extract(details,'$.at')=feed_plan.run_at
+            AND NOT EXISTS(SELECT 1 FROM feed_guard g
+             WHERE (g.source,g.mid)=(feed_pending.source,feed_pending.mid)))""",
         (now, RULES),
     )
     db.execute(

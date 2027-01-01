@@ -30,8 +30,17 @@ class Answer(BaseModel):
 
 class Control(BaseModel):
     action: Literal[
-        "start", "finish", "followup", "apply", "cancel", "rollback", "resume", "confirm"
+        "start",
+        "finish",
+        "followup",
+        "apply",
+        "cancel",
+        "rollback",
+        "resume",
+        "confirm",
+        "incomplete",
     ]
+    incomplete: bool = False
     day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     question: str | None = Field(default=None, max_length=32)
     minutes: int | None = Field(default=None, ge=0, le=1440)
@@ -81,11 +90,18 @@ def threshold(db, value):
                    cycle=cycle+1,opened=unixepoch(),trial_after=NULL""")
         db.execute("DELETE FROM feed_baseline")
         db.execute("DELETE FROM feed_scores")
+        db.execute("UPDATE feed_guard SET details=NULL")
         db.execute("UPDATE feed_trials SET invalid=1 WHERE responded IS NULL")
     db.execute("UPDATE feed_plan SET threshold=?", (value,))
 
 
 def reserve(db, day, task, verified, now):
+    if (
+        task == "window"
+        and phase(db, day) > 13
+        and (plan(db)["trial_after"] is not None or study(db, now)["ready"])
+    ):
+        return
     if db.execute("SELECT 1 FROM feed_questions WHERE day=? AND task=?", (day, task)).fetchone():
         return
     if task == "window":
@@ -207,7 +223,7 @@ def take(db, task, verified):
             d = started // DAY + offset
             if d > day:
                 break
-            if offset > 13 and study(db, now)["ready"]:
+            if offset > 13 and (plan(db)["trial_after"] is not None or study(db, now)["ready"]):
                 break
             reserve(db, d, "window", verified, now)
             if (
@@ -824,6 +840,15 @@ def start_trial(db, verified, now):
 
 def control(db, item, verified):
     now = int(time.time())
+    if item.incomplete or item.action == "incomplete":
+        # A retransmission or another tab may arrive after the follow-up.
+        db.execute(
+            """UPDATE feed_trials SET remaining=-1 WHERE id=?
+            AND cycle=(SELECT cycle FROM feed_plan)""",
+            (item.trial,),
+        )
+        if item.action == "incomplete":
+            return
     if item.action == "confirm":
         try:
             day = (

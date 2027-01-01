@@ -277,6 +277,8 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
         r.chats[101]["protected"] = False
         r.chats[202] = dict(r.chats[101], name="Other")
         other = dict(message(1), chat_id=202)
+        # Prefetch must return the stored revision even across a wall-clock second.
+        following = dict(message(2), chat_id=202)
         del r.message
 
         async def lookup(method, chat_id, message_id):
@@ -291,7 +293,7 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
                 raise denied
             if message_id == 2 and not args.get("prefetch"):
                 raise TelegramError(404)
-            return other if message_id == 1 else dict(message(2), chat_id=202)
+            return other if message_id == 1 else following
 
         r.call.side_effect = lookup
         for endpoint, args in (
@@ -309,7 +311,7 @@ class Timeline(unittest.IsolatedAsyncioTestCase):
                         store.read_to(db, "202", 0)
                         db.execute("UPDATE sources SET active=1")
                         db.execute("DELETE FROM posts WHERE source='101' AND mid>2")
-                        for item in (other, dict(message(2), chat_id=202)):
+                        for item in (other, following):
                             original(db, [item])
                         db.execute("UPDATE jobs SET score=0.9")
                         before = [tuple(row) for row in db.execute("SELECT * FROM jobs ORDER BY source,mid")]
