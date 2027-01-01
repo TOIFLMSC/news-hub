@@ -19,6 +19,7 @@ from news_hub.interactions import message_stamp
 from news_hub.reader import original
 from news_hub.recommendations import Begin, Change, Pulse, Report, Run, Score, Scores, Snapshot
 from news_hub.telegram import TelegramError
+from news_hub.vision_meter import input_digest
 from news_hub.vision_source import Scope
 
 
@@ -565,6 +566,393 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             self.assertFalse(list(prompt_memory.decisions(db, self.runner)))
             self.assertEqual(db.execute("SELECT count(*) FROM corrections").fetchone()[0], 1)
+
+    async def test_private_preview_reuse_and_revoke(self):
+        self.r.chats[17]["visibility"] = "private"
+        self.msg["can_be_saved"] = False
+        self.msg["content"]["link_preview"] = {"views": 1}
+        with store.transaction(self.path) as db:
+            original(db, [self.msg])
+        await self.runner.wave()
+        self.msg["content"]["link_preview"]["views"] = 2
+        self.r.vision_proofs.clear()
+        self.runner = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+        await self.runner.wave()
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.msg["content"]["link_preview"]["views"] = 3
+        self.r.vision_proofs.clear()
+        reads = 0
+        def revoke(cid, mid):
+            nonlocal reads
+            reads += 1
+            if reads == 4:
+                self.r.change_visibility(17, "public")
+            return self.msg
+        self.r.message.side_effect = revoke
+        await self.runner.wave()
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_pending").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_origins").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_private_preview_finishes_after_restart(self):
+        await self.check_private_preview_after_restart(legacy=False)
+
+    async def test_private_legacy_preview_finishes_after_restart(self):
+        await self.check_private_preview_after_restart(legacy=True)
+
+    async def test_private_input_limit_finishes_after_restart(self):
+        await self.check_private_preview_after_restart(legacy=False, limit=True)
+
+    async def test_private_refusal_without_cache_same_stamp(self):
+        await self.check_private_preview_after_restart(legacy=False, refusal="same")
+
+    async def test_private_refusal_without_cache_changed_stamp(self):
+        await self.check_private_preview_after_restart(legacy=False, refusal="changed")
+
+    async def check_private_preview_after_restart(self, *, legacy, limit=False, refusal=None):
+        self.r.chats[17]["visibility"] = "private"
+        self.msg["can_be_saved"] = False
+        with store.transaction(self.path) as db:
+            original(db, [self.msg])
+        if refusal:
+            def refuse(key, body):
+                status, answer = self.send(key, body)
+                answer["output"][0]["content"] = [{"type": "refusal", "refusal": "synthetic"}]
+                return status, answer
+            self.runner.transport = refuse
+        await self.runner.wave()
+        if refusal:
+            with store.transaction(self.path) as db:
+                self.assertGreater(db.execute(
+                    "SELECT cost FROM calls WHERE state='refusal'"
+                ).fetchone()[0], 0)
+                db.execute("DELETE FROM cloud_cache")
+        if legacy:
+            with store.transaction(self.path) as db:
+                db.execute("DELETE FROM cloud_inputs")
+                db.execute("DELETE FROM prompt_pending")
+            store.migrate(self.path)
+        if limit:
+            self.msg["content"]["text"]["text"] = "changed"
+            self.r.vision_proofs.clear()
+            await self.runner.wave()
+            self.msg["content"]["text"]["text"] = "another change"
+        if refusal != "same":
+            self.msg["content"]["link_preview"] = {"views": 1}
+        app = create_app(self.path, "release", self.tg)
+        self.r = self.tg.reader_state
+        self.r.active.add(17)
+        self.r.checked.add(17)
+        self.r.chats[17] = {"channel": True, "protected": False, "visibility": "private"}
+        self.r.message = AsyncMock(return_value=self.msg)
+        self.api = {r.name: r.endpoint for r in app.routes if r.path.startswith("/worker/v2/")}
+        self.runner = app.state.cloud = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+        await self.runner.wave()
+        state = await self.api["pulse"](Pulse())
+        self.assertTrue(state["cloudReady"])
+        stamps = state["readyStamps"]
+        run = await self.api["begin"](
+            Begin(version=1, prepared=stamps, generation=state["generation"])
+        )
+        claim = Run(version=1, run=run["run"])
+        item, = (await self.api["claim"](claim))["items"]
+        self.assertEqual(item["context"]["category"], None if legacy or limit or refusal else "science")
+        if legacy or limit or refusal:
+            self.assertEqual(item["context"]["local"], "unsupported")
+            self.assertEqual(item["context"]["parent"], "")
+            self.assertEqual(item["context"]["summary"], "")
+        self.assertNotIn("origin", item["context"])
+        score = Score(lease=item["lease"], score=0.8, category="science", model="local",
+                      event="1" * 64)
+        self.api["complete"](Scores(**claim.model_dump(), items=[score]))
+        await self.api["publish"](Report(**claim.model_dump(), contexts=stamps, model="local",
+                                         samples=1, elapsed=0, peak=0))
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertEqual(self.calls, [cloud.TEXT] * (2 if limit else 1))
+
+    async def test_revert_preview_restores_provenance_without_extending_ttl(self):
+        await self.check_revert_preview(legacy=False)
+
+    async def test_revert_legacy_preview_restores_provenance_without_extending_ttl(self):
+        await self.check_revert_preview(legacy=True)
+
+    async def test_revert_legacy_preview_with_spoiler_parent(self):
+        await self.check_restricted_parent({"content": {
+            "@type": "messagePhoto", "has_spoiler": True, "caption": {"text": "hidden"},
+        }})
+
+    async def test_revert_legacy_preview_with_forwarded_parent(self):
+        await self.check_restricted_parent({"forward_info": {"@type": "messageForwardInfo"}})
+
+    async def check_restricted_parent(self, metadata):
+        parent = {**self.msg, **metadata}
+        self.msg = {
+            **self.msg, "id": 2, "date": 101,
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 17, "message_id": 1},
+            "content": {"@type": "messageText", "text": {"text": "child"}, "preview": 1},
+        }
+        self.r.message.side_effect = lambda cid, mid: parent if mid == 1 else self.msg
+        with store.transaction(self.path) as db:
+            original(db, [parent])
+            original(db, [self.msg])
+            db.execute("UPDATE jobs SET pending=0 WHERE mid=1")
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM cloud_inputs")
+            db.execute("DELETE FROM prompt_pending")
+            created = db.execute("SELECT created FROM prompt_origins WHERE mid=2").fetchone()[0]
+        for n in (2, 1):
+            self.msg["content"]["preview"] = n
+            self.r.vision_proofs.clear()
+            self.runner = cloud.Cloud(self.path, self.tg, self.config)
+            self.runner.transport = self.send
+            await self.runner.wave()
+            with store.transaction(self.path) as db:
+                item = {"key": pilot.token("17", 2, 101)}
+                self.runner.attach(db, [item])
+                self.assertEqual(item["context"]["parent"], "")
+        with store.transaction(self.path) as db:
+            row = db.execute("SELECT created,data FROM prompt_origins WHERE mid=2").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["created"], created)
+            origin = prompt_memory.decrypt(self.runner, row["data"])
+            self.assertEqual(origin["parent_stamp"], message_stamp([parent]))
+            self.assertEqual(origin["parent"], [])
+            self.assertEqual(origin["model"], cloud.TEXT)
+            self.assertEqual(origin["version"], topic_prompt.compose("topic").version)
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_legacy_origin_with_mismatched_version_is_not_preserved(self):
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM cloud_inputs")
+            db.execute("DELETE FROM prompt_pending")
+            db.execute("UPDATE prompt_calls SET version='different'")
+        self.msg["content"]["link_preview"] = {"views": 1}
+        self.r.vision_proofs.clear()
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_pending").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_origins").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def check_revert_preview(self, *, legacy):
+        self.msg["content"]["link_preview"] = {"views": 1}
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            created = db.execute("SELECT created FROM cloud_cache").fetchone()[0] - 60
+            db.execute("UPDATE cloud_cache SET created=?", (created,))
+            db.execute("UPDATE prompt_origins SET created=?", (created,))
+            if legacy:
+                db.execute("DELETE FROM cloud_inputs")
+                db.execute("DELETE FROM prompt_pending")
+        store.migrate(self.path)
+        for n in (2, 1):
+            self.msg["content"]["link_preview"]["views"] = n
+            self.r.vision_proofs.clear()
+            self.runner = cloud.Cloud(self.path, self.tg, self.config)
+            self.runner.transport = self.send
+            await self.runner.wave()
+            with store.transaction(self.path) as db:
+                saved = db.execute("SELECT created,data FROM prompt_origins").fetchone()
+                if legacy and n == 2:
+                    self.assertIsNone(saved)
+                    self.assertIsNone(db.execute("SELECT category FROM cloud_topics").fetchone()[0])
+                    continue
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved["created"], created)
+                origin = prompt_memory.decrypt(self.runner, saved["data"])
+                self.assertEqual(origin["stamp"], message_stamp([self.msg]))
+                self.assertEqual(origin["model"], cloud.TEXT)
+                self.assertEqual(origin["version"], topic_prompt.compose("topic").version)
+        await self.topic(self.change())
+        with store.transaction(self.path) as db:
+            (decision,) = prompt_memory.decisions(db, self.runner)
+            self.assertEqual(decision["contexts"][0]["model"], cloud.TEXT)
+            self.assertEqual(decision["contexts"][0]["version"], topic_prompt.compose("topic").version)
+            self.assertEqual(decision["contexts"][0]["text"], topic_prompt.features("article"))
+            db.execute("DELETE FROM cloud_cache")
+            self.assertFalse(db.execute("SELECT 1 FROM prompt_pending").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_same_text_without_budget_can_reuse_but_cannot_buy(self):
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_budget SET cents=0")
+        self.msg["content"]["link_preview"] = {"views": 1}
+        self.r.vision_proofs.clear()
+        await self.runner.wave()
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.msg["content"]["text"]["text"] = "different"
+        self.r.vision_proofs.clear()
+        await self.runner.wave()
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertEqual(self.calls, [cloud.TEXT])
+
+    async def test_dynamic_metadata_does_not_rebill_same_sol_input(self):
+        self.msg["content"]["link_preview"] = {"url": "https://example.invalid", "views": 0}
+        for n in range(5):
+            self.msg["content"]["link_preview"]["views"] = n
+            self.r.content_versions[17] = n
+            self.runner.retry.clear()
+            await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertLessEqual(self.r.message.await_count, 19)
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_cache").fetchone()[0], 2)
+            origin = prompt_memory.decrypt(
+                self.runner, db.execute("SELECT data FROM prompt_origins").fetchone()[0]
+            )
+            self.assertEqual(origin["stamp"], message_stamp([self.msg]))
+            self.assertEqual(origin["model"], cloud.TEXT)
+            self.assertEqual(origin["version"], topic_prompt.compose("topic").version)
+
+    async def test_changed_content_after_score_does_not_rebuy_or_restore_removed_result(self):
+        self.msg["content"]["text"]["text"] = "article https://example.invalid/one"
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE jobs SET pending=0,score=.8")
+            db.execute("""INSERT INTO audit SELECT source,mid,revision,1,'ranker',0.8,0.5,
+                          'event','tech',published FROM posts""")
+        for n in range(4):
+            self.r.changed_content(17, 1)
+            self.msg["content"]["text"]["text"] = f"article https://example.invalid/{n}"
+            with store.transaction(self.path) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM cloud_cache").fetchone())
+                self.assertIsNone(db.execute("SELECT 1 FROM jobs").fetchone())
+                original(db, [self.msg])
+            self.r.vision_proofs.clear()
+            self.runner = cloud.Cloud(self.path, self.tg, self.config)
+            self.runner.transport = self.send
+            await self.runner.wave()
+            self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+            with store.transaction(self.path) as db:
+                item = {"key": self.key}
+                self.runner.attach(db, [item])
+                self.assertIsNone(item["context"]["category"])
+                self.assertEqual(item["context"]["summary"], "")
+                self.assertEqual(item["context"]["parent"], "")
+                self.assertIsNone(db.execute("SELECT 1 FROM prompt_origins").fetchone())
+        self.assertEqual(self.calls, [cloud.TEXT])
+        receipts = (await self.api["receipts"](cloud.Ack(ids=[])))["receipts"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["profile"], "news.photo-context")
+
+    async def test_input_limit_after_one_real_change_survives_restart(self):
+        for n in range(5):
+            self.msg["content"]["text"]["text"] = f"article {n}"
+            self.r.content_versions[17] = n
+            self.runner = cloud.Cloud(self.path, self.tg, self.config)
+            self.runner.transport = self.send
+            await self.runner.wave()
+            self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertEqual(self.calls, [cloud.TEXT, cloud.TEXT])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_inputs").fetchone()[0], 2)
+            self.assertIsNone(db.execute("SELECT category FROM cloud_topics").fetchone()[0])
+
+    async def test_same_stamp_unknown_cost_cannot_grant_local_fallback(self):
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM cloud_cache")
+            db.execute("UPDATE calls SET cost=NULL WHERE id!='earlier'")
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+
+    async def test_hundreds_of_old_stamps_do_not_multiply_original_reads(self):
+        with store.transaction(self.path) as db:
+            first = self.imported(db, 1, 100)
+            db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (first, self.key, "a" * 64))
+            for n in range(320):
+                stamp = f"{n:064x}"
+                request = self.runner.meter.identifier(
+                    "feed", [cloud.VERSION, self.key, "changed", stamp], cloud.TEXT
+                )
+                db.execute(
+                    """INSERT INTO calls(id,kind,month,model,started,frames,reserved,state,cost)
+                       VALUES(?,'feed','2000-01',?,1,0,500,'ok',250)""", (request, cloud.TEXT)
+                )
+                db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (request, self.key, stamp))
+        await self.runner.wave()
+        self.assertFalse(self.calls)
+        self.assertLessEqual(self.r.message.await_count, 4)
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cloud_attempts").fetchone()[0], 321)
+            self.assertIsNone(db.execute("SELECT category FROM cloud_topics").fetchone()[0])
+
+    async def test_legacy_without_digest_does_not_rebuy_on_metadata_change(self):
+        await self.runner.wave()
+        with store.transaction(self.path) as db:
+            db.execute("DELETE FROM cloud_inputs")
+        self.r.content_versions[17] = 1
+        self.msg["content"]["new_metadata"] = True
+        await self.runner.wave()
+        self.assertEqual(self.calls, [cloud.TEXT])
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        with store.transaction(self.path) as db:
+            self.assertIsNone(db.execute("SELECT category FROM cloud_topics").fetchone()[0])
+
+    async def test_local_revision_advances_and_returns_one_desktop_result(self):
+        self.msg["content"] = {
+            "@type": "messagePhoto", "has_spoiler": True,
+            "photo": {"sizes": [{"type": "x", "width": 10, "height": 10,
+                                 "photo": {"id": 22, "size": 300}}]},
+        }
+        self.r.chunk = AsyncMock()
+        await self.runner.wave()
+        self.msg["edit_date"] = 256
+        self.r.content_versions[17] = 1
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+        with self.assertLogs("news_hub.cloud", level="INFO") as observed:
+            await self.runner.wave()
+        self.assertIn("new_local_revision", str(observed.output))
+        await self.runner.wave()
+        state = await self.api["pulse"](Pulse())
+        self.assertTrue(state["cloudReady"])
+        self.assertEqual(set(state["readyStamps"]), {pilot.token("17", 1, 256)})
+        stamps = state["readyStamps"]
+        run = await self.api["begin"](
+            Begin(version=1, prepared=stamps, generation=state["generation"])
+        )
+        claim = Run(version=1, run=run["run"])
+        item, = (await self.api["claim"](claim))["items"]
+        self.assertEqual(item["context"]["local"], "unsupported")
+        score = Score(lease=item["lease"], score=0.8, category="science", model="local",
+                      event="1" * 64)
+        self.api["complete"](Scores(**claim.model_dump(), items=[score]))
+        await self.api["publish"](Report(**claim.model_dump(), contexts=stamps, model="local",
+                                         samples=1, elapsed=0, peak=0))
+        self.assertFalse((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.assertFalse(self.calls)
+        self.r.chunk.assert_not_called()
+
+    async def test_photo_fallback_with_zero_file_size_recovers_after_restart(self):
+        self.msg["content"] = {
+            "@type": "messagePhoto", "has_spoiler": True,
+            "photo": {"sizes": [{"type": "x", "width": 10, "height": 10,
+                                 "photo": {"id": 22, "size": 0}}]},
+        }
+        self.r.chunk = AsyncMock()
+        await self.runner.wave()
+        self.assertTrue((await self.api["pulse"](Pulse()))["cloudReady"])
+        self.msg["content"]["has_spoiler"] = False
+        self.r.vision_proofs.clear()
+        self.runner = cloud.Cloud(self.path, self.tg, self.config)
+        self.runner.transport = self.send
+        await self.runner.wave()
+        state = await self.api["pulse"](Pulse())
+        self.assertTrue(state["cloudReady"])
+        self.assertFalse(self.calls)
+        self.r.chunk.assert_not_called()
 
     async def test_prompt_change_not_a_new_bill(self):
         await self.runner.wave()
@@ -1196,6 +1584,9 @@ class Queue(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             request = self.imported(db, 1, 100, retry=2)
             db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (request, self.key, "a" * 64))
+            old = vision.Post("old article", "", ())
+            db.execute("INSERT INTO cloud_inputs VALUES(?,?)",
+                       (request, input_digest(vision.payload(cloud.TEXT, old))))
         await self.runner.wave()
         self.assertEqual(self.calls, [cloud.TEXT])
         self.r.vision_proofs.clear()

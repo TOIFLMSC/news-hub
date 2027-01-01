@@ -25,7 +25,17 @@ from . import (
 )
 from . import vision_source as source
 from .telegram import TelegramError
-from .vision_meter import DOLLAR, PHOTO, TEXT, Meter, Paused
+from .vision_meter import (
+    DOLLAR,
+    PHOTO,
+    TEXT,
+    Meter,
+    PaidInput,
+    Paused,
+    check_input,
+    input_digest,
+    paid_inputs,
+)
 from .vision_meter import FEED_VERSION as VERSION
 
 TTL = store.PHOTO_TTL
@@ -130,7 +140,7 @@ class Cloud:
         with source.reading(self.path) as db:
             return bool(source.valid_keys(self.path, db, self.tg, {key: stamp}))
 
-    def analyze(self, raw, loop, proof):
+    def analyze(self, raw, loop, proof, *, verify_only=False):
         key, stamp = raw["key"], raw["stamp"]
         post, _, _ = vision_input.fetch(
             lambda *_: raw, "feed", {"key": key, "author": raw["author"]}, local_on_unsupported=True
@@ -183,23 +193,27 @@ class Cloud:
                         [(row["source"], part, row["mid"]) for part in row["album"]],
                     )
             if result:
-                origin = {
-                    "stamp": raw["original_stamp"],
-                    "parent_stamp": raw["parent_stamp"],
-                    "fingerprint": pilot.token(
-                        " ".join(post.text.casefold().split()),
-                        " ".join(post.parent.casefold().split()),
-                        *(hashlib.sha256(photo).hexdigest() for photo in post.photos),
-                    ),
-                    "reply": parent_id,
-                    "parts": row["album"] + (parent["album"] if parent else []),
-                    "parent": topic_prompt.features(post.parent),
-                    "photo": topic_prompt.features(result["media_summary"]),
-                }
+                origin = provenance(result["media_summary"])
                 db.execute(
                     "INSERT OR IGNORE INTO prompt_pending VALUES(?,?,?)",
                     (key, stamp, prompt_memory.encrypt(self, origin)),
                 )
+
+        def provenance(summary):
+            row, parent_id, parent = proof
+            return {
+                "stamp": raw["original_stamp"],
+                "parent_stamp": raw["parent_stamp"],
+                "fingerprint": pilot.token(
+                    " ".join(post.text.casefold().split()),
+                    " ".join(post.parent.casefold().split()),
+                    *(hashlib.sha256(photo).hexdigest() for photo in post.photos),
+                ),
+                "reply": parent_id,
+                "parts": row["album"] + (parent["album"] if parent else []),
+                "parent": topic_prompt.features(post.parent),
+                "photo": topic_prompt.features(summary),
+            }
 
         prompt = None
 
@@ -253,6 +267,12 @@ class Cloud:
                 )
                 prompt = prompt_learning.compose(db, self, examples)
             try:
+                if verify_only:
+                    if not valid():
+                        raise Paused("revoked")
+                    with self.meter.db() as db:
+                        check_input(db, key, input_digest(vision.payload(TEXT, post)))
+                    raise Paused("budget")
                 self.meter.analyze(
                     "feed",
                     tag,
@@ -266,6 +286,13 @@ class Cloud:
                     prompt=prompt,
                 )
                 return
+            except PaidInput as exc:
+                return exc.stamp, provenance("")
+            except Paused as exc:
+                if str(exc) in ("legacy_input", "input_limit"):
+                    log.warning("Cloud queue reconciled (%s)", str(exc))
+                    return None, None
+                raise
             except vision.Invalid as exc:
                 if str(exc) == "refusal":
                     return
@@ -276,10 +303,66 @@ class Cloud:
                 stage(db, None, "unsupported")
                 db.commit()
 
+    def reuse_input(self, db, key, stamp, previous, origin, address):
+        """Reuse only a still-live result. A removed result stays removed."""
+        proof = self.tg.reader_state.vision_proofs[key]
+        row, _, parent = proof[3:]
+        if row.get("expected_stamp") or db.execute(
+            "SELECT 1 FROM private_context WHERE source=? AND mid=?", address
+        ).fetchone():
+            return
+        old = db.execute(
+            """SELECT c.data,c.created,c.parent FROM cloud_cache c
+               WHERE c.id=? AND c.stamp=? AND c.created>? AND c.source=? AND c.mid=?""",
+            (key, previous, time.time() - TTL, *address),
+        ).fetchone()
+        parent_id = parent["mid"] if parent else None
+        if row["private"]:
+            if self.tg.reader_state.chats[int(row["source"])].get("visibility") != "private":
+                return
+            if not db.execute(
+                """SELECT 1 FROM private_posts WHERE source=? AND mid=?
+                   AND NOT suspended AND NOT retired""", address,
+            ).fetchone():
+                return
+            # A refusal has no reusable answer. With fresh access it can
+            # finish locally even if its empty cache was removed.
+            if old and old["parent"] != parent_id:
+                return
+            if previous and not old and not db.execute(
+                """SELECT 1 FROM cloud_attempts a JOIN calls c ON c.id=a.request
+                   WHERE a.id=? AND a.stamp=? AND c.kind='feed'
+                   AND c.state='refusal' AND c.cost>=0""", (key, previous),
+            ).fetchone():
+                return
+        if old and old["parent"] == parent_id:
+            data = self.unpack(key, previous, old["data"])
+            data["stamp"] = stamp
+            created = old["created"]
+            if origin and data["category"]:
+                origin["photo"] = topic_prompt.features(data["summary"])
+                db.execute(
+                    "INSERT OR IGNORE INTO prompt_pending VALUES(?,?,?)",
+                    (key, stamp, prompt_memory.encrypt(self, origin)),
+                )
+        else:
+            # The receipt is proof of payment, not permission to reconstruct its
+            # deleted result. Give Qwen the existing local-only contract.
+            data = {
+                "key": key, "stamp": stamp, "local": "unsupported", "category": None,
+                "uncertain": True, "summary": "", "parent": "",
+            }
+            created = int(time.time())
+        encrypted = self.cipher.encrypt(json.dumps(data, ensure_ascii=False).encode())
+        db.execute(
+            "INSERT OR IGNORE INTO cloud_cache VALUES(?,?,?,?,?,?,?)",
+            (key, stamp, created, encrypted, *address, parent_id),
+        )
+
     async def process(self, key, address, *, metadata_only=False):
         reader = self.tg.reader_state
 
-        async def read(stamp=None, *, can_bill=True):
+        async def read(stamp=None, *, can_bill=True, inspect_only=False, verify_text=False):
             async with asyncio.timeout(25):
                 return await source.material(
                     self.path,
@@ -289,6 +372,8 @@ class Cloud:
                     can_bill=can_bill,
                     local_proof=True,
                     metadata_only=metadata_only,
+                    inspect_only=inspect_only,
+                    verify_text=verify_text,
                 )
 
         with source.reading(self.path) as db:
@@ -314,53 +399,47 @@ class Cloud:
             return False
 
         with source.reading(self.path) as db:
-            old = db.execute("SELECT stamp FROM cloud_topics WHERE id=?", (key,)).fetchone()
-            stamps = [
-                r[0]
-                for r in db.execute(
-                    "SELECT stamp FROM cloud_cache WHERE id=? AND created>? ORDER BY created DESC",
-                    (key, time.time() - TTL),
-                )
-            ]
-        if old and old[0] in stamps and self.checked(key, old[0]):
+            old = db.execute(
+                """SELECT stamp FROM cloud_topics JOIN cloud_cache USING(id,stamp)
+                   WHERE id=? AND created>?""", (key, time.time() - TTL),
+            ).fetchone()
+            history = db.execute(
+                """SELECT 1 FROM cloud_cache WHERE id=? UNION ALL
+                   SELECT 1 FROM cloud_attempts WHERE id=? LIMIT 1""", (key, key)
+            ).fetchone()
+            can_bill = budget.status(db)["remaining"] > 0
+        if old and self.checked(key, old[0]):
             return True
-        for stamp in stamps:
-            try:
+        # Read one current snapshot, then address the exact cache/receipt by
+        # key and stamp. Historical stamps must never cause a history crawl.
+        raw = await read(can_bill=can_bill, inspect_only=bool(history))
+        stamp = raw["stamp"]
+        cached = None
+        reused = None
+        if history:
+            with source.reading(self.path) as db:
+                cached = db.execute(
+                    "SELECT 1 FROM cloud_cache WHERE id=? AND stamp=? AND created>?",
+                    (key, stamp, time.time() - TTL),
+                ).fetchone()
+                paid = db.execute(
+                    """SELECT c.state,c.cost FROM cloud_attempts a JOIN calls c ON c.id=a.request
+                       WHERE a.id=? AND a.stamp=? AND NOT
+                       (c.state IN ('cancelled','http_429') AND c.cost IS 0)""",
+                    (key, stamp),
+                ).fetchone()
+                if paid:
+                    paid_inputs(db, key)
+                    if not self.meter.confirmed_request(db, key, allow_refusal=True):
+                        raise Paused("uncertain_input")
+            if cached or paid:
                 await read(stamp)
-                break
-            except HTTPException:
-                continue
-        else:
-            with source.reading(self.path) as db:
-                tried = list(
-                    db.execute(
-                        """SELECT a.stamp,c.state FROM cloud_attempts a
-                  JOIN calls c ON c.id=a.request WHERE a.id=? AND c.state NOT IN ('cancelled','http_429')""",
-                        (key,),
-                    )
-                )
-            for previous, status in tried:
-                if status not in ("ok", "refusal"):
-                    return False
-                if previous not in stamps:
-                    try:
-                        await read(previous)
-                        if status == "ok":
-                            with store.transaction(self.path) as db:
-                                if source.valid_rows(
-                                    self.path, db, self.tg, {key: previous}
-                                ).get(key) == address and store.retire_private(
-                                    db, *address, key, previous
-                                ):
-                                    log.warning("Cloud queue reconciled (private_context_removed)")
-                                    return True
-                        return False
-                    except HTTPException:
-                        continue
-            with source.reading(self.path) as db:
-                can_bill = budget.status(db)["remaining"] > 0
-            raw = await read(can_bill=can_bill)
-            stamp = raw["stamp"]
+            if paid and not cached:
+                reused = (stamp, None)
+        if not cached and not reused:
+            if history:
+                raw = await read(can_bill=can_bill, verify_text=not can_bill)
+                source.require(raw["stamp"] == stamp, "changed")
             await read(stamp)
             if self.stopping.is_set():
                 return False
@@ -368,13 +447,22 @@ class Cloud:
             if proof[1] != stamp:
                 return False
             async with self.slots:
-                await asyncio.to_thread(self.analyze, raw, asyncio.get_running_loop(), proof[3:])
+                reused = await asyncio.to_thread(
+                    self.analyze, raw, asyncio.get_running_loop(), proof[3:],
+                    verify_only=not can_bill,
+                )
             if self.stopping.is_set():
                 return False
             await read(stamp)
         with store.transaction(self.path) as db:
             if source.valid_rows(self.path, db, self.tg, {key: stamp}).get(key) != address:
                 return False
+            if reused:
+                previous, origin = reused
+                if previous and store.retire_private(db, *address, key, previous):
+                    log.warning("Cloud queue reconciled (private_context_removed)")
+                    return True
+                self.reuse_input(db, key, stamp, previous, origin, address)
             row = db.execute(
                 "SELECT data FROM cloud_cache WHERE id=? AND stamp=? AND created>?",
                 (key, stamp, time.time() - TTL),
@@ -395,13 +483,24 @@ class Cloud:
                 db.execute("DELETE FROM jobs WHERE source=? AND mid=?", address)
                 return True
             if not old or old[0] != stamp:
+                if old:
+                    prompt_memory.preserve_origin(db, self, address, key, old[0])
+                # Keep only actual paid results and the current verified alias.
+                db.execute(
+                    """DELETE FROM cloud_cache WHERE id=? AND stamp<>?
+                       AND NOT EXISTS(SELECT 1 FROM cloud_attempts a
+                                      WHERE a.id=cloud_cache.id AND a.stamp=cloud_cache.stamp)""",
+                    (key, stamp),
+                )
                 db.execute(
                     """INSERT OR REPLACE INTO cloud_topics SELECT source,mid,revision,?,?,?
                     FROM posts WHERE source=? AND mid=?""",
                     (key, stamp, data["category"], *address),
                 )
                 db.execute("UPDATE cloud_control SET changes=changes+1")
-                prompt_memory.publish(db, self, address, key, stamp, data)
+                prompt_memory.publish(
+                    db, self, address, key, stamp, data, receipt_stamp=reused[0] if reused else stamp
+                )
         return True
 
     def finish_refresh(self):
@@ -508,14 +607,24 @@ class Cloud:
                     continue
                 if isinstance(result, source.RevisionAdvanced):
                     advanced = True
-                    log.warning("Cloud queue reconciled (new_revision)")
+                    log.warning(
+                        "Cloud queue reconciled (%s)",
+                        "new_local_revision" if result.local else "new_revision",
+                    )
                     continue
                 if isinstance(result, Paused) and str(result) == "budget":
                     self.budget_retry[key] = time.monotonic() + 180
                     continue
                 self.retry[key] = time.monotonic() + 180
                 if isinstance(result, Exception):
-                    log.warning("Cloud job deferred (%s)", type(result).__name__)
+                    reason = type(result).__name__
+                    if isinstance(result, source.Unavailable):
+                        reason = result.reason
+                    elif isinstance(result, Paused) and str(result) in {
+                        "uncertain_input",
+                    }:
+                        reason = str(result)
+                    log.warning("Cloud job deferred (%s)", reason)
                     if (
                         (isinstance(result, Paused) and str(result) in {"rate_check", "paused"})
                         or (isinstance(result, OSError) and not isinstance(result, TimeoutError))

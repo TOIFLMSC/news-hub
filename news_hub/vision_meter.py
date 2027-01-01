@@ -32,6 +32,61 @@ class Paused(RuntimeError):
     pass
 
 
+class PaidInput(Paused):
+    """The same effective input already has a terminal receipt."""
+
+    def __init__(self, stamp):
+        super().__init__("paid_input")
+        self.stamp = stamp
+
+
+def input_digest(body):
+    # Hash only the actual redacted text, sanitized images and model. Instructions,
+    # Telegram metadata and download state cannot independently authorize a charge.
+    payload = json.dumps([body["model"], body["input"]], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def uncertain_input(db, key):
+    return db.execute(
+        """SELECT 1 FROM cloud_attempts a LEFT JOIN calls c ON c.id=a.request
+           WHERE a.id=? AND (c.kind IS NOT 'feed' OR c.cost IS NULL OR c.cost<0
+           OR (c.state IN ('cancelled','http_429') AND c.cost!=0)
+           OR c.state IS NULL OR c.state NOT IN ('ok','refusal','cancelled','http_429'))
+           LIMIT 1""", (key,),
+    ).fetchone() is not None
+
+
+def paid_inputs(db, key):
+    """Reject ambiguous history before deciding whether a result is reusable."""
+    if uncertain_input(db, key):
+        raise Paused("uncertain_input")
+    previous = db.execute(
+        """SELECT a.stamp,c.state,c.cost,i.digest FROM cloud_attempts a
+           JOIN calls c ON c.id=a.request LEFT JOIN cloud_inputs i ON i.request=a.request
+           WHERE a.id=? LIMIT 9""", (key,),
+    ).fetchall()
+    billed = []
+    for stamp, state, cost, known in previous:
+        if state in ("cancelled", "http_429") and cost == 0:
+            continue
+        billed.append((known, stamp))
+    return billed, len(previous)
+
+
+def check_input(db, key, digest):
+    billed, count = paid_inputs(db, key)
+    if count > 8:
+        raise Paused("input_limit")
+    if any(not known for known, _ in billed):
+        raise Paused("legacy_input")
+    for known, stamp in billed:
+        if known == digest:
+            raise PaidInput(stamp)
+    if len(billed) >= 2 or count >= 8:
+        raise Paused("input_limit")
+
+
 class Meter:
     instructions = None
     feed_limit = None
@@ -107,6 +162,7 @@ class Meter:
         upper += len(body.get("instructions", "").encode())
         pi, _, po = vision.PRICES[model]
         reserved = upper * pi + body["max_output_tokens"] * po
+        digest = input_digest(body) if identity else None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM calls WHERE id=?", (identifier,)).fetchone():
@@ -114,6 +170,8 @@ class Meter:
             month = datetime.now(UTC).strftime("%Y-%m")
             if work and (kind != "feed" or identity or not prompt):
                 raise ValueError("invalid improvement route")
+            if identity:
+                check_input(db, identity[0], digest)
             self.check_limit(db, kind, month, reserved, work)
             db.execute(
                 """INSERT INTO calls(id,kind,month,model,started,frames,reserved)
@@ -122,6 +180,7 @@ class Meter:
             )
             if identity:
                 db.execute("INSERT INTO cloud_attempts VALUES(?,?,?)", (identifier, *identity))
+                db.execute("INSERT INTO cloud_inputs VALUES(?,?)", (identifier, digest))
             if prompt:
                 db.execute(
                     "INSERT INTO prompt_calls VALUES(?,?,?)",
