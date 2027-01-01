@@ -7,6 +7,7 @@ import statistics
 import time
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Literal
 
 from fastapi import HTTPException
@@ -558,6 +559,52 @@ def quality(rows, variant):
     }
 
 
+def sensitivity(rows, start, end, threshold):
+    """Replay the same resolved first-week controls, without changing the feed."""
+    if not start or threshold is None:
+        return []
+    sample = [
+        r
+        for r in rows
+        if r["task"] == "check"
+        and start // DAY <= r["day"] < end // DAY
+        and r["answer"] in ("yes", "no")
+        and not r["unavailable"]
+        and not r["familiar"]
+        and r["created"]
+        and r["shown"]
+        and r["answered"]
+        and start <= r["created"] < r["shown"] <= r["answered"] < end
+        and r["A"] is not None
+        and r["b"] is not None
+    ]
+    if not sample:
+        return []
+    # Move the cut, never round a score or change the original sampling weights.
+    cuts = {float(Decimal(str(threshold)) + Decimal(i) / 100) for i in (-5, 0, 5)}
+    output = []
+    for cut in sorted(t for t in cuts if 0.05 <= t <= 0.95):
+        trial = [
+            dict(
+                r,
+                A=int(not r["ad"] and r["score"] >= cut),
+                b=int(not r["ad"] and r["effective"] >= cut),
+            )
+            for r in sample
+        ]
+        output.append(
+            {
+                "threshold": cut,
+                "current": cut == threshold,
+                "count": len(sample),
+                "fallback": sum(not r["eligible"] for r in sample),
+                "A": quality(trial, "A"),
+                "b": quality(trial, "b"),
+            }
+        )
+    return output
+
+
 def study(db, now):
     start = plan(db)["started"]
     after = (start // DAY + 7) * DAY if start else now + 1
@@ -749,6 +796,7 @@ def study(db, now):
     return {
         "ready": ready,
         "random": {k: quality(random, k) for k in ("A", "b")},
+        "sensitivity": sensitivity(random, start, after, plan(db)["threshold"]),
         "validation": comparisons,
         "windows": bounds,
         "gate": gate,

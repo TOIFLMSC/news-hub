@@ -470,6 +470,57 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE feed_questions SET answer='yes',important=0 WHERE task='check'")
             self.assertGreater(feed_pilot.report(db, None)["study"]["random"]["A"]["reviewed"], 0)
 
+    def test_threshold_replay_is_paired_weighted_blind_and_observational(self):
+        now = int(time.time())
+        start = (now // experiment.DAY - 1) * experiment.DAY
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_plan SET started=?,threshold=.50", (start,))
+            db.execute("UPDATE audit SET created=?,score=.5", (start + 10,))
+            db.execute("""UPDATE feed_first SET details=json_set(details,'$.b',
+                CASE mid WHEN 1 THEN .45 WHEN 2 THEN .499999 ELSE .55 END,
+                '$.eligible',mid!=3)""")
+            db.execute(
+                """INSERT INTO feed_questions(id,day,task,source,mid,revision,size,taken,
+                    shown,answered,answer,important,familiar,unavailable)
+                SELECT lower(hex(randomblob(16))),?,'check',source,mid,revision,
+                    CASE WHEN mid=1 THEN 90 ELSE 10 END,4,?,?,CASE
+                    WHEN mid=2 THEN 'no' WHEN mid=5 THEN 'skip' WHEN mid=8 THEN NULL ELSE 'yes' END,
+                    0,mid=6,mid=7 FROM audit WHERE mid<=8""",
+                (now // experiment.DAY, start + experiment.DAY, start + experiment.DAY),
+            )
+            self.assertEqual(feed_pilot.report(db, None)["study"]["sensitivity"], [])
+            db.execute("UPDATE feed_questions SET answer='skip' WHERE mid=8")
+            report = feed_pilot.report(db, None)
+            values = report["study"]["sensitivity"]
+            self.assertEqual([x["threshold"] for x in values], [0.45, 0.50, 0.55])
+            self.assertIn("Порог 0,50 (текущий)", str(report["sections"]))
+            self.assertEqual([x["b"]["selected"] for x in values], [30, 5, 2.5])
+            self.assertEqual([x["A"]["selected"] for x in values], [30, 30, 0])
+            self.assertEqual(values[0]["b"]["hit"], 27.5)
+            self.assertEqual(values[1]["b"]["hit"], 5)
+            self.assertEqual(values[1]["count"], 4)
+            self.assertEqual(values[1]["fallback"], 1)
+            self.assertEqual(feed_pilot.plan(db)["threshold"], 0.5)
+            self.assertFalse(report["canStart"])
+            db.execute("INSERT INTO ad_audit SELECT source,mid,revision FROM audit WHERE mid=1")
+            replay = feed_pilot.study(db, now)["sensitivity"]
+            self.assertEqual(replay[0]["b"]["selected"], 7.5)
+            self.assertEqual(replay[0]["A"]["selected"], 7.5)
+            for cut, expected in ((0.05, [0.05, 0.1]), (0.95, [0.9, 0.95])):
+                db.execute("UPDATE feed_plan SET threshold=?", (cut,))
+                replay = feed_pilot.study(db, now)["sensitivity"]
+                self.assertEqual([x["threshold"] for x in replay], expected)
+                self.assertEqual([x["threshold"] for x in replay if x["current"]], [cut])
+            db.execute(
+                "UPDATE feed_questions SET answered=? WHERE mid=1", (start + 7 * experiment.DAY,)
+            )
+            db.execute("UPDATE feed_questions SET task='help' WHERE mid=2")
+            db.execute(
+                "UPDATE feed_questions SET day=? WHERE mid=3", (start // experiment.DAY + 7,)
+            )
+            db.execute("UPDATE feed_first SET details=NULL WHERE mid=4")
+            self.assertEqual(feed_pilot.study(db, start + 9 * experiment.DAY)["sensitivity"], [])
+
     def test_no_old_unpaired_questions_in_new_blind_sample(self):
         with store.transaction(self.path) as db:
             db.execute("UPDATE feed_first SET details=NULL WHERE mid<=16")

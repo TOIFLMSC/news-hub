@@ -135,6 +135,24 @@ def windows(plan, study, now):
 
 def comparisons(study):
     lines = []
+    cuts = study["sensitivity"]
+    if cuts:
+        lines.append(
+            f"Первая неделя · ответов {cuts[0]['count']}, из них возвратов B к A {cuts[0]['fallback']}. "
+            "Одинаковые посты и веса выборки, до объединения копий. Рабочий порог не меняется."
+        )
+        for row in cuts:
+            mark = " (текущий)" if row["current"] else ""
+            value = str(row["threshold"]).replace(".", ",")
+            if len(value) == 3:
+                value += "0"
+            lines.append(f"Порог {value}{mark}")
+            for key in ("A", "b"):
+                x = row[key]
+                lines.append(
+                    f"{key.upper()} · с учётом весов отобрано {x['selected']:g} из {x['reviewed']:g}. "
+                    f"Точность {pct(x['precision'])}, полнота {pct(x['recall'])}"
+                )
     if study["checkedCount"]:
         lines.append(
             "Проверочная часть коротких сверок. Вес ответа равен размеру группы, делённому на число вопросов в ней."
