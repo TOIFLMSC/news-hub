@@ -848,11 +848,64 @@ header #appearance,.dialogBar :is(#close,#goBack){min-width:44px;min-height:44px
   .topicHeading{font-size:15px}
   #posts .editTopic{min-height:40px}
 }
-@media(max-width:420px){
-  #modes{gap:0;justify-content:space-between;padding-inline:4px}
-  #modes button{padding:11px 6px;font-size:13px}
+@media(max-width:520px){
+  #modes{gap:0;justify-content:space-around;padding:0}
+  #modes button{padding:11px 3px;font-size:13px}
   .feedTop{padding-inline:2px;gap:0}
+  .feedTop>button{min-width:32px;padding-inline:4px}
+  #modes button{min-height:44px}
   .story h2{font-size:18px}
   .cutoff{display:grid;grid-template-columns:1fr auto}
   .cutoff input{grid-row:2;grid-column:1/-1;width:100%;min-height:32px}
 }
+@media(max-width:360px){
+  .feedTop{flex-wrap:wrap;justify-content:space-around}
+  #modes{order:-1;flex:1 0 100%}
+  #modes button{padding:9px 6px;font-size:14px}
+  .feedTop>button{min-width:44px}
+}
+#feedNotice,.reviewNav,.reviewAnswers,.reviewNext{
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+}
+#feedNotice{max-width:704px;margin:auto;padding:4px 12px;color:var(--sub);font-size:13px}
+#feedNotice span{flex:1;min-width:145px}
+#feedNotice button,.reviewNav button,.reviewAnswers button,.reviewNext button,.feedPanel button{
+  min-height:44px;color:var(--blue);font-size:14px;
+}
+#feedNotice .primary,#posts .reviewAnswers .primary{color:var(--bg)}
+.feedStatus{display:flex;align-items:center;gap:5px 12px;flex-wrap:wrap;width:100%;color:var(--sub)}
+.feedStatus .feedMark{color:var(--blue);font-weight:600}
+#posts .feedStatus button{min-height:44px;padding:0 6px}
+.feed #posts .savePost{min-height:44px;min-width:44px}
+#posts .feedActions{container-type:inline-size;flex-wrap:nowrap;gap:0;justify-content:flex-start}
+#posts .feedActions button{
+  flex:none;min-width:44px;min-height:44px;justify-content:center;
+  padding:0 7px;white-space:nowrap;line-height:1.1;font-size:14px;
+}
+#posts .feedActions svg{width:19px;height:19px;flex:none}
+#posts .feedActions .why{margin-left:auto;font-size:20px}
+#posts .feedActions .more{font-size:23px}
+#posts .feedActions .chooseReason{font-size:18px;border-left:1px solid var(--line);border-radius:0}
+#posts .feedActions.compact button span{position:absolute;visibility:hidden;width:max-content}
+@container (max-width:224px){
+  #posts .feedActions .chooseReason{display:none}
+}
+.feedPanel{display:flex;flex-direction:column;overflow:auto;padding:0 12px 12px;overscroll-behavior:contain}
+.feedPanel :is(p,small,h3){margin:6px 8px;overflow-wrap:anywhere}
+.feedPanel small{color:var(--sub)}
+.feedPanel h3{font-size:15px;border-top:1px solid var(--line);padding-top:10px}
+.feedPanel button{flex:none;text-align:left;padding:10px}
+.feedPanel label{display:flex;flex-direction:column;gap:6px;margin:8px}
+.feedPanel :is(input,select){min-height:44px;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:8px;padding:6px;font:inherit}
+.reviewNav,.reviewNext{margin-bottom:10px}
+#posts .reviewNav button[aria-pressed=true]{background:var(--sel)}
+.reviewTask{padding:12px 16px;border-top:1px solid var(--line)}
+.reviewTask small{color:var(--sub)}
+.reviewTask h3{font-size:16px;margin:6px 0 12px}
+.reviewAnswers button{flex:1 0 auto}
+.reviewTask label{display:flex;gap:8px;min-height:44px;align-items:center}
+.reviewTask select{max-width:100%;min-height:44px;background:var(--bg);color:inherit;font:inherit}
+.reviewTask input{width:20px;height:20px}
+#posts .reviewTask button{min-height:44px}
+#posts .reviewTask .primary{color:var(--bg)}
+.feedPanel button:focus-visible,.feedActions button:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}

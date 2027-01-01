@@ -4,7 +4,8 @@ const assert=require("node:assert/strict");
 
 const post=(mid,source="11")=>({
   source,mid:String(mid),name:"Канал "+source,kind:"messageText",body:"Пост "+source+"/"+mid,
-  published:1700000000+mid,revision:1,score:.8,category:"tech"
+  published:1700000000+mid,revision:1,score:.8,category:"tech",picked:true,
+  proof:"proof-"+source+"/"+mid,menuStamp:"stamp-"+source+"/"+mid
 });
 const quote=(mid,source="11")=>({mid:String(mid),source,author:"Канал "+source,text:"Цитата "+mid,pending:false});
 const media={mime:"image/jpeg",width:500,height:360};
@@ -37,7 +38,7 @@ async function test(browser,width,deferred=false){
       return send({path:"news_hub/web"+(path==="/"?"/index.html":path)});
     calls.push(path);
     if(path.startsWith("/media/"))return send({path:"news_hub/web/favicon.svg"});
-    if(path==="/api/decision")votes.push(req.postDataJSON());
+    if(path==="/api/decision"&&req.postDataJSON().label!=="exposed")votes.push(req.postDataJSON());
     if(path==="/api/pilot/topic")topics.push(req.postDataJSON().items);
     let json={sources:2};
     if(path==="/session")json={session:"mock"};
@@ -87,16 +88,20 @@ async function test(browser,width,deferred=false){
   });
   const card=(mid,source=11)=>page.locator(`#posts article[data-source="${source}"][data-mid="${mid}"]`);
   const click=selector=>page.locator(selector).first().click();
+  const action=async (item,name)=>{
+    await item.locator(".more").click();
+    await page.locator(".feedPanel").getByRole("button",{name}).click();
+  };
   const order=()=>page.locator("#posts article").evaluateAll(nodes=>nodes.map(n=>n.dataset.source+"/"+n.dataset.mid));
   const scroll=async(mid,block)=>card(mid).evaluate((el,block)=>el.scrollIntoView({block,behavior:"instant"}),block);
   await page.goto("http://127.0.0.1:18902/#ticket=test");
   await click("#news");
   if(deferred==="rewind"){
-    await card(4).locator(".editTopic").waitFor();
+    await card(4).locator(".more").waitFor();
     assert.equal(await card(5).evaluate(el=>el.classList.contains("replyNext")),false);
     assert.equal(await card(4).evaluate(el=>el.classList.contains("replyContinues")),false);
     assert.equal(await card(1).evaluate(el=>el.closest(".topicSection").dataset.section),"science");
-    await card(4).locator(".editTopic").click();
+    await action(card(4),/Изменить тему/);
     await click(".topicChooser [data-section=politics]");
     await card(3).locator(".savePost").waitFor();
     assert.deepEqual(requests,["c".repeat(16)+"d".repeat(16)+"b".repeat(16)]);
@@ -109,7 +114,7 @@ async function test(browser,width,deferred=false){
     return;
   }
   if(deferred){
-    await card(10).locator(".votes").waitFor();
+    await card(10).locator(".feedActions").waitFor();
     const until=async fn=>{
       for(let i=0;i<100&&!fn();i++)await page.waitForTimeout(20);
       assert.ok(fn());
@@ -141,7 +146,7 @@ async function test(browser,width,deferred=false){
     assert.ok(Math.abs(await card(20).evaluate(el=>el.getBoundingClientRect().top)-top)<2);
     assert.deepEqual(requests,refs.slice(0,4));
     await click('#modes [data-mode="missed"]');
-    await card(10).locator(".rankNote small").waitFor();
+    await card(10).locator(".feedMark").waitFor();
     release(refs[3],[post(39)]);
     await page.waitForTimeout(200);
     assert.equal(await page.locator(".replyContext").count(),0);
@@ -158,7 +163,7 @@ async function test(browser,width,deferred=false){
   assert.match(await card(2).locator(".quote").innerText(),/Цитата 99/);
   assert.equal(await card(9).locator(".richPost").innerText(),"Полный текст");
   assert.equal(await card(4).locator("footer,.rankNote,.savePost,.messageMenu,.interactions").count(),0);
-  assert.equal(await card(5).locator(".savePost,.editTopic,.votes,.forward").count(),4);
+  assert.equal(await card(5).locator(".savePost,.feedActions,.more,.why").count(),4);
   assert.equal(await card(4).locator(".by time").count(),1);
   assert.equal(await card(4).locator(".by .contextLabel").innerText(),"Контекст");
   assert.equal(await card(4).evaluate(el=>el.classList.contains("replyDay")),true);
@@ -182,7 +187,7 @@ async function test(browser,width,deferred=false){
   await scroll(6,"center");
   await page.waitForTimeout(1650);
   assert.deepEqual(votes,[]);
-  await card(5).locator(".forward").click();
+  await action(card(5),/Переслать/);
   await click("#picker .pickMore");
   assert.equal(await page.locator("#picker .pickRow").count(),2);
   await page.keyboard.press("Escape");
@@ -192,7 +197,7 @@ async function test(browser,width,deferred=false){
   assert.equal(await card(6).locator(".contextLabel").count(),0);
   assert.equal(await card(5,22).locator(".savePost").count(),1);
   assert.equal(await page.locator("#posts .contextLabel").count(),4);
-  await card(5).locator(".editTopic").click();
+  await action(card(5),/Изменить тему/);
   assert.match(await page.locator("#dialogTitle").innerText(),/Тема серии.*5/);
   await click(".topicChooser [data-section=science]");
   await page.locator(".topicSection[data-section=science] article[data-mid='6']").waitFor();
@@ -211,14 +216,14 @@ async function test(browser,width,deferred=false){
   await click(".story .storyActions button");
   assert.equal(await page.locator("#picker .pickRow").count(),2);
   await page.keyboard.press("Escape");
-  await card(10).locator(".editTopic").click();
+  await action(card(10),/Изменить тему/);
   await click(".topicChooser [data-section=economy]");
   await page.locator(".topicSection[data-section=economy] .story").waitFor();
   assert.deepEqual(topics.at(-1).map(m=>m.source+"/"+m.mid),["11/9","11/10"]);
   assert.equal(await card(10,22).evaluate(el=>el.message.manualTopic),undefined);
   await click("#toast button");
   await page.locator(".topicSection[data-section=tech] .story").waitFor();
-  await card(10,22).locator(".editTopic").click();
+  await action(card(10,22),/Изменить тему/);
   await click(".topicChooser [data-section=science]");
   await page.locator(".topicSection[data-section=science] .story").waitFor();
   assert.deepEqual(topics.at(-1).map(m=>m.source+"/"+m.mid),["11/10","22/10"]);
@@ -227,12 +232,12 @@ async function test(browser,width,deferred=false){
   assert.equal(await card(9).count(),1);
   assert.equal(await card(9).locator(".contextLabel").count(),1);
   await click('#modes [data-mode="selected"]');
-  await card(5).locator(".rankNote small").waitFor();
+  await card(5).locator(".feedMark").waitFor();
   assert.equal(await page.locator("#posts .contextLabel").count(),4);
   if(width===1280){
     await click('#priorityList [data-section=tech] .topicJump');
     await card(10).waitFor({state:"detached"});
-    await card(5).locator(".editTopic").click();
+    await action(card(5),/Изменить тему/);
     await click(".topicChooser [data-section=games]");
     await page.locator(".topicSection[hidden]").waitFor({state:"attached"});
     await click("#toast button");
@@ -242,7 +247,7 @@ async function test(browser,width,deferred=false){
     await card(10).waitFor();
   }
   await click('#modes [data-mode="missed"]');
-  await card(5).locator(".rankNote small").waitFor();
+  await card(5).locator(".feedMark").waitFor();
   assert.equal(await page.locator("#posts .contextLabel").count(),0);
   await click("#tg");
   await click('#chats [data-cid="11"]');

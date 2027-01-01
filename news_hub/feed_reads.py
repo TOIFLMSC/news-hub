@@ -56,7 +56,9 @@ def verify(reader, cid, item, parts, version, epoch):
 
 
 def record(db, reader, item):
-    """Called before mark() or rate() removes the job, in the same transaction."""
+    """Only a verified All action can queue a Telegram impression."""
+    if item.mode != "all" or not item.proof or item.label not in ("seen", "like"):
+        return
     row = db.execute(
         """SELECT p.revision, s.active AND NOT s.excluded AND p.mid>s.read_until
            AND (p.seen OR j.mid IS NOT NULL) AND f.mid IS NULL AND coalesce(r.label,'')!='ad'
@@ -87,11 +89,13 @@ def record(db, reader, item):
     if parts[-1] != item.mid:
         return
     db.execute(
-        """INSERT INTO feed_reads(source,mid,revision,stamp,parts,jump) VALUES(?,?,?,?,?,1)
+        """INSERT INTO feed_reads(source,mid,revision,stamp,parts,jump,authorized)
+           SELECT ?,?,?,?,?,1,1 WHERE NOT EXISTS(
+             SELECT 1 FROM feed_quarantine WHERE source=? AND mid=? AND submitted)
            ON CONFLICT(source,mid) DO UPDATE SET legacy=0,jump=1,stamp=excluded.stamp,
              parts=excluded.parts,revision=excluded.revision
            WHERE NOT feed_reads.submitted""",
-        (item.source, item.mid, item.revision, item.stamp, json.dumps(parts)),
+        (item.source, item.mid, item.revision, item.stamp, json.dumps(parts), item.source, item.mid),
     )
     reader.due[cid] = 0
 
@@ -156,7 +160,7 @@ def prefix(db, cid, boundary, messages, now):
     rows = {row["mid"]: row for row in db.execute(
         """SELECT f.* FROM feed_reads f JOIN posts p USING(source,mid,revision)
            JOIN sources s ON s.id=p.source LEFT JOIN ad_flags a USING(source,mid)
-           WHERE f.source=? AND s.active AND NOT s.excluded AND s.read_until=?
+           WHERE f.source=? AND f.authorized AND s.active AND NOT s.excluded AND s.read_until=?
            AND p.seen AND a.mid IS NULL AND NOT f.jump
            AND (NOT f.submitted OR (f.retry_at>0 AND f.retry_at<=?))
            AND (NOT f.legacy OR (EXISTS(
@@ -202,7 +206,7 @@ def pending(db, cid, now):
     return db.execute(
         """SELECT f.* FROM feed_reads f JOIN posts p USING(source,mid,revision)
            JOIN sources s ON s.id=p.source LEFT JOIN ad_flags a USING(source,mid)
-           WHERE f.source=? AND s.active AND NOT s.excluded AND p.seen
+           WHERE f.source=? AND f.authorized AND s.active AND NOT s.excluded AND p.seen
            AND f.mid>s.read_until AND a.mid IS NULL
            AND (NOT f.submitted OR (f.retry_at>0 AND f.retry_at<=?))
            AND NOT EXISTS(SELECT 1 FROM feed_reads sent WHERE sent.source=f.source

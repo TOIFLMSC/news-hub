@@ -11,7 +11,17 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from . import albums, cloud, handoff, pilot, prompt_memory, store
+from . import (
+    albums,
+    cloud,
+    experiment,
+    feed_pilot,
+    feed_state,
+    handoff,
+    pilot,
+    prompt_memory,
+    store,
+)
 from .channel_access import can_analyze, can_process, track_private
 from .interactions import message_stamp
 from .rank_guard import RankGuard
@@ -66,6 +76,7 @@ class Snapshot(Version):
 
 
 class Score(BaseModel):
+    shadow: dict | None = Field(default=None, max_length=48)
     ad: bool | None = None
     lease: str = Field(min_length=16, max_length=128)
     score: float = Field(ge=0, le=1, allow_inf_nan=False)
@@ -94,7 +105,16 @@ class Pulse(BaseModel):
     state: Literal["idle", "running", "deferred", "failed"] = "idle"
 
 
+class Reference(BaseModel):
+    source: str = Field(min_length=1, max_length=80)
+    mid: int = Field(gt=0, lt=2**63)
+    revision: int = Field(ge=0, lt=2**63)
+
+
 class Timing(BaseModel):
+    device: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    references: list[Reference] = Field(default_factory=list, max_length=20)
+    trial: str | None = Field(default=None, max_length=64)
     mode: Literal["all", "selected", "missed", "review", "telegram", "saved"]
     seconds: int = Field(ge=1, le=60)
 
@@ -474,6 +494,7 @@ def register(app, path, tg):
     @app.post("/api/pilot/time")
     def timing(item: Timing):
         with store.transaction(path) as db:
+            feed_pilot.timing(db, item)
             db.execute(
                 """INSERT INTO activity VALUES(date('now'),?,?)
              ON CONFLICT(day,mode) DO UPDATE SET seconds=seconds+excluded.seconds""",
@@ -486,6 +507,7 @@ def register(app, path, tg):
         if not 0.05 <= value <= 0.95:
             raise HTTPException(422)
         with store.transaction(path) as db:
+            feed_pilot.threshold(db, value)
             db.execute("UPDATE pilot SET threshold=?", (value,))
         return {"ok": True}
 
@@ -541,6 +563,7 @@ def register(app, path, tg):
     async def examples(item: Snapshot):
         with store.transaction(path) as db:
             verify(db, item, guard)
+            experiment.prepare(db)
             if not tg:
                 rows = pilot.examples(db, item.topics, item.offset, item.ads)
                 meta = {pilot.identity(r)["key"]: r for r in rows}
@@ -622,6 +645,7 @@ def register(app, path, tg):
             else:
                 db.execute("UPDATE jobs SET pending=1,lease=NULL,expires=NULL")
             db.execute("INSERT INTO running VALUES(?,?)", (run, now + 600))
+            db.execute("UPDATE feed_plan SET run_at=?", (now,))
             if guard:
                 guard.started(run, proof)
             return {
@@ -650,6 +674,7 @@ def register(app, path, tg):
             if guard:
                 guard.current(db)
             batch = store.claim(db, verified=checked(), semantic=True, frozen=True)
+            experiment.enrich(db, batch["items"])
             if cloud.enabled(db):
                 if not app.state.cloud or "." not in item.run:
                     raise HTTPException(409)
@@ -698,9 +723,134 @@ def register(app, path, tg):
                 cleanup = handoff.seal(generation, pilot.manifest(db))
             return dict(store.status(db), cleanup=cleanup)
 
+    def authorized():
+        check = feed_state.authorized.get()
+        if check and not check():
+            raise HTTPException(401)
+
+    @app.get("/api/feed/report")
+    async def feed_report():
+        with store.transaction(path) as db:
+            return feed_pilot.report(db,checked())
+
+    @app.post("/api/feed/anchor")
+    async def feed_anchor(item: feed_pilot.Anchor):
+        with store.transaction(path) as db:
+            if not feed_pilot.permitted(db,item.source,item.mid,checked()):
+                raise HTTPException(404)
+            if not db.execute("""INSERT OR REPLACE INTO feed_anchor SELECT 1,source,mid,revision
+                FROM posts JOIN jobs USING(source,mid) WHERE (source,mid,revision)=(?,?,?)""",
+                (item.source,item.mid,item.revision)).rowcount:
+                raise HTTPException(409)
+        return {"ok":True}
+
+    async def question_original(q):
+        src,mid,rev=q["source"],q["mid"],q["revision"]
+        if not tg:
+            with store.transaction(path) as db:
+                row=db.execute("""SELECT p.body,p.published,f.stamp FROM posts p LEFT JOIN feed_facts f
+                    USING(source,mid,revision) WHERE (p.source,p.mid,p.revision)=(?,?,?)""",
+                    (src,mid,rev)).fetchone()
+            return ({"source": src,"mid": str(mid),"revision": rev,"body": row[0],"published": row[1],
+                        "name": src,"menuStamp": row[2] or pilot.token(src,mid,rev)},None) if row else (None,None)
+        reader=tg.reader_state
+        cid=int(src)
+        if cid not in reader.checked or not can_analyze(reader,cid):
+            return None,None
+        try:
+            m=await reader.message(cid,mid)
+            parts=await reader.parts(m)
+        except TelegramError as exc:
+            if exc.code in (403,404) or exc.channel_private:
+                return None,None
+            raise
+        if (not parts or parts[-1]["id"]!=mid or cid not in reader.checked or
+            not can_analyze(reader,cid) or not all(p["chat_id"]==cid and can_process(reader,p) for p in parts)
+            or max(p.get("edit_date") or p["date"] for p in parts)!=rev):
+            return None,None
+        msg=reader.bundle(parts)
+        msg["name"]=reader.chats[cid]["name"]
+        return msg,parts
+
+    async def get_question(task):
+        for _ in range(20):
+            with store.transaction(path) as db:
+                feed_state.enter(db,"help" if task=="help" else "review")
+                q,progress=feed_pilot.take(db,task,checked())
+            out={"items":[],"progress":progress,"next":None,"topicCounts":{},"warming":False}
+            if not q:
+                return out
+            msg,_=await question_original(q)
+            authorized()
+            with store.transaction(path) as db:
+                if (not msg or not feed_pilot.permitted(db,q["source"],q["mid"],checked())
+                        or (q["stamp"] and q["stamp"]!=msg["menuStamp"])):
+                    db.execute("UPDATE feed_questions SET unavailable=1 WHERE id=?",(q["id"],))
+                    continue
+                filter_quote(db,msg)
+                progress["blind"]=feed_pilot.presented(db,q,msg["menuStamp"])
+                msg["question"]=q["id"]
+                out["items"]=[msg]
+                return out
+        return dict(out,retry=True)
+
+    async def submit(item,apply=False):
+        with store.transaction(path) as db:
+            q=db.execute("SELECT * FROM feed_questions WHERE id=?",(item.question,)).fetchone()
+            if (not q or not q["shown"] or q["unavailable"] or
+                not feed_pilot.permitted(db,q["source"],q["mid"],checked())):
+                raise HTTPException(404)
+            if not apply and item.stamp and item.stamp!=q["stamp"]:
+                feed_pilot.conflict()
+            if not apply and q["answer"]:
+                feed_pilot.record(db,item,q)
+                return {"ok":True}
+        msg,parts=await question_original(q)
+        authorized()
+        with store.transaction(path) as db:
+            q=db.execute("SELECT * FROM feed_questions WHERE id=?",(item.question,)).fetchone()
+            if (not q or q["unavailable"] or
+                    not feed_pilot.permitted(db,q["source"],q["mid"],checked())):
+                raise HTTPException(404)
+            if not msg or q["stamp"]!=msg["menuStamp"]:
+                db.execute("UPDATE feed_questions SET unavailable=1 WHERE id=?",(q["id"],))
+            else:
+                if apply or (q["task"]=="help" and item.answer!="skip"):
+                    if parts:
+                        original(db,parts,protected=tg.reader_state.chats[int(q["source"])].get("protected",False))
+                    else:
+                        db.execute("""INSERT OR IGNORE INTO feed_facts(source,mid,revision,stamp)
+                            VALUES(?,?,?,?)""",(q["source"],q["mid"],q["revision"],q["stamp"]))
+                if apply:
+                    if not feed_pilot.closed(db,q,int(time.time())//86400):
+                        feed_pilot.conflict()
+                    feed_pilot.apply_vote(db,q)
+                    return feed_pilot.report(db,checked())
+                feed_pilot.record(db,item,q)
+                return {"ok":True}
+        feed_pilot.conflict()
+
+    @app.post("/api/feed/answer")
+    async def answer(item: feed_pilot.Answer):
+        return await submit(item)
+
+    @app.post("/api/feed/control")
+    async def control(item: feed_pilot.Control):
+        if item.action=="apply":
+            return await submit(item,True)
+        with store.transaction(path) as db:
+            feed_pilot.control(db,item,checked())
+            return feed_pilot.report(db,checked())
+
+
     @app.get("/api/timeline")
     async def timeline(
         mode: Mode = "all",
+        task: Literal["check","help","full"] | None = None,
+        include_read: bool = False,
+        copies_of: str = "",
+        trial: str | None = None,
+        resume: bool = False,
         category: Category = "all",
         cursor: str = "",
         prefetch: bool = False,
@@ -710,6 +860,15 @@ def register(app, path, tg):
         omit: str = "",
         series: str = "",
     ):
+        if task:
+            if mode!="review" or prefetch or check:
+                raise HTTPException(422)
+            return await get_question(task)
+        if copies_of and (mode!="selected" or len(copies_of)!=16):
+            raise HTTPException(422)
+        if not check and not series and not prefetch:
+            with closing(sqlite3.connect(path)) as db:
+                feed_state.enter(db,mode)
         if series:
             if len(series) > 32 or not tg:
                 return {"replySeries": []}
@@ -736,7 +895,10 @@ def register(app, path, tg):
         if sorted(priority) not in (previous, sorted(pilot.TOPICS)):
             raise HTTPException(422, "Некорректный порядок тем")
         try:
-            pos = json.loads(cursor) if cursor else [-1, "", -1]
+            binding_key, separator, position = cursor.partition(".")
+            if cursor and (not separator or len(binding_key)!=24):
+                raise HTTPException(409, "Обнови ленту, чтобы продолжить.")
+            pos = json.loads(position) if cursor else [-1, "", -1]
             if not isinstance(pos, list):
                 raise TypeError()
             prefix = ()
@@ -759,6 +921,25 @@ def register(app, path, tg):
             verified = checked()
             snapshot = feed_snapshot(db, verified)
             config = pilot.config(db)
+            variant=feed_pilot.trial_mode(db,trial,mode)
+            # Keep an opaque cursor scoped to the authenticated window, order,
+            # ranking generation and verified sources. Moving the read boundary
+            # still removes inaccessible rows, without re-authorising old ones.
+            owner=feed_state.scope(db)
+            scope=pilot.token(generation,owner,mode,category,tuple(priority),include_read,
+                copies_of,trial,config["threshold"],config["completed"],
+                db.execute("SELECT max(id) FROM runs").fetchone()[0],
+                tuple(sorted(json.loads(verified))) if verified else ())
+            if cursor and binding_key!=pilot.token(scope,position)[:24]:
+                raise HTTPException(409,"Состав ленты изменился. Обнови ленту.")
+            copies=None
+            if copies_of:
+                copies=next((tuple(r) for r in db.execute("SELECT source,mid FROM jobs")
+                        if pilot.token(*r)[:16]==copies_of),None)
+                if not copies:
+                    raise HTTPException(409)
+            anchor=(db.execute("SELECT source,mid,revision FROM feed_anchor").fetchone()
+                if resume and mode=="selected" and not cursor else None)
             rows, more = pilot.page(
                 db,
                 mode,
@@ -769,7 +950,11 @@ def register(app, path, tg):
                 verified=verified,
                 order=priority,
                 counts=counts,
+                trial=trial,include_read=include_read,copies=copies,anchor=tuple(anchor) if anchor else None,
+                fold=mode=="selected" and variant=="B",
             )
+            if more:
+                more=pilot.token(scope,more)[:24]+"."+more
             versions = tg.reader_state.content_versions if tg else {}
             snapshot["pageStamp"] = pilot.token(
                 json.dumps(rows, sort_keys=True),
@@ -862,6 +1047,13 @@ def register(app, path, tg):
             ):
                 return None
             msg = dict(reader.bundle(parts), name=chat["name"], avatar=chat.get("avatar"))
+            if (mode=="all" and not trial and not prefetch and row["baseScore"] is None
+                    and msg["revision"]>row["revision"]):
+                # A pending original may be edited before the next inbox scan.
+                # Never attach the old score/proof to a different revision.
+                with store.transaction(path) as db:
+                    original(db,parts,protected=chat.get("protected",False))
+                row.update(revision=msg["revision"],contentStamp=msg["menuStamp"],details=None)
             if mode in ("all", "selected"):
                 selected = (
                     not row["ad"]
@@ -878,8 +1070,8 @@ def register(app, path, tg):
         finally:
             # Don't leave background lookups competing with a foreground retry.
             pending = [t for t in tasks if not t.done()]
-            for task in pending:
-                task.cancel()
+            for pending_task in pending:
+                pending_task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         output = []
@@ -896,6 +1088,8 @@ def register(app, path, tg):
                 filter_quote(db, msg)
                 if mode == "saved":
                     if saved:
+                        if not prefetch or not tg:
+                            feed_state.decorate(db,msg,mode)
                         output.append(dict(msg, story=row["story"], category=row["category"]))
                     continue
                 if mode == "review":
@@ -915,7 +1109,7 @@ def register(app, path, tg):
                     )
                     continue
                 live = db.execute(
-                    f"""SELECT j.score,c.category,f.mid IS NOT NULL FROM jobs j JOIN posts p USING(source,mid)
+                    f"""SELECT j.score,c.category,f.mid IS NOT NULL,p.revision FROM jobs j JOIN posts p USING(source,mid)
                     LEFT JOIN corrections c USING(source,mid,revision)
                     LEFT JOIN ad_flags f USING(source,mid)
                     JOIN sources s ON s.id=p.source WHERE source=? AND mid=? AND revision=?
@@ -924,7 +1118,10 @@ def register(app, path, tg):
                 ).fetchone()
                 if (
                     not live
-                    or live[0] != row["score"]
+                    or live[0] != row["baseScore"]
+                    or live[3] != row["revision"]
+                    or int(msg.get("revision",row["revision"]))!=row["revision"]
+                    or (tg and row["contentStamp"] and msg["menuStamp"]!=row["contentStamp"])
                     or live[1] != row["manualTopic"]
                     or live[2] != row["ad"]
                     or (mode != "all" and current["threshold"] != config["threshold"])
@@ -950,6 +1147,29 @@ def register(app, path, tg):
                     ad=bool(row["ad"]),
                 )
                 msg.update(score=row["score"], model=row["model"])
+                variant=feed_pilot.trial_mode(db,trial,mode)
+                earlier=db.execute(f"""SELECT count(*) FROM posts p JOIN sources s ON s.id=p.source
+                    JOIN jobs j USING(source,mid) LEFT JOIN ad_flags af USING(source,mid)
+                    LEFT JOIN ratings r USING(source,mid,revision)
+                    LEFT JOIN private_posts priv USING(source,mid)
+                    WHERE p.source=? AND p.mid<? AND p.mid>{pilot.FEED_BOUNDARY}
+                    AND NOT p.seen AND af.mid IS NULL AND r.label IS NOT 'ad'
+                    AND priv.suspended IS NOT 1 AND j.score>=?
+                    AND NOT EXISTS(SELECT 1 FROM feed_views v WHERE
+                        (v.source,v.mid,v.revision)=(p.source,p.mid,p.revision)
+                        AND v.confirmed IS NOT NULL)""",(row["source"],row["mid"],current["threshold"])).fetchone()[0]
+                msg.update(earlier=earlier,picked=None if row["picked"] is None else bool(row["picked"]),
+                    reasons=experiment.reasons(row,current["threshold"],variant),
+                    copies=max(0,row["members"]-1) if row["copyRank"]==1 and row["picked"] else 0,
+                    isCopy=bool(row["copyRank"]>1 and row["picked"]),
+                    snapshot=snapshot["pageStamp"],position=len(output))
+                if not tg:
+                    for k in ("details","fact","contentStamp","leadSource","leadMid","baseScore"):
+                        msg.pop(k,None)
+                if not prefetch or not tg or (
+                    (window:=feed_state.windows.get(feed_state.scope(db))) and window.mode==mode
+                ):
+                    feed_state.decorate(db,msg,mode)
                 output.append(msg)
             status = store.status(db)
             return {

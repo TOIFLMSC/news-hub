@@ -114,12 +114,20 @@ def token(*parts):
 
 
 def identity(row):
-    return {
+    result = {
         "key": token(row["source"], row["mid"], row["revision"]),
         "author": token(row["source"]),
         "published": row["published"],
         "media": bool(row["media"]),
     }
+    if "vote_time" in set(row.keys()):
+        from .experiment import metadata
+        if row["vote_stamp"]:
+            result["key"] = token(row["source"], row["mid"], row["revision"], row["vote_stamp"])
+        result.update(metadata(row), ratedAt=(row["vote_time"] or 0)//1000,
+                      frozenLabel=row["frozen_label"], frozenOrigin=row["frozen_origin"],
+                      feedbackOrigin=row["feedback_origin"])
+    return result
 
 
 def config(db):
@@ -134,7 +142,7 @@ def invalidate(db):
 
 
 def manifest(db):
-    return [
+    keys = [
         token(*r)
         for r in db.execute("""WITH retained AS (
       SELECT source,mid,revision FROM jobs JOIN posts USING(source,mid)
@@ -144,9 +152,22 @@ def manifest(db):
       SELECT source,mid,revision FROM retained LEFT JOIN private_posts USING(source,mid)
       WHERE suspended IS NOT 1""")
     ]
+    # Stamped examples have distinct vector keys. Keep them through a successful
+    # full pass while their original and feedback remain eligible.
+    for source,mid,revision,stamp,context_stamp in db.execute("""
+      SELECT v.source,v.mid,v.revision,v.stamp,x.stamp FROM feed_votes v
+      JOIN ratings USING(source,mid,revision) JOIN posts USING(source,mid,revision)
+      LEFT JOIN private_posts priv USING(source,mid)
+      LEFT JOIN origin_context x ON (x.source,x.mid,x.revision)=(v.source,v.mid,v.revision)
+        AND x.created>unixepoch()-172800
+      WHERE priv.suspended IS NOT 1 AND v.created IS NOT NULL AND v.stamp IS NOT NULL"""):
+        key=token(source,mid,revision,stamp)
+        keys.append(token(key,context_stamp) if context_stamp else key)
+    return keys
 
 
 def stage(db, item, version):
+    from . import experiment
     if config(db)["version"] != version:
         return False
     row = db.execute(
@@ -156,12 +177,19 @@ def stage(db, item, version):
     ).fetchone()
     if not row:
         return False
+    held = experiment.retained(db,tuple(row))
     db.execute(
         """INSERT INTO staging SELECT source,mid,revision,?,?,?,?,?
         FROM posts WHERE source=? AND mid=?""",
-        (version, item.score, item.model, item.category, item.event, *row),
+        (version, held[0] if held else item.score, item.model, item.category, item.event, *row),
     )
     ad = getattr(item, "ad", None)
+    if held:
+        ad=held[1]
+        if held[2]:
+            db.execute("INSERT INTO feed_pending VALUES(?,?,?)",(*row,held[2]))
+    else:
+        experiment.stage(db, tuple(row), getattr(item, "shadow", None))
     if ad is None:
         ad = db.execute("SELECT 1 FROM ad_flags WHERE source=? AND mid=?", tuple(row)).fetchone()
     if (
@@ -175,6 +203,7 @@ def stage(db, item, version):
 
 
 def publish(db, version, model, samples, elapsed, peak):
+    from . import experiment
     if config(db)["version"] != version:
         return False
     if db.execute(
@@ -192,6 +221,7 @@ def publish(db, version, model, samples, elapsed, peak):
     db.execute("DELETE FROM runs WHERE id<=(SELECT max(id)-120 FROM runs)")
     db.execute("""DELETE FROM ad_flags WHERE (source,mid) IN (SELECT source,mid FROM staging)""")
     db.execute("INSERT INTO ad_flags SELECT * FROM ad_staging")
+    experiment.publish(db, now)
     new_ads = db.execute("""SELECT source,mid,revision FROM ad_staging JOIN staging USING(source,mid)
         EXCEPT SELECT source,mid,revision FROM audit""").fetchall()
     db.execute(
@@ -287,6 +317,9 @@ def mark_stale(db, row, parts, album):
 
 EXAMPLE_ROWS = """FROM posts p
       JOIN sources s ON s.id=p.source LEFT JOIN ratings r USING(source,mid,revision)
+      LEFT JOIN feed_votes v USING(source,mid,revision)
+      LEFT JOIN feed_baseline base USING(source,mid,revision)
+      LEFT JOIN feed_facts facts USING(source,mid,revision)
       LEFT JOIN private_posts priv USING(source,mid)
       LEFT JOIN corrections c USING(source,mid,revision) LEFT JOIN tags t USING(source,mid)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
@@ -322,6 +355,10 @@ def example_counts(db, sources):
 def examples(db, topics, offset, ads=False):
     return db.execute(
         """SELECT p.*,r.label,t.media,s.active,s.excluded,c.category topic,
+      CASE WHEN v.created IS NOT NULL THEN v.stamp END vote_stamp,v.created vote_time,
+      v.origin feedback_origin,base.origin frozen_origin,
+      CASE WHEN r.label IS NOT NULL THEN base.label END frozen_label,
+      facts.fact,facts.length original_length,facts.links links_key,facts.media media_key,
       x.stamp AS context_stamp,x.data AS context_data,
       b.category IS NOT NULL broad,e.mid IS NOT NULL not_ad,priv.mid IS NOT NULL private """
         + EXAMPLE_ROWS + " ORDER BY p.source,p.mid LIMIT 256 OFFSET ?",
@@ -336,9 +373,13 @@ FEED_BOUNDARY = """max(s.read_until, coalesce((
 ), 0))"""
 
 
-def _grouped(mode, verified, legacy=False):
+def _grouped(mode, verified, legacy=False, *, include_read=False, copies=None, trial=None, fold=False):
     query = f"""WITH eligible AS (
-      SELECT p.source,p.mid,p.published,p.revision,j.score,j.model,f.mid IS NOT NULL ad,
+      SELECT p.source,p.mid,p.published,p.revision,j.score baseScore,
+        CASE WHEN q.trial IS NOT NULL THEN q.score ELSE j.score END score,
+        j.model,f.mid IS NOT NULL ad,xs.details,fx.stamp contentStamp,
+        CASE WHEN x.event IS NULL THEN fx.fact END fact, sr.mid IS NOT NULL done,
+        (coalesce(q.score,j.score)>=cfg.threshold AND f.mid IS NULL) picked,
         coalesce(c.category,t.category,'pending') own,c.category manualTopic,
         b.mid IS NOT NULL broadTopic,
         coalesce(t.category,'pending') predicted,
@@ -349,21 +390,42 @@ def _grouped(mode, verified, legacy=False):
       LEFT JOIN corrections c USING(source,mid,revision)
       LEFT JOIN broad_topics b ON (b.source,b.mid,b.revision,b.category)=(p.source,p.mid,p.revision,c.category)
       LEFT JOIN ad_flags f USING(source,mid)
+      LEFT JOIN feed_scores xs USING(source,mid,revision)
+      LEFT JOIN feed_facts fx USING(source,mid,revision)
+      LEFT JOIN selected_reads sr USING(source,mid,revision)
+      LEFT JOIN feed_cohort q ON (q.source,q.mid,q.revision)=(p.source,p.mid,p.revision)
+        AND q.trial=?
+      CROSS JOIN pilot cfg
       WHERE s.active AND NOT p.seen AND p.mid>{FEED_BOUNDARY}
+        AND (? IS NULL OR q.trial IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM private_posts priv WHERE
+          (priv.source,priv.mid)=(p.source,p.mid) AND priv.suspended)
         AND (f.mid IS NULL OR ?='missed')
+        AND NOT EXISTS(SELECT 1 FROM ratings r WHERE
+          (r.source,r.mid,r.revision)=(p.source,p.mid,p.revision) AND r.label='ad')
         AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))),
+      ranked AS (SELECT *,row_number() OVER w copyRank, sum(coalesce(picked,0)) OVER
+        (PARTITION BY coalesce(fact,source||':'||mid)) members,
+        sum(done AND picked) OVER (PARTITION BY coalesce(fact,source||':'||mid)) readGroup,
+        first_value(source) OVER w leadSource,first_value(mid) OVER w leadMid
+        FROM eligible WINDOW w AS (PARTITION BY coalesce(fact,source||':'||mid)
+            ORDER BY picked DESC,published,source,mid)),
       themed AS (SELECT *,first_value(
           CASE WHEN ? THEN CASE own WHEN 'military' THEN 'politics' WHEN 'it' THEN 'tech' ELSE own END
           ELSE own END) OVER
-          (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM eligible),
+          (PARTITION BY story ORDER BY manualTopic IS NULL,published,source,mid) category FROM ranked),
       grouped AS (SELECT themed.*,
           first_value(published) OVER w AS stamp,first_value(source) OVER w AS src,
-          first_value(mid) OVER w AS ident FROM themed CROSS JOIN pilot
-          WHERE (?='all' OR (?='selected' AND score>=threshold)
-             OR (?='missed' AND (score<threshold OR ad)))
+          first_value(mid) OVER w AS ident FROM themed
+          WHERE (?='all' OR (?='selected' AND picked AND
+                ((? IS NULL AND (? OR NOT done) AND (NOT ? OR (copyRank=1 AND (? OR NOT readGroup))))
+                OR (? IS NOT NULL AND copyRank>1 AND (leadSource,leadMid)=(?,?))))
+             OR (?='missed' AND (NOT picked OR ad)))
           WINDOW w AS (PARTITION BY story ORDER BY published,source,mid)) """
     # Collapse split topics before grouping and pagination for an already open ten-topic tab.
-    args = (mode, verified, verified, legacy, mode, mode, mode)
+    args = (trial,trial,mode,verified,verified,legacy,mode,mode,
+            None if not copies else 1,include_read,fold,include_read,
+            None if not copies else 1,*(copies or (None,None)),mode)
     return query, args
 
 
@@ -383,7 +445,8 @@ def series_topics(db, mode, verified, source, mids, *, legacy=False):
     return {"ok": True, "topicCounts": counts, "topics": topics}
 
 
-def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None, known=None):
+def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, counts=None, known=None,
+         *, include_read=False, copies=None, trial=None, fold=False, anchor=None):
     legacy = "military" not in order
     if mode in ("saved", "review"):
         aliases = {"military": "politics", "it": "tech"} if legacy else {}
@@ -428,13 +491,19 @@ def page(db, mode, category, after, limit=20, verified=None, order=TOPICS, count
             for r in rows[:limit]
         ], cursor
     # Order complete groups by their earliest eligible original before applying a cursor.
-    query, args = _grouped(mode, verified, legacy="military" not in order)
+    query, args = _grouped(mode, verified, legacy="military" not in order,include_read=include_read,
+                           copies=copies,trial=trial,fold=fold)
     if counts is not None:
         counts.update(
             db.execute(query + "SELECT category,count(*) FROM grouped GROUP BY category", args)
         )
     if len(after) == 3:
         after = (-1, *after)
+    if anchor:
+        row=db.execute(query+"""SELECT category,stamp,src,ident FROM grouped
+            WHERE source=? AND mid=? AND revision=?""",(*args,*anchor)).fetchone()
+        if row:
+            after=([*order,"pending"].index(row[0]),row[1],row[2],row[3]-1)
     # Filter already displayed originals only after topic counts and story order are fixed.
     skip = ""
     if known:

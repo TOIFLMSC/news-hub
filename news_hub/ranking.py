@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections import Counter
+import time
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,8 @@ from . import promotions
 from .topics import SEEDS
 
 VERSIONS = {"qwen": "97b0c614", "large": "5cf2132a", "bge": "5617a9f6"}
+INTEREST_LABELS = {"like", "dislike", "topic", "style"}
+TEACHING = {"help", "review"}
 
 
 def load_large(path):
@@ -135,28 +138,38 @@ class Cache:
         self.db.execute("DROP TABLE valid")
         self.db.commit()
 
-    def vectors(self, encoder, rows):
+    def vectors(self, encoder, rows, *, cached_only=False):
         found = {}
         missing = {}
+        inputs = []
         for row in rows:
-            key = row["key"]
+            text = row["body"].strip() or "Вложение без подписи"
+            # An album caption can change without advancing the maximum edit date.
+            # Bind the model field to the exact encoder input and keep the old
+            # three-column layout, so a rollback also treats new entries as misses.
+            digest = hashlib.sha256(text.encode("utf8")).hexdigest()
+            key = (row["key"], f"{encoder.version}:{digest}")
+            inputs.append(key)
             hit = self.db.execute(
-                "SELECT vector FROM vectors WHERE key=? AND model=?", (key, encoder.version)
+                "SELECT vector FROM vectors WHERE key=? AND model=?", key
             ).fetchone()
             if hit:
                 found[key] = np.frombuffer(hit[0], np.float32)
             else:
-                missing[key] = row["body"].strip() or "Вложение без подписи"
+                missing[key] = text
+        if missing and cached_only:
+            raise LookupError("comparison needs a cached vector")
         for i in range(0, len(missing), 64):
             keys = list(missing)[i : i + 64]
-            for key, v in zip(keys, encoder.encode([missing[k] for k in keys]), strict=True):
-                found[key] = v
-                self.db.execute(
-                    "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
-                    (key, encoder.version, v.tobytes()),
-                )
-            self.db.commit()
-        return np.stack([found[r["key"]] for r in rows])
+            vectors = encoder.encode([missing[k] for k in keys])
+            with self.db:
+                for key, v in zip(keys, vectors, strict=True):
+                    found[key] = v
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+                        (*key, v.tobytes()),
+                    )
+        return np.stack([found[key] for key in inputs])
 
 
 def form(row):
@@ -175,20 +188,50 @@ def features(rows, vectors):
     return np.column_stack((vectors, np.array([form(r) for r in rows], np.float32) * 0.20))
 
 
+def with_context(item):
+    context = item.get("context")
+    if not context:
+        return item
+    text = item["body"].strip()
+    for label, field in (("В ответ на", "parent"), ("На фото", "summary")):
+        extra = context.get(field, "").strip()
+        if extra and extra.casefold() not in text.casefold():
+            text += f"\n{label}: {extra}"
+    return dict(item, body=text.strip()) if text != item["body"].strip() else item
+
+
+def fit_logistic(x, y, weights):
+    """Both profiles share the same class balancing and ridge regularization."""
+    w = np.zeros(x.shape[1], np.float32)
+    weight = weights.copy()
+    for sign in (-1, 1):
+        mask = y == sign
+        weight[mask] /= 2 * weight[mask].sum()
+    for _ in range(90):
+        w += 2 * (x.T @ (weight * y / (1 + np.exp(np.clip(y * (x @ w), -30, 30)))) - 0.025 * w)
+    return w
+
+
 class Profile:
     def __init__(self, examples, vectors):
-        self.examples = [r for r in examples if r["label"] != "repeat" and r["body"].strip()]
+        keep = [
+            i
+            for i, r in enumerate(examples)
+            if r.get("label") in INTEREST_LABELS and r["body"].strip()
+        ]
+        self.examples = [examples[i] for i in keep]
+        self.by_identity = defaultdict(set)
+        for i, row in enumerate(self.examples):
+            self.by_identity["key", row["key"]].add(i)
+            if row.get("origin"):
+                self.by_identity["origin", row["origin"]].add(i)
+            if row.get("feedbackOrigin") in TEACHING and row.get("fact"):
+                self.by_identity["fact", row["fact"]].add(i)
         self.mode = "cold"
         self.coefficients = None
         if not self.examples:
             return
-        self.v = np.stack(
-            [
-                v
-                for r, v in zip(examples, vectors, strict=True)
-                if r["label"] != "repeat" and r["body"].strip()
-            ]
-        )
+        self.v = np.stack([vectors[i] for i in keep])
         self.y = np.array([1 if r["label"] == "like" else -1 for r in self.examples], np.float32)
         self.weight = np.array(
             [{"style": 0.25, "dislike": 0.6}.get(r["label"], 1) for r in self.examples], np.float32
@@ -202,17 +245,21 @@ class Profile:
         if min(sum(self.y > 0), sum(self.y < 0)) >= 4 and len(self.y) >= 12:
             self.mode = "logistic"
             x = features(self.examples, self.v)
-            w = np.zeros(x.shape[1], np.float32)
-            weight = self.weight.copy()
-            for sign in (-1, 1):
-                mask = self.y == sign
-                weight[mask] /= 2 * weight[mask].sum()
-            for _ in range(90):
-                w += 2 * (
-                    x.T @ (weight * self.y / (1 + np.exp(np.clip(self.y * (x @ w), -30, 30))))
-                    - 0.025 * w
-                )
-            self.coefficients = w
+            self.coefficients = fit_logistic(x, self.y, self.weight)
+
+    def exclusions(self, item):
+        own = self.by_identity.get(("key", item["key"]), set()) | self.by_identity.get(
+            ("origin", item.get("origin")), set()
+        )
+        facts = {item.get("fact")} | {self.examples[i].get("fact") for i in own}
+        for fact in facts:
+            own.update(self.by_identity.get(("fact", fact), ()))
+        return own
+
+    def without(self, excluded):
+        """Refit before scoring, including the channel, format and regression terms."""
+        keep = [i for i in range(len(self.examples)) if i not in excluded]
+        return Profile([self.examples[i] for i in keep], self.v[keep])
 
     def score(self, rows, v):
         if self.mode == "cold":
@@ -287,10 +334,16 @@ class Ranker:
         self.encoder = encoder
         self.cache = cache
         self.stories = Stories()
+        self.examples = examples
+        self.shadow = None
+        self.deferred_at = None
         self.topic_evidence = {}
         self.categories = encoder.encode([text for group in SEEDS.values() for text in group])
-        interest = [r for r in examples if r.get("label") and r["label"] != "ad"]
+        interest = [r for r in examples if r.get("label") in INTEREST_LABELS]
         self.profile = Profile(interest, cache.vectors(encoder, interest) if interest else [])
+        self.identity_dependent = any(
+            r.get("origin") or r.get("feedbackOrigin") in TEACHING for r in self.profile.examples
+        )
         self.promo_vectors = []
         for group in (
             [r for r in examples if r.get("label") == "ad"],
@@ -312,17 +365,35 @@ class Ranker:
                 self.families.append((pair, cache.vectors(encoder, rows)))
         digest = hashlib.sha256()
         for r in sorted(examples, key=lambda r: r["key"]):
+            label = r.get("label")
+            if label == "seen":
+                if not (r.get("topic") or r.get("broadTopic") or r.get("notAd")):
+                    continue
+                label = None
             digest.update(
                 json.dumps(
                     [
                         r["key"],
-                        r.get("label"),
+                        label,
                         r.get("topic"),
                         r.get("broadTopic"),
                         bool(r.get("notAd")),
                     ]
                 ).encode()
             )
+            if label in INTEREST_LABELS and (
+                r.get("origin") or r.get("feedbackOrigin") in TEACHING or r.get("ratedAt")
+            ):
+                digest.update(
+                    json.dumps(
+                        [
+                            r.get("origin"),
+                            r.get("fact"),
+                            r.get("feedbackOrigin"),
+                            r.get("ratedAt", 0),
+                        ]
+                    ).encode()
+                )
         self.model = f"{encoder.version}-{self.profile.mode}-t5-{digest.hexdigest()[:12]}"
 
     def topic_scores(self, vectors):
@@ -361,42 +432,95 @@ class Ranker:
                 own[tuple(SEEDS).index("military")] += 0.19
         return tuple(SEEDS)[own.argmax()]
 
+    def compare(self, item, row, vector, original, score, cached_vectors):
+        at = item["shadowAt"]
+        if type(at) is not int or at <= 0 or at == self.deferred_at:
+            return None
+        started = time.perf_counter()
+        try:
+            from .ranking_v2 import Shadow, limited_blas
+
+            with limited_blas(self.encoder):
+                if self.shadow is None or self.shadow.at != at:
+                    self.shadow = None
+                    self.shadow = Shadow(self, at, original)
+                if cached_vectors is not None:
+                    context = item.get("context") or {}
+                    chars = (
+                        len(item["body"])
+                        + len(context.get("parent", ""))
+                        + len(context.get("summary", ""))
+                    )
+                    self.shadow.budget.check(chars * 64)
+                    row = with_context(item)
+                    if row is not item:
+                        vector = cached_vectors.get(row["body"])
+                result = self.shadow.score(item, row, vector, original, score)
+            result["evalMs"] = max(0.0, (time.perf_counter() - started) * 1000)
+            return result
+        except MemoryError:
+            self.shadow = None
+            self.deferred_at = at
+            return None
+        except (
+            ArithmeticError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            sqlite3.Error,
+        ):
+            # Optional diagnostics must never block publication of the working score.
+            return None
+
     def predict(self, items):
         v = self.cache.vectors(self.encoder, items)
         scoring_rows = list(items)
         scoring_vectors = v
         # Keep moderation, clustering, feedback and persistent embeddings based on
         # the original. Only the interest profile gets transient visual evidence.
-        richer = []
         positions = []
+        cached = set()
         fresh = []
+        protected = {}
         scores = np.empty(len(items))
         for i, item in enumerate(items):
             context = item.get("context")
             previous = (context or {}).get("rating")
-            if previous and previous[0] == self.model:
+            exclusions = self.profile.exclusions(item)
+            if exclusions:
+                protected[i] = exclusions
+            # A legacy rating does not bind the candidate's fact or exclusion set.
+            if (
+                previous
+                and previous[0] == self.model
+                and not exclusions
+                and not self.identity_dependent
+            ):
                 scores[i] = previous[1]
+                if "shadowAt" in item:
+                    cached.add(i)
                 continue
             fresh.append(i)
-            if not context:
-                continue
-            text = item["body"].strip()
-            for label, field in (("В ответ на", "parent"), ("На фото", "summary")):
-                extra = context[field].strip()
-                if extra and extra.casefold() not in text.casefold():
-                    text += f"\n{label}: {extra}"
-            if text != item["body"].strip():
-                richer.append(dict(item, body=text.strip()))
+            scoring_rows[i] = with_context(item)
+            if scoring_rows[i] is not item:
                 positions.append(i)
-        if richer:
+        if positions:
             scoring_vectors = v.copy()
-            scoring_vectors[positions] = self.encoder.encode([row["body"] for row in richer])
-            for pos, row in zip(positions, richer, strict=True):
-                scoring_rows[pos] = row
-        if fresh:
-            scores[fresh] = self.profile.score(
-                [scoring_rows[i] for i in fresh], scoring_vectors[fresh]
+            texts = [scoring_rows[pos]["body"] for pos in positions]
+            scoring_vectors[positions] = self.encoder.encode(texts)
+            vectors = dict(zip(texts, scoring_vectors[positions], strict=True))
+        else:
+            vectors = {}
+        ordinary = [i for i in fresh if i not in protected]
+        if ordinary:
+            scores[ordinary] = self.profile.score(
+                [scoring_rows[i] for i in ordinary], scoring_vectors[ordinary]
             )
+        for i, exclusions in protected.items():
+            profile = self.profile.without(exclusions)
+            scores[i] = profile.score([scoring_rows[i]], scoring_vectors[i : i + 1])[0]
         # Only need local topic evidence for a fallback, or for its possible parent.
         topics = (
             self.topic_scores(v)
@@ -411,7 +535,7 @@ class Ranker:
             neutral = not r["body"].strip()
             ad = bool(not neutral and promotions.classify(r["body"], positive[i], negative[i]))
             external = r.get("context")
-            if external and external["category"]:
+            if external and external.get("category"):
                 category = external["category"]
                 if not neutral and not ad:
                     # A later batch may contain a declined reply. Delay local
@@ -429,7 +553,7 @@ class Ranker:
                 category = tuple(SEEDS)[topics[i].argmax()]
             else:
                 category = self.reply_topic(r, topics[i])
-            yield {
+            result = {
                 "lease": r["lease"],
                 "score": 0.5 if neutral and i in fresh and i not in positions else float(scores[i]),
                 "category": category,
@@ -437,3 +561,15 @@ class Ranker:
                 "event": r["key"] if ad else self.stories.add(r, v[i]),
                 "model": self.model,
             }
+            if "shadowAt" in r:
+                comparison = self.compare(
+                    r,
+                    scoring_rows[i],
+                    scoring_vectors[i],
+                    v[i],
+                    result["score"],
+                    vectors if i in cached else None,
+                )
+                if comparison is not None:
+                    result["shadow"] = comparison
+            yield result

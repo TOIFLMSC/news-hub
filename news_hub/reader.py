@@ -12,7 +12,7 @@ from heapq import nlargest
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from . import albums, interactions, pilot, rich, source_health, store
+from . import albums, experiment, feed_state, interactions, pilot, rich, source_health, store
 from .channel_access import can_analyze, can_export, can_process, track_private
 from .dialogs import Dialogs, forum_id, topic_summary
 from .forum_reads import ForumReads, published
@@ -240,13 +240,15 @@ def original(db, parts, *, protected=False):
             "DELETE FROM posts WHERE source=? AND mid=? AND seen=0",
             [(src, p["id"]) for p in parts[:-1]],
         )
+    text = combined(parts)
+    revision = max(p.get("edit_date") or p["date"] for p in parts)
     store.ingest(
         db,
         str(m["chat_id"]),
         m["id"],
         parts[0]["date"],
-        combined(parts),
-        max(p.get("edit_date") or p["date"] for p in parts),
+        text,
+        revision,
         kind="channel",
     )
     track_private(db, parts, protected=protected)
@@ -254,7 +256,10 @@ def original(db, parts, *, protected=False):
         "INSERT OR REPLACE INTO tags VALUES(?,?,?)",
         (src, m["id"], int(m["content"]["@type"] != "messageText")),
     )
+    feed_state.current(db, src, m["id"], revision, interactions.message_stamp(parts), body=text)
+    experiment.identify(db, parts)
     remember_reply(db, parts)
+    db.execute("DELETE FROM album_parts WHERE (source,mid)=(?,?)", (src, m["id"]))
     if albums.key(m):
         db.executemany(
             "INSERT OR REPLACE INTO album_parts VALUES(?,?,?)",
@@ -882,6 +887,7 @@ class Reader:
                         self.invalidate_scan(cid)
                         self.due[cid] = 0
             keys = [(src, mid) for mid in affected]
+            feed_state.forget(db, keys)
             graded = db.executemany("DELETE FROM ratings WHERE source=? AND mid=?", keys).rowcount
             corrected |= self.clear_annotations(db, keys)
             db.executemany("DELETE FROM posts WHERE source=? AND mid=?", keys)
@@ -1461,7 +1467,7 @@ class Reader:
         if not published(m, cid) or m["id"] != mid:
             raise TelegramError(403)
         parts = await self.parts(m)
-        if proof != self.content_versions.get(cid, 0) and not impression:
+        if proof != self.content_versions.get(cid, 0) and not (impression and impression.stamp):
             raise TelegramError(409)
         if any(x.get("can_be_saved") is False for x in parts):
             await self.confirm_visibility(cid)
@@ -1469,21 +1475,41 @@ class Reader:
             x["chat_id"] == cid and can_process(self, x) for x in parts
         ):
             raise TelegramError(403)
-        if impression:
+        if impression and impression.stamp:
             from .feed_reads import verify
 
             verify(self, cid, impression, parts, version, epoch)
+        elif (impression and impression.revision is not None
+              and impression.revision != max(p.get("edit_date") or p["date"] for p in parts)):
+            feed_state.conflict()
         with store.transaction(self.path) as db:
             if not store.room(db, self.path):
                 raise TelegramError(507)
+            if impression and impression.mode:
+                from .feed_reads import members
+
+                _, row, _, replay = feed_state.validate(db, impression)
+                if replay:
+                    return feed_state.apply(db, impression, self)
+                if row["present"] and members(db, str(cid), mid) != [p["id"] for p in parts]:
+                    feed_state.conflict()
+                boundary = self.chats[cid].get("boundary") or 0
+                if mid <= boundary:
+                    if impression.mode != "saved" and label in ("seen", "exposed", "unread"):
+                        feed_state.conflict()
+                    store.read_to(db, str(cid), boundary)
+                if mid <= max(boundary, row["read_until"] or 0) and label in (*store.LABELS, "remove"):
+                    # The inbox may already have compacted the card or its album.
+                    # Rebuild only from the freshly verified original, below the boundary.
+                    original(db, parts, protected=self.chats[cid].get("protected", False))
+                    store.mark(db, str(cid), mid)
+                return feed_state.apply(db, impression, self)
             if chat.get("last_read_inbox_message_id") is not None:
                 store.read_to(db, str(cid), chat["last_read_inbox_message_id"])
             original(db, parts, protected=self.chats[cid].get("protected", False))
-            if impression and label == "like":
-                from .feed_reads import record
-
-                record(db, self, impression)
-            store.rate(db, str(cid), mid, label)
+            feed_state.manual(db, str(cid), mid, label,
+                              revision=impression.revision if impression else None,
+                              stamp=impression.stamp if impression else None)
         self.active.add(cid)
         self.due[cid] = 0
 
@@ -1685,7 +1711,7 @@ class Reader:
             if semantic and len(fresh) >= 16:
                 break
             processed += 1
-            key = pilot.token(r["source"], r["mid"], r["revision"])
+            key = pilot.identity(r)["key"]
             if r["context_stamp"]:
                 key = pilot.token(key, r["context_stamp"])
             cid = int(r["source"])
@@ -1734,6 +1760,10 @@ class Reader:
                     ):
                         edited[key] = r, [p["id"] for p in parts], bool(albums.key(m))
                 elif revision == r["revision"]:
+                    if r["vote_stamp"] and (
+                        interactions.message_stamp(parts) != r["vote_stamp"]
+                    ):
+                        continue
                     text = combined(parts)
                     if r["context_stamp"]:
                         if not self.cloud or interactions.message_stamp(parts) != r["context_stamp"]:

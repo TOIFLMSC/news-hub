@@ -59,6 +59,17 @@ class ApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def confirm(self, mid, label="seen"):
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=1 WHERE id='a'")
+            store._enqueue(db, "a")
+        card = next(c for c in self.request("/api/timeline", self.ui)["items"]
+                    if int(c["mid"]) == mid)
+        return self.request("/api/decision", self.ui, payload={
+            "source": card["source"], "mid": mid, "label": label, "mode": "all",
+            "revision": card["revision"], "stamp": card["menuStamp"], "proof": card["proof"],
+        })
+
     def test_browser_grant(self):
         self.request("/api/ticket", self.worker, 401, {})
         grant = self.request("/api/ticket", self.ui, payload={})
@@ -67,6 +78,51 @@ class ApiTest(unittest.TestCase):
         self.request("/api/ticket", session, 401, {})
         self.request("/worker/claim", session, 401, {})
         self.assertEqual(self.request("/api/auth", session)["state"], "disabled")
+
+    def test_feed_proof_is_bound_to_session_mode_and_current_vote(self):
+        grant = self.request("/api/ticket", self.ui, payload={})
+        session = self.request("/session", payload=grant)["session"]
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=1")
+            store._enqueue(db, "a")
+        card = self.request("/api/timeline", session)["items"][0]
+        body = {
+            "source": "a", "mid": card["mid"], "revision": card["revision"],
+            "proof": card["proof"], "stamp": card["menuStamp"], "mode": "all", "label": "topic",
+        }
+        url = "/api/decision"
+        self.request(url, self.worker, 401, body)
+        self.request(url, self.ui, 409, body)
+        self.request(url, session, 409, dict(body, mode="selected"))
+        self.request(url, session, 409, dict(body, proof=None))
+        self.request(url, session, 409, dict(body, proof=None, mode=None, label="seen"))
+        self.request(url, session, payload=body)
+        self.request(url, session, payload=body)
+        self.request("/api/feed/enter", session, payload={"mode": "review"})
+        self.request(url, session, 409, dict(body, label="seen"))
+        with store.transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_actions").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT label FROM ratings").fetchone()[0], "topic")
+            self.assertFalse(db.execute("SELECT 1 FROM posts WHERE seen").fetchone())
+
+    def test_legacy_vote_replaces_teaching_metadata_without_reading(self):
+        from news_hub import feed_state, pilot
+
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE sources SET active=1")
+            store._enqueue(db, "a")
+            self.assertTrue(feed_state.teach(db, "a", 2, 1, "like", "help"))
+        body = {"source": "a", "mid": 2, "label": "topic"}
+        self.request("/api/decision", self.ui, payload=body)
+        self.request("/api/decision", self.ui, 409, dict(body, label="seen"))
+        self.request("/api/decision", self.ui, 409, dict(body, revision=7))
+        with store.transaction(self.path) as db:
+            row, = pilot.examples(db, True, 0)
+            self.assertEqual((row["label"], row["feedback_origin"], row["seen"]),
+                             ("topic", "chat", 0))
+            self.assertTrue(row["vote_time"])
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 2)
+            self.assertFalse(db.execute("SELECT 1 FROM feed_reads").fetchone())
 
     def test_categorization_rejects_worker_and_missing_module(self):
         url = "/api/settings/categorization"
@@ -122,7 +178,7 @@ class ApiTest(unittest.TestCase):
         def send(items, code=200):
             return self.request("/api/pilot/topic", self.ui, code, {"items": items})
 
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 2, "label": "like"})
+        self.confirm(2, "like")
         card = {"source": "a", "mid": "3", "revision": 1, "category": "ai"}
         send([dict(card, category="bad")], 422)
         send([card, dict(card, revision=8)], 409)
@@ -133,7 +189,7 @@ class ApiTest(unittest.TestCase):
         send([card])
         page = self.request("/api/timeline?category=ai", self.ui)
         self.assertEqual(page["items"][0]["manualTopic"], "ai")
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        self.confirm(3)
         send([dict(card, category="games")])
         status = self.request("/api/pilot", self.ui)
         send([dict(card, category="games")])
@@ -160,6 +216,7 @@ class ApiTest(unittest.TestCase):
 
     def test_ads_are_reversible_and_independent_of_interest(self):
         decide = "/api/decision"
+        self.confirm(2)
         self.request(decide, self.ui, payload={"source": "a", "mid": 2, "label": "ad"})
 
         def call(method, data):
@@ -232,7 +289,7 @@ class ApiTest(unittest.TestCase):
     def test_semantic_worker_endpoints(self):
         self.request("/api/pilot", self.worker, 401)
         self.request("/worker/v2/pulse", self.ui, 401, {})
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 2, "label": "like"})
+        self.confirm(2, "like")
 
         def call(method, data):
             return self.request("/worker/v2/" + method, self.worker, payload=data)
@@ -265,7 +322,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(early["items"][0]["mid"], "3")
         self.assertNotIn("score", self.request("/api/timeline?mode=review", self.ui)["items"][0])
         self.request("/api/pilot/bookmark?source=a&mid=3&save=true", self.ui, payload={})
-        self.request("/api/decision", self.ui, payload={"source": "a", "mid": 3, "label": "seen"})
+        self.confirm(3)
         self.assertFalse(self.request("/api/timeline", self.ui)["items"])
         for view in ["review", "saved"]:
             self.assertEqual(
@@ -283,8 +340,7 @@ class ApiTest(unittest.TestCase):
         self.request("/api/status", self.worker, 401)
         self.request("/worker/claim", self.ui, 401, {})
         self.request("/api/status", self.ui, 403, Origin="https://example.org")
-        decision = {"source": "a", "mid": 2, "label": "like"}
-        status = self.request("/api/decision", self.ui, payload=decision)
+        status = self.confirm(2, "like")
         self.assertEqual(status["queued"], 1)
         batch = worker.post(self.port, self.worker, "/worker/claim", {})
         results = list(worker.predict(batch))
@@ -292,5 +348,5 @@ class ApiTest(unittest.TestCase):
             reply = worker.post(self.port, self.worker, "/worker/results", results)
             self.assertEqual(reply["accepted"], accepted)
         self.assertEqual([p["mid"] for p in self.request("/api/feed", self.ui)], ["3"])
-        self.request("/api/decision", self.ui, payload={**decision, "mid": 3, "label": "seen"})
+        self.confirm(3)
         self.assertEqual(self.request("/api/feed", self.ui), [])

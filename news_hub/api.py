@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager, closing
 from typing import Literal
 from weakref import WeakValueDictionary
@@ -12,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import categorization, cloud, feed_reads, recommendations, source_health, store
+from . import categorization, cloud, feed_state, pilot, recommendations, source_health, store
 from .channel_access import can_analyze, can_process
 from .http_reader import PUBLIC, Access, register
 from .reader import Reader, window_id
@@ -26,11 +27,21 @@ class Result(BaseModel):
 
 
 class Decision(BaseModel):
-    source: str
-    mid: int
-    label: Literal["like", "dislike", "topic", "repeat", "style", "ad", "remove", "seen"]
+    source: str = Field(min_length=1, max_length=80)
+    mid: int = Field(gt=0, lt=2**63)
+    label: Literal[
+        "like", "dislike", "topic", "repeat", "style", "ad", "remove", "seen", "exposed", "unread"
+    ]
     revision: int | None = Field(default=None, ge=0, lt=2**63)
     stamp: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    mode: Literal["all", "selected", "missed", "saved"] | None = None
+    proof: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    actionId: str | None = Field(default=None, min_length=1, max_length=128)
+    hint: bool = False
+
+
+class FeedMode(BaseModel):
+    mode: Literal["all", "selected", "missed", "saved", "chat", "review", "help"]
 
 
 def create_app(path, revision, telegram=None):
@@ -105,11 +116,20 @@ def create_app(path, revision, telegram=None):
                 and not (route.startswith("/api/auth") or route in ("/api/ticket", "/api/status"))
             ):
                 return JSONResponse({"detail": "not linked"}, 409)
-        context = window_id.set(request.scope.get("hub_window", "local"))
+        window = request.scope.get("hub_window")
+        if not window and route not in PUBLIC:
+            window = pilot.token("local", auth)
+        context = window_id.set(window or "local")
+        guard = feed_state.authorized.set(lambda: (
+            any(w.key == window and w.until > time.monotonic() and not w.sleeping
+                for w in portal.windows.values())
+            if "hub_window" in request.scope and portal else master or access.valid(session)
+        ) if route not in PUBLIC else None)
         try:
             response = await call_next(request)
         finally:
             window_id.reset(context)
+            feed_state.authorized.reset(guard)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -204,6 +224,12 @@ def create_app(path, revision, telegram=None):
 
     decision_locks = WeakValueDictionary()
 
+    @app.post("/api/feed/enter")
+    async def enter_feed(item: FeedMode):
+        with store.transaction(path) as db:
+            feed_state.enter(db, item.mode, reset=True)
+        return {"ok": True}
+
     @app.post("/api/decision")
     async def decide(item: Decision):
         # A later vote or removal must wait for the earlier Telegram lookup and
@@ -214,26 +240,26 @@ def create_app(path, revision, telegram=None):
 
     async def apply_decision(item: Decision):
         try:
-            if tg and item.label not in ("remove", "seen"):
+            if item.mode:
+                with store.transaction(path) as db:
+                    if feed_state.validate(db, item)[-1]:
+                        return feed_state.apply(db, item, None)
+                if tg:
+                    return await tg.reader_state.decide(
+                        int(item.source), item.mid, item.label, impression=item
+                    )
+                with store.transaction(path) as db:
+                    return feed_state.apply(db, item, None)
+            if item.proof or item.label in ("seen", "unread", "exposed"):
+                feed_state.conflict()
+            if tg:
                 await tg.reader_state.decide(
-                    int(item.source), item.mid, item.label, impression=item if item.stamp else None
+                    int(item.source), item.mid, item.label, impression=item
                 )
                 return status()
             with store.transaction(path) as db:
-                if item.label == "seen":
-                    if tg and item.revision is not None:
-                        # A delayed view may arrive after a newer inbox update compacted the row.
-                        if db.execute(
-                            "SELECT 1 FROM sources WHERE id=? AND active AND read_until>=?",
-                            (item.source, item.mid),
-                        ).fetchone():
-                            return store.status(db)
-                        feed_reads.record(db, tg.reader_state, item)
-                    store.mark(db, item.source, item.mid)
-                else:
-                    store.rate(
-                        db, item.source, item.mid, None if item.label == "remove" else item.label
-                    )
+                feed_state.manual(db, item.source, item.mid, item.label,
+                                  revision=item.revision, stamp=item.stamp)
                 return store.status(db)
         except KeyError:
             raise HTTPException(404, "original unavailable") from None

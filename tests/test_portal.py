@@ -415,8 +415,13 @@ class AccessTests(unittest.TestCase):
         self.start()
         a, _ = self.unlock(self.codes[1])
         with store.transaction(self.path) as db:
+            store.read_to(db,"42",0)
+            db.execute("UPDATE sources SET active=1 WHERE id='42'")
             for mid in (1, 2):
                 store.ingest(db, "42", mid, 1, "fixture", 1, kind="channel")
+        self.request("/api/decision",409,{"source":"42","mid":1,"label":"seen"},**a)
+        _, payload = self.request("/api/timeline", **a)
+        cards = {int(m["mid"]):m for m in json.loads(payload)["items"]}
         private = self.portal.private
         ready, release = threading.Event(), threading.Event()
         received = []
@@ -436,7 +441,8 @@ class AccessTests(unittest.TestCase):
         with ThreadPoolExecutor(3) as pool:
             writes = [
                 pool.submit(self.request, "/api/decision", body={
-                    "source": "42", "mid": mid, "label": label
+                    "source": "42", "mid": mid, "label": label, "mode":"all",
+                    "proof":cards[mid]["proof"],"stamp":cards[mid]["menuStamp"],"revision":1
                 }, **a)
                 for mid, label in ((1, "seen"), (2, "like"))
             ]
