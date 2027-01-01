@@ -259,9 +259,12 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
 
     async def test_trial_snapshot_and_mode(self):
         with patch.object(feed_pilot, "study", return_value={"ready": True}):
-            for expected in ["all", "A", "B"]:
+            for i, expected in enumerate(["all", "A", "B"]):
                 with store.transaction(self.path) as db:
-                    feed_pilot.start_trial(db, None, int(time.time()))
+                    db.execute("UPDATE feed_plan SET trial_after=0")
+                    start = int(time.time()) + 2 * i
+                    db.execute("UPDATE feed_arrivals SET arrived=?", (start,))
+                    feed_pilot.start_trial(db, None, start)
                     t = feed_pilot.latest(db)
                     self.assertEqual(t["arm"], expected)
                 mode = "all" if expected == "all" else "selected"
@@ -354,6 +357,8 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
         with store.transaction(self.path) as db:
             with patch.object(feed_pilot, "study", return_value={"ready": True}):
                 now = int(time.time())
+                db.execute("UPDATE feed_plan SET trial_after=0")
+                db.execute("UPDATE feed_arrivals SET arrived=?", (now - 61,))
                 feed_pilot.start_trial(db, None, now - 60)
             t = feed_pilot.latest(db)
             ref = SimpleNamespace(source="17", mid=1, revision=1)
@@ -451,15 +456,53 @@ class FeedExperiment(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE feed_first SET details=json_set(details,'$.eligible',0) WHERE mid=2")
             self.assertTrue(feed_pilot.study(db, now)["ready"])
             self.assertEqual(feed_pilot.study(db, now)["fallback"], 1)
+            self.assertTrue(feed_pilot.report(db, None)["canStart"])
+            admitted = feed_pilot.plan(db)["trial_after"]
+            db.execute("DELETE FROM feed_scores WHERE mid=27")
+            with self.assertRaises(HTTPException):
+                feed_pilot.start_trial(db, None, admitted)
+            db.execute("UPDATE feed_arrivals SET arrived=? WHERE mid=25", (admitted + 1,))
             db.execute("UPDATE jobs SET score=.8 WHERE mid=25")
             db.execute(
                 "UPDATE feed_scores SET details=json_set(details,'$.eligible',0,'$.b',.1) WHERE mid=25"
             )
             with patch.object(feed_pilot, "ARMS", ("B",)):
-                feed_pilot.start_trial(db, None, now)
+                feed_pilot.start_trial(db, None, admitted + 2)
+            self.assertEqual(feed_pilot.latest(db)["total"], 1)
             self.assertEqual(
                 tuple(db.execute("SELECT score,chosen FROM feed_cohort WHERE mid=25").fetchone()),
                 (0.8, 1),
             )
             db.execute("UPDATE feed_first SET details=json_set(details,'$.eligible',0)")
             self.assertFalse(feed_pilot.study(db, now)["ready"])
+
+    def test_new_threshold_starts_separate_cycle(self):
+        with store.transaction(self.path) as db:
+            db.execute("UPDATE feed_plan SET started=unixepoch()-15*86400,trial_after=1")
+            store.rate(db, "17", 1, "like", preserve=True)
+            experiment.prepare(db)
+            self.assertEqual(
+                db.execute("SELECT label FROM feed_baseline WHERE mid=1").fetchone()[0], "like"
+            )
+            for n, arm in enumerate(feed_pilot.ARMS):
+                db.execute(
+                    """INSERT INTO feed_trials
+                  (id,sequence,arm,started,total,media,sources,finished,seconds,responded,remaining,external)
+                  VALUES(?,?,?,unixepoch(),50,10,'same',1,?,1,0,0)""",
+                    (str(n), n, arm, 50 if arm == "B" else 100),
+                )
+            self.assertEqual(feed_pilot.report(db, None)["timing"]["count"], 6)
+            with self.assertRaises(HTTPException):
+                feed_pilot.threshold(db, 0.6)
+            feed_pilot.control(db, feed_pilot.Control(action="rollback"), None)
+            store.rate(db, "17", 1, "dislike", preserve=True)
+            feed_pilot.threshold(db, 0.6)
+            feed_pilot.control(db, feed_pilot.Control(action="resume"), None)
+            self.assertIsNone(feed_pilot.latest(db))
+            self.assertIsNone(feed_pilot.plan(db)["trial_after"])
+            self.assertEqual(feed_pilot.report(db, None)["timing"]["count"], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM feed_trials").fetchone()[0], 18)
+            experiment.prepare(db)
+            self.assertEqual(
+                db.execute("SELECT label FROM feed_baseline WHERE mid=1").fetchone()[0], "dislike"
+            )

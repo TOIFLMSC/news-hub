@@ -66,6 +66,62 @@ class RankingV2Tests(unittest.TestCase):
         result = next(self.ranker(examples).predict([candidate(**extra)]))
         return json.loads(json.dumps(result, allow_nan=False))["shadow"]
 
+    def test_album_caption_change_same_key_invalidates_vector_once(self):
+        worker = self.ranker([example("training", "like", "target")])
+        first = candidate("album-key", "target")
+        changed = {**first, "body": "far"}
+        before = next(worker.predict([first]))
+        after = next(worker.predict([changed]))
+        repeated = next(worker.predict([changed]))
+        self.assertGreater(before["score"], 0.5)
+        self.assertGreater(before["shadow"]["b"], 0.5)
+        self.assertEqual(after["score"], 0.5)
+        self.assertEqual(after["shadow"]["b"], 0.5)
+        self.assertEqual(repeated["score"], after["score"])
+        self.assertEqual(repeated["shadow"]["b"], after["shadow"]["b"])
+        self.assertEqual(worker.encoder.calls.count(["far"]), 1)
+        with self.assertRaises(LookupError):
+            worker.cache.vectors(worker.encoder, [first], cached_only=True)
+        self.assertEqual(worker.encoder.calls.count(["target"]), 2)
+
+    def test_legacy_cache_rebuilt_and_rollback_keeps_three_columns(self):
+        worker = self.ranker([])
+        cache = worker.cache
+        encoder = worker.encoder
+        item = candidate("album-key", "far")
+        old_vector = np.array([1.0, 0.0], dtype=np.float32).tobytes()
+        cache.db.execute(
+            "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+            (item["key"], encoder.version, old_vector),
+        )
+        with self.assertRaises(LookupError):
+            cache.vectors(encoder, [item], cached_only=True)
+        current = cache.vectors(encoder, [item])
+        self.assertEqual(current.tolist(), [[0.0, 1.0]])
+        self.assertEqual(encoder.calls.count(["far"]), 1)
+        # Older readers check equality with the plain version and write three fields.
+        self.assertIsNone(
+            cache.db.execute(
+                "SELECT vector FROM vectors WHERE key=? AND model=?", (item["key"], encoder.version)
+            ).fetchone()
+        )
+        cache.db.execute(
+            "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+            (item["key"], encoder.version, old_vector),
+        )
+        self.assertEqual(cache.vectors(encoder, [item]).tolist(), [[0.0, 1.0]])
+        self.assertEqual(encoder.calls.count(["far"]), 2)
+        cache.prune([item["key"]])
+        self.assertEqual(cache.vectors(encoder, [item], cached_only=True).tolist(), [[0.0, 1.0]])
+
+    def test_same_key_different_inputs_in_one_batch(self):
+        worker = self.ranker([])
+        one = candidate("album", "target")
+        two = candidate("album", "far")
+        vectors = worker.cache.vectors(worker.encoder, [one, two, one])
+        self.assertEqual(vectors.tolist(), [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+        self.assertEqual(worker.encoder.calls[-1], ["target", "far"])
+
     def test_legacy_and_shadow_share_embeddings_and_preserve_results(self):
         rows = balanced(12)
         item = candidate(context={"category": "it", "parent": "reply", "summary": "photo"})
@@ -373,12 +429,18 @@ class RankingV2Tests(unittest.TestCase):
         controller.limit.return_value.__exit__.assert_called_once()
         self.assertIsNone(worker.shadow)
 
-    def test_missing_model_vectors_do_not_trigger_extra_inference(self):
-        worker = self.ranker([example("old", None, "target", frozenLabel="like")])
+    def test_stamped_repeat_without_vector_omits_only_frozen_baseline(self):
+        old = example("old-stamp", "like", "target", origin="original", fact="fact")
+        repeat = dict(old, key="new-stamp", label="repeat", frozenLabel="like", frozenOrigin="all")
+        rows = balanced(12)
+        rows[0]["frozenLabel"] = "topic"
+        worker = self.ranker([*rows, repeat])
         item = candidate()
+        worker.cache.vectors(Encoder(), [old, item])
         plain = dict(item)
         del plain["shadowAt"]
         expected = next(worker.predict([plain]))
+        control = self.score(rows)
         # No real encoder is constructed, even for the desktop-only branch.
         encoder = Mock(spec=ModelEncoder, version=worker.encoder.version)
         worker.encoder = encoder
@@ -386,12 +448,39 @@ class RankingV2Tests(unittest.TestCase):
         controller.info.return_value = [{"user_api": "blas", "num_threads": 2}]
         controller.limit.return_value = unittest.mock.MagicMock()
         with patch.object(ranking_v2, "blas", controller):
+            for _ in range(2):
+                result = next(worker.predict([item]))
+                shadow = result.pop("shadow")
+                self.assertEqual(result, expected)
+                self.assertIsNone(shadow["a0"])
+                self.assertEqual(shadow["b"], control["b"])
+                self.assertTrue(shadow["eligible"])
+            worker.cache.vectors(Encoder(), [repeat])
+            result = next(worker.predict([candidate(shadowAt=NOW + 1)]))
+            encoder.encode.assert_not_called()
+        self.assertEqual(
+            result["shadow"]["a0"], self.score([rows[0], old | {"frozenLabel": "like"}])["a0"]
+        )
+
+    def test_missing_current_vector_omits_shadow_without_extra_inference(self):
+        row = example("current", "like", "target", frozenLabel="like")
+        worker = self.ranker([row])
+        item = candidate()
+        plain = dict(item)
+        del plain["shadowAt"]
+        expected = next(worker.predict([plain]))
+        worker.cache.db.execute("DELETE FROM vectors WHERE key=?", (row["key"],))
+        worker.encoder = Mock(spec=ModelEncoder, version=worker.encoder.version)
+        controller = Mock()
+        controller.info.return_value = [{"user_api": "blas", "num_threads": 2}]
+        controller.limit.return_value = unittest.mock.MagicMock()
+        # Simulate a missing vector in the comparison's in-memory input as well.
+        with (
+            patch.object(ranking_v2, "blas", controller),
+            patch.object(worker.profile, "examples", []),
+        ):
             self.assertEqual(next(worker.predict([item])), expected)
-            encoder.encode.assert_not_called()
-            worker.cache.vectors(Encoder(), [example("old", body="target")])
-            result = next(worker.predict([item]))
-            encoder.encode.assert_not_called()
-        self.assertGreater(result["shadow"]["a0"], 0.5)
+        worker.encoder.encode.assert_not_called()
 
     def test_near_anchors_bounded_by_size_and_count(self):
         near = ranking_v2.NearDuplicates()

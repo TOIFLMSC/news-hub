@@ -141,15 +141,22 @@ class Cache:
     def vectors(self, encoder, rows, *, cached_only=False):
         found = {}
         missing = {}
+        inputs = []
         for row in rows:
-            key = row["key"]
+            text = row["body"].strip() or "Вложение без подписи"
+            # An album caption can change without advancing the maximum edit date.
+            # Bind the model field to the exact encoder input and keep the old
+            # three-column layout, so a rollback also treats new entries as misses.
+            digest = hashlib.sha256(text.encode("utf8")).hexdigest()
+            key = (row["key"], f"{encoder.version}:{digest}")
+            inputs.append(key)
             hit = self.db.execute(
-                "SELECT vector FROM vectors WHERE key=? AND model=?", (key, encoder.version)
+                "SELECT vector FROM vectors WHERE key=? AND model=?", key
             ).fetchone()
             if hit:
                 found[key] = np.frombuffer(hit[0], np.float32)
             else:
-                missing[key] = row["body"].strip() or "Вложение без подписи"
+                missing[key] = text
         if missing and cached_only:
             raise LookupError("comparison needs a cached vector")
         for i in range(0, len(missing), 64):
@@ -160,9 +167,9 @@ class Cache:
                     found[key] = v
                     self.db.execute(
                         "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
-                        (key, encoder.version, v.tobytes()),
+                        (*key, v.tobytes()),
                     )
-        return np.stack([found[r["key"]] for r in rows])
+        return np.stack([found[key] for key in inputs])
 
 
 def form(row):

@@ -1511,6 +1511,9 @@ function decide(card,label,hint=false,confirmed){
       return result;
     }catch(e){
       if(!current())return;
+      // The channel boundary can advance while a view is in flight.
+      // The displayed revision still has independent authority for a vote.
+      if(e.status===409&&(label==="seen"||label==="exposed"))return;
       if(e.status===409||e.status===403||e.status===404){
         m.proof="";
         if(e.status===403||e.status===404)card.remove();

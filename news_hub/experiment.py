@@ -101,6 +101,18 @@ def migrate(db):
         db.execute(sql)
     if "origin" not in {r[1] for r in db.execute("PRAGMA table_info(feed_baseline)")}:
         db.execute("ALTER TABLE feed_baseline ADD COLUMN origin TEXT")
+    for table, columns in (
+        (
+            "feed_plan",
+            ("cycle INTEGER DEFAULT 0", "trial_after INTEGER", "opened INTEGER DEFAULT 0"),
+        ),
+        ("feed_questions", ("cycle INTEGER DEFAULT 0",)),
+        ("feed_trials", ("cycle INTEGER DEFAULT 0",)),
+    ):
+        present = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        for column in columns:
+            if column.split()[0] not in present:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
 
 def identify(db, parts):

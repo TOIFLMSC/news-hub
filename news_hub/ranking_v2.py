@@ -326,22 +326,12 @@ class Shadow:
             self.vectors.update(
                 zip((r["key"] for r in ranker.profile.examples), ranker.profile.v, strict=True)
             )
-        missing = [
-            row for row in self.rows if row["key"] not in self.vectors and row["body"].strip()
+        self.current = [
+            row
+            for row in self.rows
+            if row.get("label") in (*WEIGHTS, "style") and row.get("ratedAt", 0) <= at
         ]
-        if missing:
-            # The production pass must not start another inference for a baseline.
-            if isinstance(ranker.encoder, Encoder):
-                vectors = ranker.cache.vectors(ranker.encoder, missing, cached_only=True)
-            else:
-                vectors = ranker.cache.vectors(ranker.encoder, missing)
-            self.vectors.update(
-                zip(
-                    (r["key"] for r in missing),
-                    vectors,
-                    strict=True,
-                )
-            )
+        self.load_vectors(ranker, self.current)
         digest = hashlib.sha256(f"{VERSION}:{ranker.encoder.version}".encode())
         for row in self.rows:
             digest.update(
@@ -362,11 +352,6 @@ class Shadow:
                 ).encode()
             )
         self.profile = digest.hexdigest()
-        self.current = [
-            row
-            for row in self.rows
-            if row.get("label") in (*WEIGHTS, "style") and row.get("ratedAt", 0) <= at
-        ]
         self.base = Evidence(self.current, self.vectors, at)
         self.budget.check()
         # The current vote's timestamp says nothing about the earlier frozen label.
@@ -379,9 +364,32 @@ class Shadow:
             for row in self.rows
             if row.get("frozenLabel") in (*WEIGHTS, "style") and row["body"].strip()
         ]
-        self.baseline = Profile(frozen, [self.vectors[row["key"]] for row in frozen])
+        try:
+            self.load_vectors(ranker, frozen)
+        except LookupError:
+            # A stamped vote may change the key of a frozen-only example. A partial
+            # A0 would silently change the comparison, so omit the entire baseline.
+            self.baseline = None
+        else:
+            self.baseline = Profile(frozen, [self.vectors[row["key"]] for row in frozen])
         self.encoder = ranker.encoder
         self.budget.check()
+
+    def load_vectors(self, ranker, rows):
+        missing = [row for row in rows if row["key"] not in self.vectors and row["body"].strip()]
+        if missing:
+            if isinstance(ranker.encoder, Encoder):
+                vectors = ranker.cache.vectors(ranker.encoder, missing, cached_only=True)
+            else:
+                vectors = ranker.cache.vectors(ranker.encoder, missing)
+            self.vectors.update(zip((row["key"] for row in missing), vectors, strict=True))
+
+    def frozen_score(self, item, row, vector):
+        if self.baseline is None or not (self.frozen or item.get("frozen")):
+            return None
+        exclusions = self.baseline.exclusions(item)
+        profile = self.baseline.without(exclusions) if exclusions else self.baseline
+        return float(profile.score([row], vector[None, :])[0])
 
     def score(self, item, row, vector, original, a):
         self.budget.check(text_cost(row["body"]) + 8 * original.nbytes)
@@ -395,10 +403,6 @@ class Shadow:
         if count:
             profile = Evidence([self.current[i] for i in keep], self.vectors, self.at)
             self.budget.check()
-        frozen = self.baseline
-        exclusions = frozen.exclusions(item)
-        if exclusions:
-            frozen = frozen.without(exclusions)
         context = item.get("context") or {}
         insufficient = not row["body"].strip()
         result = profile.score(item, row, vector)
@@ -412,9 +416,7 @@ class Shadow:
             hasParent=bool(context.get("parent", "").strip()),
             hasSummary=bool(context.get("summary", "").strip()),
             near=self.near.add(item, original),
-            a0=float(frozen.score([row], vector[None, :])[0])
-            if self.frozen or item.get("frozen")
-            else None,
+            a0=self.frozen_score(item, row, vector),
         )
         if insufficient:
             result.update(

@@ -76,7 +76,11 @@ def threshold(db, value):
             raise HTTPException(
                 409, "Порог зафиксирован. Приостанови сравнение, чтобы начать новый цикл."
             )
-        db.execute("UPDATE feed_plan SET started=NULL")
+        pilot.invalidate(db)
+        db.execute("""UPDATE feed_plan SET started=NULL,run_at=NULL,frozen=0,
+                   cycle=cycle+1,opened=unixepoch(),trial_after=NULL""")
+        db.execute("DELETE FROM feed_baseline")
+        db.execute("DELETE FROM feed_scores")
         db.execute("UPDATE feed_trials SET invalid=1 WHERE responded IS NULL")
     db.execute("UPDATE feed_plan SET threshold=?", (value,))
 
@@ -167,8 +171,8 @@ def reserve(db, day, task, verified, now):
     for r, n, k in selected:
         db.execute(
             """INSERT OR IGNORE INTO feed_questions
-          (id,day,task,source,mid,revision,event,arm,size,taken,stamp)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+          (id,day,task,source,mid,revision,event,arm,size,taken,stamp,cycle)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT cycle FROM feed_plan))""",
             (
                 secrets.token_hex(16),
                 day,
@@ -504,7 +508,8 @@ def study(db, now):
         LEFT JOIN feed_losses l USING(source,mid,revision)
         LEFT JOIN feed_confirmed c USING(day)
         LEFT JOIN ad_audit ad USING(source,mid,revision)
-        WHERE q.task IN ('check','window') AND q.day>=? ORDER BY q.day,q.rowid""",
+        WHERE q.task IN ('check','window') AND q.day>=? AND q.cycle=(SELECT cycle FROM feed_plan)
+        ORDER BY q.day,q.rowid""",
         (now // DAY - 60,),
     ):
         d = dict(r)
@@ -614,7 +619,8 @@ def study(db, now):
 
 
 def latest(db):
-    return db.execute("SELECT * FROM feed_trials ORDER BY sequence DESC LIMIT 1").fetchone()
+    return db.execute("""SELECT * FROM feed_trials WHERE cycle=(SELECT cycle FROM feed_plan)
+                       ORDER BY sequence DESC LIMIT 1""").fetchone()
 
 
 def report(db, verified):
@@ -623,6 +629,9 @@ def report(db, verified):
     p = plan(db)
     age = phase(db, day)
     results = study(db, now)
+    if results["ready"] and p["trial_after"] is None:
+        # Freeze the lower boundary before offering the first voluntary session.
+        db.execute("UPDATE feed_plan SET trial_after=?", (now,))
     t = latest(db)
     trial = None
     if t and not t["responded"] and not t["invalid"]:
@@ -645,16 +654,20 @@ def report(db, verified):
             )
         if len(applicable) == 50:
             break
-    timing_stats = summarize(db.execute("SELECT * FROM feed_trials ORDER BY sequence").fetchall())
+    timing_stats = summarize(
+        db.execute("""SELECT * FROM feed_trials
+                              WHERE cycle=(SELECT cycle FROM feed_plan) ORDER BY sequence""").fetchall()
+    )
     unanswered, unavailable, known = (
         db.execute("""SELECT count(*) FILTER(WHERE answer IS NULL AND NOT unavailable),
-        sum(unavailable),sum(familiar) FROM feed_questions WHERE task IN ('check','window')""").fetchone()
+        sum(unavailable),sum(familiar) FROM feed_questions WHERE task IN ('check','window')
+        AND cycle=(SELECT cycle FROM feed_plan)""").fetchone()
     )
     latest_details = db.execute("""SELECT details FROM feed_scores ORDER BY json_extract(details,'$.at') DESC,
         coalesce(json_extract(details,'$.excluded'),0),source,mid LIMIT 1""").fetchone()
     total, paired, near = (
         db.execute("""SELECT count(*),count(details),coalesce(sum(json_extract(details,'$.near')),0)
-        FROM feed_first""").fetchone()
+        FROM feed_first WHERE created>=(SELECT opened FROM feed_plan)""").fetchone()
     )
     votes = dict(
         db.execute("""WITH seen AS (SELECT source,mid,revision,min(exposed) first,max(confirmed) viewed,
@@ -685,10 +698,15 @@ def report(db, verified):
         ),
     ]
     before, after = db.execute("""SELECT count(*) FILTER(WHERE score IS NULL),
-        count(*) FILTER(WHERE score>=threshold) FROM feed_losses""").fetchone()
+        count(*) FILTER(WHERE score>=threshold) FROM feed_losses
+        WHERE created>=(SELECT opened FROM feed_plan)""").fetchone()
     lines.append(
         f"Граница прошла без подтверждённого просмотра · до расчёта {before}, после отбора {after}"
     )
+    if results["ready"] and not trial:
+        lines.append(
+            "Для порции подойдут только новые поступления после допуска или прошлой порции."
+        )
     if not trial:
         lines.append(
             f"Контроль · без ответа {unanswered}, недоступно {unavailable or 0}, уже знакомы {known or 0}"
@@ -751,8 +769,15 @@ def start_trial(db, verified, now):
     t = latest(db)
     if not study(db, now)["ready"] or (t and not t["invalid"] and not t["responded"]):
         conflict()
-    seq = t["sequence"] + 1 if t else 0
-    arm = ARMS[seq % len(ARMS)]
+    p = plan(db)
+    after = t["started"] if t else p["trial_after"]
+    if after is None:
+        conflict()
+    seq = db.execute("SELECT coalesce(max(sequence)+1,0) FROM feed_trials").fetchone()[0]
+    number = db.execute("SELECT count(*) FROM feed_trials WHERE cycle=?", (p["cycle"],)).fetchone()[
+        0
+    ]
+    arm = ARMS[number % len(ARMS)]
     trial = secrets.token_hex(16)
     rows = db.execute(
         f"""SELECT p.source,p.mid,p.revision,j.score,
@@ -760,6 +785,7 @@ def start_trial(db, verified, now):
         WHEN x.details IS NOT NULL THEN j.score END b,
         t.media,CASE WHEN sep.event IS NULL THEN fx.fact END fact
         FROM posts p JOIN jobs j USING(source,mid) JOIN sources s ON s.id=p.source
+        JOIN feed_arrivals ar USING(source,mid,revision)
         LEFT JOIN feed_scores x USING(source,mid,revision)
         LEFT JOIN tags t USING(source,mid)
         LEFT JOIN feed_facts fx USING(source,mid,revision)
@@ -768,21 +794,21 @@ def start_trial(db, verified, now):
         LEFT JOIN ad_flags f USING(source,mid) LEFT JOIN feed_cohort c USING(source,mid,revision)
         LEFT JOIN feed_questions q USING(source,mid,revision)
         WHERE s.active AND NOT s.excluded AND NOT p.seen AND p.mid>{pilot.FEED_BOUNDARY}
-        AND f.mid IS NULL AND c.mid IS NULL AND q.mid IS NULL
+        AND f.mid IS NULL AND c.mid IS NULL AND q.mid IS NULL AND ar.arrived>? AND ar.arrived<=?
         AND NOT EXISTS(SELECT 1 FROM ratings r WHERE (r.source,r.mid,r.revision)=(p.source,p.mid,p.revision))
         AND NOT EXISTS(SELECT 1 FROM private_posts x WHERE (x.source,x.mid)=(p.source,p.mid) AND x.suspended)
         AND NOT EXISTS(SELECT 1 FROM feed_views v WHERE (v.source,v.mid,v.revision)=(p.source,p.mid,p.revision))
         AND (? IS NULL OR p.source IN (SELECT value FROM json_each(?)))
         ORDER BY p.published,p.source,p.mid""",
-        (verified, verified),
+        (after, now, verified, verified),
     ).fetchall()
     if not rows or any(r["score"] is None or r["b"] is None for r in rows):
         raise HTTPException(409, "Дождись парного расчёта свежих постов.")
     sources = pilot.token(*sorted({r["source"] for r in rows}))
     db.execute(
-        """INSERT INTO feed_trials(id,sequence,arm,started,total,media,sources)
-        VALUES(?,?,?,?,?,?,?)""",
-        (trial, seq, arm, now, len(rows), sum(bool(r["media"]) for r in rows), sources),
+        """INSERT INTO feed_trials(id,sequence,arm,started,total,media,sources,cycle)
+        VALUES(?,?,?,?,?,?,?,?)""",
+        (trial, seq, arm, now, len(rows), sum(bool(r["media"]) for r in rows), sources, p["cycle"]),
     )
     seen = set()
     for r in rows:

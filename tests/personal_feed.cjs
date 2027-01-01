@@ -72,7 +72,9 @@ async function fixture(browser,width,task="",mixed=false){
     if(q==="/api/decision"){
       decisions.push(body);
       if(failures.length&&failures[0].label===body.label){
-        return route.fulfill({status:failures.shift().status,json:{}});
+        const failure=failures.shift();
+        if(failure.wait)await failure.wait;
+        return route.fulfill({status:failure.status,json:{}});
       }
       if(body.mode==="selected"&&!["unread","remove","exposed"].includes(body.label))read.add(body.source);
       if(body.label==="unread")read.delete(body.source);
@@ -331,6 +333,50 @@ async function failures(browser){
     console.log("Retries, stale vote, ad undo, hide hints, wheel");
   }finally{await page.close()}
 }
+async function lateReadConflict(browser,label){
+  const {page,click,decisions,votes,failures,errors}=await fixture(browser,375);
+  let release;
+  const waitForVote=new Promise(resolve=>{release=resolve});
+  try{
+    const first=page.locator('article[data-source="10"]');
+    await page.waitForFunction(()=>!pendingWrites.size);
+    failures.push({label,status:409,wait:waitForVote});
+    const pending=page.waitForRequest(r=>r.url().endsWith("/api/decision")&&r.postDataJSON().label===label);
+    if(label==="exposed")await click("#reloadFeed");
+    else await click("#feedNotice .primary");
+    assert.equal((await pending).postDataJSON().source,"10");
+    await first.locator(".up").click();
+    await first.locator(".up.chosen").waitFor();
+    const proof=await first.evaluate(card=>card.message.proof);
+    release();
+    await page.waitForFunction(()=>!pendingWrites.size);
+    assert.equal(await first.evaluate(card=>card.message.proof),proof);
+    assert.doesNotMatch(await page.locator("#toast").innerText(),/Обнови ленту/);
+    await first.locator(".up").click();
+    await first.locator(".up.chosen").waitFor({state:"detached"});
+    assert.equal(votes.get("10"),null);
+    await first.locator(".down").click();
+    await first.locator(".down.chosen").waitFor();
+    assert.equal(votes.get("10"),"dislike");
+    assert.deepEqual(decisions.filter(d=>d.source==="10"&&["like","remove","dislike"].includes(d.label)).map(d=>d.label),
+      ["like","remove","dislike"]);
+    failures.push({label:"like",status:409});
+    await first.locator(".up").click();
+    await page.waitForFunction(()=>document.querySelector("#toast").textContent.includes("Обнови ленту"));
+    const removals=()=>decisions.filter(d=>d.source==="10"&&d.label==="remove").length;
+    await first.locator(".down").click();
+    await wait(100);
+    assert.equal(removals(),1);
+    assert.equal(votes.get("10"),"dislike");
+    failures.push({label:"like",status:403});
+    const other=page.locator('article[data-source="11"]');
+    await other.locator(".up").click();
+    await other.waitFor({state:"detached"});
+    assert.equal(votes.has("11"),false);
+    assert.deepEqual(errors,[]);
+    console.log("Late conflict",label,"and rejected votes");
+  }finally{release();await page.close()}
+}
 async function earlierRecommendations(browser){
   const {page,click,errors}=await fixture(browser,375,"",true);
   const open=()=>click('article[data-mid="6"] .why');
@@ -397,6 +443,7 @@ async function direct(browser,task){
     for(const width of widths)await test(browser,width);
     if(widths.includes(375)){
       await failures(browser);
+      for(const label of ["seen","exposed"])await lateReadConflict(browser,label);
       await earlierRecommendations(browser);
       await reviewTime(browser);
     }
